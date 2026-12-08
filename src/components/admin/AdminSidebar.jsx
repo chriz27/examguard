@@ -58,9 +58,9 @@ export default function AdminSidebar({
       id: 'grades',
       label: 'Rekap Nilai',
       icon: Award,
-      badge: 'Soon',
-      badgeColor: 'bg-amber-100 text-amber-800 border-amber-300',
-      description: 'Rekapitulasi & Analisis Nilai Ujian',
+      badge: 'v1.4',
+      badgeColor: 'bg-emerald-100 text-emerald-800 border-emerald-300',
+      description: 'Rekapitulasi Nilai & Tarik Data GForm',
       superAdminOnly: false,
     },
     {

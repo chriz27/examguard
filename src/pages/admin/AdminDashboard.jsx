@@ -116,6 +116,8 @@ import {
   formatExamToken,
 } from '../../constants/educationConfig';
 import AdminSidebar from '../../components/admin/AdminSidebar';
+import GradeManagementTab from '../../components/admin/GradeManagementTab';
+import { dbService } from '../../services/dbService';
 import ConfirmDialog from '../../components/common/ConfirmDialog';
 import GeofenceMapPreview from '../../components/common/GeofenceMapPreview';
 
@@ -926,6 +928,9 @@ export default function AdminDashboard({ currentUser, onLogout }) {
   const [isGuideCardOpen, setIsGuideCardOpen] = useState(false);
 
   const [showNgrokToken, setShowNgrokToken] = useState(false);
+  const [showCloudflareToken, setShowCloudflareToken] = useState(false);
+  const [copiedCloudflareCmd, setCopiedCloudflareCmd] = useState(false);
+  const [copiedNgrokAuthCmd, setCopiedNgrokAuthCmd] = useState(false);
   const [tunnelStatus, setTunnelStatus] = useState({ active: false, public_url: null });
   const [isCheckingTunnel, setIsCheckingTunnel] = useState(false);
   const [copiedTunnelUrl, setCopiedTunnelUrl] = useState(false);
@@ -946,7 +951,7 @@ export default function AdminDashboard({ currentUser, onLogout }) {
       username: sAdmin?.username || 'admin',
       email: sAdmin?.email || 'admin@examguard.sch.id',
       nama: sAdmin?.nama || 'Super Admin',
-      password: sAdmin?.password || 'admin',
+      password: '',
     };
   });
 
@@ -958,7 +963,7 @@ export default function AdminDashboard({ currentUser, onLogout }) {
       username: pUser?.username || 'proktor',
       email: pUser?.email || 'proktor@examguard.sch.id',
       nama: pUser?.nama || 'Proktor Ujian',
-      password: pUser?.password || 'proktor',
+      password: '',
     };
   });
 
@@ -1535,6 +1540,28 @@ export default function AdminDashboard({ currentUser, onLogout }) {
   // Modal Detail Sesi Ujian Terpilih
   const [showExamDetailModal, setShowExamDetailModal] = useState(false);
   const [detailExamData, setDetailExamData] = useState(null);
+
+  // State Modal PIN Bypass Akses Khusus Pengawas (v1.4)
+  const [showBypassPinModal, setShowBypassPinModal] = useState(false);
+  const [currentBypassPinData, setCurrentBypassPinData] = useState(null);
+  const [loadingBypassPin, setLoadingBypassPin] = useState(false);
+
+  const handleOpenBypassPinModal = async (regenerate = false) => {
+    setShowBypassPinModal(true);
+    setLoadingBypassPin(true);
+    try {
+      const res = await dbService.getBypassPin(regenerate);
+      if (res && res.pin) {
+        setCurrentBypassPinData(res);
+      } else {
+        showNotification('Server tidak mengembalikan PIN bypass.', 'error');
+      }
+    } catch (err) {
+      showNotification('Gagal memuat PIN Pengawas: ' + err.message, 'error');
+    } finally {
+      setLoadingBypassPin(false);
+    }
+  };
 
   // Sesi ujian yang siap dipantau pengawas (seluruh sesi non-arsip, baik berstatus Publish maupun Draf)
   const activeExamsList = React.useMemo(() => {
@@ -2855,6 +2882,10 @@ export default function AdminDashboard({ currentUser, onLogout }) {
       start_time: finalStartTime,
       end_time: finalEndTime,
       duration_minutes: finalDuration,
+      score_max: Math.max(1, parseFloat(form.score_max?.value) || editingExam?.score_max || 100),
+      score_weight: Math.max(1, Math.min(100, parseFloat(form.score_weight?.value) || editingExam?.score_weight || 100)),
+      score_formula: form.score_formula?.value || editingExam?.score_formula || 'linear',
+      score_status: editingExam?.score_status || 'draft',
     };
 
     storageService.saveExamSession(examData);
@@ -5668,6 +5699,15 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                     <div className="h-4 w-px bg-zinc-200 hidden sm:block"></div>
 
                     <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => handleOpenBypassPinModal(false)}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl bg-amber-50 hover:bg-amber-100 border border-amber-300 text-amber-800 text-xs font-semibold shadow-2xs transition-all cursor-pointer"
+                        title="Lihat PIN Bypass 6 Digit (GPS & Buka Kunci)"
+                      >
+                        <KeyRound className="w-3.5 h-3.5 text-amber-600" />
+                        <span>PIN Khusus</span>
+                      </button>
                       <div className="flex items-center gap-1.5">
                         <span className={`w-2.5 h-2.5 rounded-full ${dotColor} animate-pulse`}></span>
                         <span className={`text-xs font-semibold ${textColor}`}>
@@ -5801,6 +5841,17 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                       </div>
 
                       <div className="flex flex-wrap items-center gap-2.5">
+                        {/* Tombol Lihat PIN Akses Khusus (v1.4) */}
+                        <button
+                          type="button"
+                          onClick={() => handleOpenBypassPinModal(false)}
+                          className="inline-flex items-center gap-1.5 px-3.5 py-1.5 bg-amber-50 hover:bg-amber-100 border border-amber-300 text-amber-800 rounded-xl text-xs font-semibold transition-all shadow-2xs hover:border-amber-400 active:scale-[0.98] cursor-pointer"
+                          title="Lihat PIN Bypass 6 Digit untuk izin GPS & Buka Kunci Peserta"
+                        >
+                          <KeyRound className="w-3.5 h-3.5 text-amber-600" />
+                          <span>Lihat PIN Akses Khusus</span>
+                        </button>
+
                         {/* Tombol Refresh / Segarkan */}
                         <button
                           type="button"
@@ -8599,6 +8650,88 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                 )}
 
                 {/* ======================================================== */}
+                {/* MODAL POPUP: PIN AKSES KHUSUS PENGAWAS (v1.4) */}
+                {/* ======================================================== */}
+                {showBypassPinModal && (
+                  <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4">
+                    <div className="bg-white rounded-2xl max-w-sm w-full p-6 shadow-2xl border border-zinc-200 animate-in zoom-in-95 space-y-4 text-center">
+                      <div className="flex items-center justify-between pb-3 border-b border-zinc-100">
+                        <div className="flex items-center gap-2 text-left">
+                          <div className="w-9 h-9 rounded-xl bg-amber-50 text-amber-600 border border-amber-200 flex items-center justify-center shrink-0">
+                            <KeyRound className="w-5 h-5" />
+                          </div>
+                          <div>
+                            <h3 className="font-bold text-sm text-zinc-900">PIN Akses Khusus Pengawas</h3>
+                            <p className="text-[10px] text-zinc-500">Izin GPS &amp; Buka Kunci Layar Merah</p>
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setShowBypassPinModal(false)}
+                          className="p-1 rounded-lg text-zinc-400 hover:text-zinc-700 hover:bg-zinc-100 transition-colors cursor-pointer"
+                        >
+                          <X className="w-4 h-4" />
+                        </button>
+                      </div>
+
+                      <div className="py-2">
+                        {loadingBypassPin ? (
+                          <div className="py-6 flex flex-col items-center justify-center gap-2 text-zinc-400">
+                            <Loader2 className="w-6 h-6 animate-spin text-amber-500" />
+                            <span className="text-xs">Memuat PIN dari server...</span>
+                          </div>
+                        ) : (
+                          <div className="space-y-3">
+                            <div className="p-4 bg-zinc-900 text-white rounded-2xl shadow-inner border border-zinc-800">
+                              <div className="text-[11px] text-amber-400 font-medium mb-1">KODE PIN 6 DIGIT AKTIF</div>
+                              <div className="font-mono text-3xl font-black tracking-[0.4em] pl-2 text-white select-all">
+                                {currentBypassPinData?.pin || '------'}
+                              </div>
+                            </div>
+
+                            <div className="text-[11px] text-zinc-500 flex items-center justify-center gap-1.5">
+                              <Clock className="w-3.5 h-3.5 text-zinc-400" />
+                              <span>Otomatis berganti tiap <strong>10 menit</strong></span>
+                            </div>
+
+                            <div className="p-3 bg-amber-50/70 border border-amber-200/80 rounded-xl text-left text-[11px] text-amber-900 space-y-1">
+                              <div className="font-semibold flex items-center gap-1">
+                                <Info className="w-3.5 h-3.5 text-amber-700 shrink-0" />
+                                <span>Petunjuk Penggunaan:</span>
+                              </div>
+                              <ul className="list-disc pl-4 space-y-0.5 text-[10.5px] text-amber-800">
+                                <li>Bypass GPS: Peserta ketuk <strong>Posisi Saya</strong> 3x di preflight.</li>
+                                <li>Buka Layar Merah: Peserta ketuk <strong>Icon Gembok</strong> 3x di layar terkunci.</li>
+                                <li>PIN langsung hangus setelah peserta melakukan logout.</li>
+                              </ul>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="pt-2 border-t border-zinc-100 flex gap-2">
+                        <button
+                          type="button"
+                          onClick={() => handleOpenBypassPinModal(true)}
+                          disabled={loadingBypassPin}
+                          className="flex-1 py-2 px-3 bg-amber-50 hover:bg-amber-100 border border-amber-300 text-amber-800 rounded-xl text-xs font-semibold transition-all cursor-pointer flex items-center justify-center gap-1.5 active:scale-95"
+                        >
+                          <RefreshCw className={`w-3.5 h-3.5 ${loadingBypassPin ? 'animate-spin' : ''}`} />
+                          <span>Buat PIN Baru</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setShowBypassPinModal(false)}
+                          className="py-2 px-4 bg-zinc-900 hover:bg-zinc-800 text-white rounded-xl text-xs font-semibold transition-all cursor-pointer"
+                        >
+                          Tutup
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {/* ======================================================== */}
                 {/* MODAL POPUP: DETAIL SESI UJIAN TERPILIH */}
                 {/* ======================================================== */}
                 {showExamDetailModal && detailExamData && (
@@ -8916,92 +9049,19 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
               </div>
             );
           })()}
-          {/* TAB 3.5: REKAP NILAI (COMING SOON) */}
+          {/* TAB 3.5: REKAP NILAI (v1.4) */}
           {activeTab === 'grades' && (
-            <div className="space-y-6 animate-in fade-in duration-200">
-              {/* Header Card */}
-              <div className="bg-white border border-zinc-200/80 rounded-2xl p-6 sm:p-8 shadow-2xs space-y-6">
-                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-6 border-b border-zinc-100">
-                  <div className="flex items-start gap-3.5">
-                    <div className="w-12 h-12 rounded-2xl bg-amber-50 border border-amber-200 text-amber-700 flex items-center justify-center shrink-0 shadow-xs">
-                      <Award className="w-6 h-6 stroke-[1.75]" />
-                    </div>
-                    <div>
-                      <div className="flex items-center gap-2 flex-wrap">
-                        <h2 className="text-lg font-bold text-zinc-900 tracking-tight">
-                          Rekapitulasi &amp; Analisis Nilai Ujian
-                        </h2>
-                        <span className="px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-amber-100 text-amber-800 border border-amber-300 uppercase tracking-wide">
-                          Segera Hadir / Coming Soon
-                        </span>
-                      </div>
-                      <p className="text-xs text-zinc-500 mt-1">
-                        Modul otomatisasi sinkronisasi skor Google Form, pembuatan ledger nilai siswa, dan analisis butir asesmen.
-                      </p>
-                    </div>
-                  </div>
-
-                  <span className="text-[11px] font-mono text-zinc-500 bg-zinc-50 border border-zinc-200 px-3 py-1.5 rounded-xl self-start sm:self-auto font-medium">
-                    Tahap Finalisasi Fitur
-                  </span>
-                </div>
-
-                {/* Coming Soon Hero */}
-                <div className="bg-gradient-to-br from-amber-50/70 via-white to-zinc-50 border border-amber-200/80 rounded-2xl p-6 sm:p-8 text-center space-y-4">
-                  <div className="w-16 h-16 mx-auto rounded-3xl bg-amber-100/80 border border-amber-200 flex items-center justify-center text-amber-700 shadow-sm">
-                    <Clock className="w-8 h-8 stroke-[1.75]" />
-                  </div>
-                  <div className="max-w-xl mx-auto space-y-2">
-                    <h3 className="text-base font-bold text-zinc-900">
-                      Fitur Rekap Nilai Sedang Dalam Tahap Penyelesaian
-                    </h3>
-                    <p className="text-xs text-zinc-600 leading-relaxed">
-                      Kami sedang merancang modul rekapitulasi nilai yang terintegrasi secara cerdas dengan spreadsheet Google Forms. Guru dan proktor tidak perlu lagi menghitung skor dan menyalin data secara manual.
-                    </p>
-                  </div>
-
-                  {/* Feature preview cards */}
-                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 pt-4 text-left max-w-4xl mx-auto">
-                    <div className="p-4 rounded-xl bg-white border border-zinc-200 shadow-2xs space-y-2">
-                      <div className="w-8 h-8 rounded-lg bg-blue-50 text-blue-700 flex items-center justify-center border border-blue-200">
-                        <FileSpreadsheet className="w-4 h-4" />
-                      </div>
-                      <h4 className="text-xs font-bold text-zinc-900">Sinkronisasi Respons GForm</h4>
-                      <p className="text-[11px] text-zinc-500 leading-relaxed">
-                        Tarik skor nilai peserta secara instan dari tautan Google Sheets tanggapan kuis tanpa repot ekspor berulang kali.
-                      </p>
-                    </div>
-
-                    <div className="p-4 rounded-xl bg-white border border-zinc-200 shadow-2xs space-y-2">
-                      <div className="w-8 h-8 rounded-lg bg-emerald-50 text-emerald-700 flex items-center justify-center border border-emerald-200">
-                        <Download className="w-4 h-4" />
-                      </div>
-                      <h4 className="text-xs font-bold text-zinc-900">Ekspor Ledger Excel &amp; PDF</h4>
-                      <p className="text-[11px] text-zinc-500 leading-relaxed">
-                        Cetak rekap ledger nilai terformat resmi per kelas, ruang ujian, dan jenjang siap serah ke bagian kurikulum sekolah.
-                      </p>
-                    </div>
-
-                    <div className="p-4 rounded-xl bg-white border border-zinc-200 shadow-2xs space-y-2">
-                      <div className="w-8 h-8 rounded-lg bg-purple-50 text-purple-700 flex items-center justify-center border border-purple-200">
-                        <Activity className="w-4 h-4" />
-                      </div>
-                      <h4 className="text-xs font-bold text-zinc-900">Analisis Statistik &amp; Kelulusan</h4>
-                      <p className="text-[11px] text-zinc-500 leading-relaxed">
-                        Visualisasi distribusi skor, rata-rata, median, standar deviasi, dan persentase ketuntasan nilai berdasarkan KKM mapel.
-                      </p>
-                    </div>
-                  </div>
-
-                  <div className="pt-2">
-                    <span className="inline-flex items-center gap-1.5 px-3 py-1 bg-amber-50 text-amber-800 border border-amber-200 rounded-full text-[11px] font-medium">
-                      <Info className="w-3.5 h-3.5 text-amber-600" />
-                      Struktur database dan sesi ujian yang Anda miliki saat ini sudah 100% siap mendukung modul ini saat dirilis.
-                    </span>
-                  </div>
-                </div>
-              </div>
-            </div>
+            <GradeManagementTab
+              exams={exams}
+              users={users}
+              institution={institution}
+              onUpdateInstitution={setInstitution}
+              onRefreshExams={refreshData}
+              onShowDetail={handleOpenProctorDetail}
+              showNotification={showNotification}
+              openAlert={openAlert}
+              openConfirm={openConfirm}
+            />
           )}
 
           {/* TAB 4: BASIS DATA PESERTA & IMPORT CSV */}
@@ -9529,7 +9589,7 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                         <div className="relative">
                           <input
                             type={showAdminPass ? 'text' : 'password'}
-                            required
+                            placeholder="Kosongkan jika tidak diubah"
                             value={adminForm.password}
                             onChange={(e) => setAdminForm({ ...adminForm, password: e.target.value })}
                             className="w-full px-3.5 py-2.5 border border-zinc-300 rounded-xl text-xs font-mono focus:ring-2 focus:ring-zinc-900 focus:outline-none pr-10"
@@ -9620,7 +9680,7 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                         <div className="relative">
                           <input
                             type={showProctorPass ? 'text' : 'password'}
-                            required
+                            placeholder="Kosongkan jika tidak diubah"
                             value={proctorForm.password}
                             onChange={(e) => setProctorForm({ ...proctorForm, password: e.target.value })}
                             className="w-full px-3.5 py-2.5 border border-zinc-300 rounded-xl text-xs font-mono focus:ring-2 focus:ring-emerald-600 focus:outline-none pr-10"
@@ -11013,91 +11073,452 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                                 </div>
                               )}
 
-                              {/* PENGATURAN AUTHTOKEN NGROK */}
-                              <div className="bg-zinc-50 border border-zinc-200/80 rounded-xl p-5 space-y-4">
-                                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-3 border-b border-zinc-200/80">
+                              {/* ======================================================== */}
+                              {/* KUSTOMISASI CLOUD TUNNELING: NGROK & CLOUDFLARE (v1.4) */}
+                              {/* ======================================================== */}
+                              <div className="bg-zinc-50 border border-zinc-200/90 rounded-2xl p-5 space-y-5">
+                                {/* Pilihan Provider Tab: Ngrok vs Cloudflare */}
+                                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3.5 border-b border-zinc-200">
                                   <div className="flex items-center gap-2">
                                     <Radio className="w-4 h-4 text-zinc-700" />
                                     <div>
-                                      <h4 className="text-xs font-bold text-zinc-900">Konfigurasi Ngrok Authtoken</h4>
-                                      <p className="text-[11px] text-zinc-500">Token akun Ngrok resmi untuk otentikasi koneksi cloud tunnel</p>
+                                      <h4 className="text-xs font-bold text-zinc-900">Penyedia Cloud Tunnel (Online HTTPS)</h4>
+                                      <p className="text-[11px] text-zinc-500">Pilih penyedia cloud tunnel yang ingin Anda gunakan untuk koneksi peserta</p>
                                     </div>
                                   </div>
-                                  <a
-                                    href="https://dashboard.ngrok.com/get-started/your-authtoken"
-                                    target="_blank"
-                                    rel="noopener noreferrer"
-                                    className="inline-flex items-center gap-1 text-[11px] font-medium text-blue-600 hover:text-blue-700 hover:underline cursor-pointer self-start sm:self-auto"
-                                  >
-                                    <span>Dapatkan Auth Token Gratis</span>
-                                    <ExternalLink className="w-3 h-3" />
-                                  </a>
+
+                                  <div className="flex items-center bg-zinc-200/80 p-1 rounded-xl shrink-0 self-start sm:self-auto">
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        const updated = { ...institution, tunnel_provider: 'ngrok' };
+                                        setInstitution(updated);
+                                        storageService.updateInstitution(updated);
+                                        dbService.updateInstitution(updated).catch(() => {});
+                                      }}
+                                      className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer ${
+                                        (institution.tunnel_provider || 'ngrok') === 'ngrok'
+                                          ? 'bg-zinc-900 text-white shadow-2xs'
+                                          : 'text-zinc-600 hover:text-zinc-900'
+                                      }`}
+                                    >
+                                      <span>Ngrok</span>
+                                    </button>
+
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        const updated = { ...institution, tunnel_provider: 'cloudflare' };
+                                        setInstitution(updated);
+                                        storageService.updateInstitution(updated);
+                                        dbService.updateInstitution(updated).catch(() => {});
+                                      }}
+                                      className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer ${
+                                        institution.tunnel_provider === 'cloudflare'
+                                          ? 'bg-zinc-900 text-white shadow-2xs'
+                                          : 'text-zinc-600 hover:text-zinc-900'
+                                      }`}
+                                    >
+                                      <span>Cloudflare</span>
+                                    </button>
+                                  </div>
                                 </div>
 
-                                <div className="space-y-3">
-                                  <div className="space-y-1.5">
-                                    <label className="block text-xs font-medium text-zinc-700">
-                                      Ngrok Authtoken Instansi:
-                                    </label>
-                                    <div className="flex gap-2">
-                                      <div className="relative flex-1">
-                                        <input
-                                          type={showNgrokToken ? 'text' : 'password'}
-                                          value={institution.ngrok_authtoken || ''}
-                                          onChange={(e) => {
-                                            isInstitutionDirtyRef.current = true;
-                                            setInstitution({ ...institution, ngrok_authtoken: e.target.value });
-                                          }}
-                                          placeholder="Contoh: 36eenRngwbtJssbGEUD8WstPmLf_..."
-                                          className="w-full px-3.5 py-2 rounded-xl border border-zinc-300 text-xs font-mono focus:outline-none focus:ring-2 focus:ring-zinc-900/10 focus:border-zinc-900 pr-10 bg-white"
-                                        />
-                                        <button
-                                          type="button"
-                                          onClick={() => setShowNgrokToken(prev => !prev)}
-                                          className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-zinc-400 hover:text-zinc-600 cursor-pointer"
-                                          title={showNgrokToken ? 'Sembunyikan Token' : 'Lihat Token'}
+                                {/* ======================================================== */}
+                                {/* TAB 1: NGROK SETTINGS (AUTHTOKEN + START ENDPOINT) */}
+                                {/* ======================================================== */}
+                                {(institution.tunnel_provider || 'ngrok') === 'ngrok' && (
+                                  <div className="space-y-5 animate-in fade-in duration-200">
+                                    {/* Langkah 1: Add Your Authtoken */}
+                                    <div className="p-4 bg-white border border-zinc-200/90 rounded-xl space-y-3 shadow-2xs">
+                                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-2.5 border-b border-zinc-100">
+                                        <div className="flex items-center gap-2">
+                                          <span className="w-5 h-5 rounded-full bg-blue-100 text-blue-800 text-[11px] font-bold flex items-center justify-center shrink-0">1</span>
+                                          <h5 className="text-xs font-bold text-zinc-900">Add Your Authtoken (Koneksi Akun Ngrok)</h5>
+                                        </div>
+                                        <a
+                                          href="https://dashboard.ngrok.com/get-started/your-authtoken"
+                                          target="_blank"
+                                          rel="noopener noreferrer"
+                                          className="inline-flex items-center gap-1 text-[11px] font-medium text-blue-600 hover:text-blue-700 hover:underline cursor-pointer"
                                         >
-                                          {showNgrokToken ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                                        </button>
+                                          <span>Dapatkan Auth Token Gratis</span>
+                                          <ExternalLink className="w-3 h-3" />
+                                        </a>
                                       </div>
-                                      <button
-                                        type="button"
-                                        onClick={handleSaveNgrokTokenOnly}
-                                        className="inline-flex items-center gap-1.5 px-4 py-2 bg-zinc-900 hover:bg-zinc-800 text-white rounded-xl text-xs font-semibold shadow-2xs transition-all cursor-pointer shrink-0"
-                                      >
-                                        <Save className="w-3.5 h-3.5 text-emerald-400" />
-                                        <span>Simpan Token</span>
-                                      </button>
-                                    </div>
-                                  </div>
 
-                                  {/* Terminal Instruction Helper */}
-                                  <div className="p-3.5 bg-white border border-zinc-200 rounded-xl space-y-2">
-                                    <div className="flex items-center justify-between">
-                                      <span className="text-[11px] font-bold text-zinc-800 flex items-center gap-1.5">
-                                        <Terminal className="w-3.5 h-3.5 text-zinc-600" />
-                                        Panduan Perintah Mengaktifkan Tunnel:
-                                      </span>
-                                      <button
-                                        type="button"
-                                        onClick={() => handleCopyCommand('ngrok http 5173')}
-                                        className="inline-flex items-center gap-1 text-[11px] text-zinc-600 hover:text-zinc-900 font-medium cursor-pointer"
-                                        title="Salin perintah terminal"
-                                      >
-                                        {copiedNgrokCmd ? <Check className="w-3 h-3 text-emerald-600" /> : <Copy className="w-3 h-3" />}
-                                        <span>{copiedNgrokCmd ? 'Tersalin' : 'Salin Perintah'}</span>
-                                      </button>
+                                      <div className="space-y-1.5">
+                                        <label className="block text-xs font-medium text-zinc-700">
+                                          Ngrok Authtoken:
+                                        </label>
+                                        <div className="flex gap-2">
+                                          <div className="relative flex-1">
+                                            <input
+                                              type={showNgrokToken ? 'text' : 'password'}
+                                              value={institution.ngrok_authtoken || ''}
+                                              onChange={(e) => {
+                                                isInstitutionDirtyRef.current = true;
+                                                setInstitution({ ...institution, ngrok_authtoken: e.target.value });
+                                              }}
+                                              placeholder="Contoh: 36eenRngwbtJssbGEUD8WstPmLf_..."
+                                              className="w-full px-3.5 py-2 rounded-xl border border-zinc-300 text-xs font-mono focus:outline-none focus:ring-2 focus:ring-zinc-900/10 focus:border-zinc-900 pr-10 bg-white"
+                                            />
+                                            <button
+                                              type="button"
+                                              onClick={() => setShowNgrokToken(prev => !prev)}
+                                              className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-zinc-400 hover:text-zinc-600 cursor-pointer"
+                                              title={showNgrokToken ? 'Sembunyikan Token' : 'Lihat Token'}
+                                            >
+                                              {showNgrokToken ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                                            </button>
+                                          </div>
+                                          <button
+                                            type="button"
+                                            onClick={handleSaveNgrokTokenOnly}
+                                            className="inline-flex items-center gap-1.5 px-4 py-2 bg-zinc-900 hover:bg-zinc-800 text-white rounded-xl text-xs font-semibold shadow-2xs transition-all cursor-pointer shrink-0"
+                                          >
+                                            <Save className="w-3.5 h-3.5 text-emerald-400" />
+                                            <span>Simpan Token</span>
+                                          </button>
+                                        </div>
+                                      </div>
+
+                                      {/* Perintah CLI Add Authtoken */}
+                                      <div className="bg-zinc-900 text-zinc-100 p-3 rounded-xl font-mono text-[11px] space-y-1.5">
+                                        <div className="flex items-center justify-between text-zinc-400">
+                                          <span># Perintah CLI simpan token ke server lokal:</span>
+                                          <button
+                                            type="button"
+                                            onClick={() => {
+                                              const cmd = `ngrok config add-authtoken ${(institution.ngrok_authtoken || '').trim() || '<TOKEN_ANDA>'}`;
+                                              navigator.clipboard.writeText(cmd);
+                                              setCopiedNgrokAuthCmd(true);
+                                              showNotification('Perintah add-authtoken berhasil disalin!', 'success');
+                                              setTimeout(() => setCopiedNgrokAuthCmd(false), 2000);
+                                            }}
+                                            className="text-zinc-300 hover:text-white flex items-center gap-1 text-[10px] cursor-pointer"
+                                          >
+                                            {copiedNgrokAuthCmd ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
+                                            <span>{copiedNgrokAuthCmd ? 'Tersalin' : 'Salin Perintah'}</span>
+                                          </button>
+                                        </div>
+                                        <div className="text-emerald-400 select-all overflow-x-auto">
+                                          ngrok config add-authtoken {(institution.ngrok_authtoken || '').trim() || '<TOKEN_ANDA>'}
+                                        </div>
+                                      </div>
                                     </div>
-                                    <div className="bg-zinc-900 text-zinc-100 p-2.5 rounded-lg font-mono text-[11px] space-y-1 select-all overflow-x-auto">
-                                      <div className="text-zinc-400"># 1. Simpan token ke komputer server (sekali saja):</div>
-                                      <div className="text-emerald-400">ngrok config add-authtoken {institution.ngrok_authtoken ? (showNgrokToken ? institution.ngrok_authtoken : `${institution.ngrok_authtoken.slice(0, 8)}...`) : '<TOKEN_ANDA>'}</div>
-                                      <div className="text-zinc-400 pt-1"># 2. Jalankan cloud tunnel ke port aplikasi:</div>
-                                      <div className="text-emerald-400">ngrok http 5173</div>
+
+                                    {/* Langkah 2: Start Your Endpoint */}
+                                    <div className="p-4 bg-white border border-zinc-200/90 rounded-xl space-y-3.5 shadow-2xs">
+                                      <div className="flex items-center gap-2 pb-2.5 border-b border-zinc-100">
+                                        <span className="w-5 h-5 rounded-full bg-emerald-100 text-emerald-800 text-[11px] font-bold flex items-center justify-center shrink-0">2</span>
+                                        <h5 className="text-xs font-bold text-zinc-900">Start Your Endpoint (Jalankan Tunnel Server)</h5>
+                                      </div>
+
+                                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                                        <div className="space-y-1">
+                                          <label className="block text-xs font-medium text-zinc-700">
+                                            Domain Kustom / Static Domain Ngrok (Opsional):
+                                          </label>
+                                          <input
+                                            type="text"
+                                            value={institution.ngrok_domain || ''}
+                                            onChange={(e) => {
+                                              isInstitutionDirtyRef.current = true;
+                                              setInstitution({ ...institution, ngrok_domain: e.target.value.trim() });
+                                            }}
+                                            placeholder="Contoh: ujian-sekolah.ngrok-free.app"
+                                            className="w-full px-3 py-2 rounded-xl border border-zinc-300 text-xs font-mono focus:outline-none focus:ring-2 focus:ring-zinc-900/10 focus:border-zinc-900 bg-white"
+                                          />
+                                          <p className="text-[10px] text-zinc-500">
+                                            Jika memiliki static domain gratis dari dashboard Ngrok, masukkan di sini.
+                                          </p>
+                                        </div>
+
+                                        <div className="space-y-1">
+                                          <label className="block text-xs font-medium text-zinc-700">
+                                            Port Aplikasi Lokal:
+                                          </label>
+                                          <input
+                                            type="text"
+                                            readOnly
+                                            value="5173"
+                                            className="w-full px-3 py-2 rounded-xl border border-zinc-200 text-xs font-mono bg-zinc-100 text-zinc-600 cursor-not-allowed"
+                                          />
+                                          <p className="text-[10px] text-zinc-500">
+                                            Port default web server ExamGuard lokal.
+                                          </p>
+                                        </div>
+                                      </div>
+
+                                      {/* Perintah CLI Start Endpoint */}
+                                      <div className="bg-zinc-900 text-zinc-100 p-3 rounded-xl font-mono text-[11px] space-y-1.5">
+                                        <div className="flex items-center justify-between text-zinc-400">
+                                          <span># Perintah terminal untuk mengaktifkan koneksi endpoint:</span>
+                                          <button
+                                            type="button"
+                                            onClick={() => {
+                                              const domainFlag = (institution.ngrok_domain || '').trim() ? `--url=${institution.ngrok_domain.trim()} ` : '';
+                                              const cmd = `ngrok http ${domainFlag}5173`;
+                                              handleCopyCommand(cmd);
+                                            }}
+                                            className="text-zinc-300 hover:text-white flex items-center gap-1 text-[10px] cursor-pointer"
+                                          >
+                                            {copiedNgrokCmd ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
+                                            <span>{copiedNgrokCmd ? 'Tersalin' : 'Salin Perintah'}</span>
+                                          </button>
+                                        </div>
+                                        <div className="text-emerald-400 select-all overflow-x-auto">
+                                          ngrok http {(institution.ngrok_domain || '').trim() ? `--url=${institution.ngrok_domain.trim()} ` : ''}5173
+                                        </div>
+                                      </div>
+
+                                      <div className="flex items-center justify-between pt-1 text-[11px] text-zinc-500">
+                                        <span>💡 Anda juga dapat mengklik file <code className="font-bold bg-zinc-100 px-1.5 py-0.5 rounded text-zinc-800">start-tunnel.bat</code> di folder ExamGuard untuk menjalankan tunnel secara otomatis 1-klik!</span>
+                                      </div>
                                     </div>
-                                    <p className="text-[10px] text-zinc-500">
-                                      Setelah menjalankan perintah di atas di terminal server Anda, klik tombol <strong>"Cek Status Tunnel"</strong> di pojok kanan atas kartu ini untuk mendeteksi link otomatis.
-                                    </p>
                                   </div>
+                                )}
+
+                                {/* ======================================================== */}
+                                {/* TAB 2: CLOUDFLARE TUNNEL (QUICK TUNNEL & NAMED TUNNEL) */}
+                                {/* ======================================================== */}
+                                {institution.tunnel_provider === 'cloudflare' && (
+                                  <div className="space-y-5 animate-in fade-in duration-200">
+                                    {/* Sub-Mode Cloudflare: Quick Tunnel vs Named Zero Trust */}
+                                    <div className="p-4 bg-white border border-zinc-200/90 rounded-xl space-y-4 shadow-2xs">
+                                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-2.5 border-b border-zinc-100">
+                                        <div className="flex items-center gap-2">
+                                          <Globe className="w-4 h-4 text-orange-500" />
+                                          <h5 className="text-xs font-bold text-zinc-900">Konfigurasi Cloudflare Tunnel (cloudflared)</h5>
+                                        </div>
+                                        <a
+                                          href="https://github.com/cloudflare/cloudflared/releases/latest"
+                                          target="_blank"
+                                          rel="noopener noreferrer"
+                                          className="inline-flex items-center gap-1 text-[11px] font-medium text-orange-600 hover:text-orange-700 hover:underline cursor-pointer"
+                                        >
+                                          <span>Unduh cloudflared (Windows)</span>
+                                          <ExternalLink className="w-3 h-3" />
+                                        </a>
+                                      </div>
+
+                                      {/* Mode Selector */}
+                                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                                        <div
+                                          onClick={() => {
+                                            const updated = { ...institution, cloudflare_mode: 'quick' };
+                                            setInstitution(updated);
+                                            storageService.updateInstitution(updated);
+                                            dbService.updateInstitution(updated).catch(() => {});
+                                          }}
+                                          className={`p-3.5 rounded-xl border cursor-pointer transition-all ${
+                                            (institution.cloudflare_mode || 'quick') === 'quick'
+                                              ? 'border-orange-500 bg-orange-50/50 ring-1 ring-orange-400'
+                                              : 'border-zinc-200 bg-zinc-50/50 hover:bg-zinc-50'
+                                          }`}
+                                        >
+                                          <div className="flex items-center gap-2 mb-1">
+                                            <input
+                                              type="radio"
+                                              name="cf_mode"
+                                              checked={(institution.cloudflare_mode || 'quick') === 'quick'}
+                                              onChange={() => {}}
+                                              className="text-orange-600 focus:ring-orange-500"
+                                            />
+                                            <span className="text-xs font-bold text-zinc-900">1. Quick Tunnel (Tanpa Akun)</span>
+                                          </div>
+                                          <p className="text-[11px] text-zinc-500 leading-relaxed pl-5">
+                                            Instan &amp; gratis tanpa perlu akun Cloudflare. Menghasilkan domain unik publik otomatis: <code className="text-orange-700 bg-orange-100/60 px-1 rounded">*.trycloudflare.com</code>.
+                                          </p>
+                                        </div>
+
+                                        <div
+                                          onClick={() => {
+                                            const updated = { ...institution, cloudflare_mode: 'token' };
+                                            setInstitution(updated);
+                                            storageService.updateInstitution(updated);
+                                            dbService.updateInstitution(updated).catch(() => {});
+                                          }}
+                                          className={`p-3.5 rounded-xl border cursor-pointer transition-all ${
+                                            institution.cloudflare_mode === 'token'
+                                              ? 'border-orange-500 bg-orange-50/50 ring-1 ring-orange-400'
+                                              : 'border-zinc-200 bg-zinc-50/50 hover:bg-zinc-50'
+                                          }`}
+                                        >
+                                          <div className="flex items-center gap-2 mb-1">
+                                            <input
+                                              type="radio"
+                                              name="cf_mode"
+                                              checked={institution.cloudflare_mode === 'token'}
+                                              onChange={() => {}}
+                                              className="text-orange-600 focus:ring-orange-500"
+                                            />
+                                            <span className="text-xs font-bold text-zinc-900">2. Named Tunnel (Zero Trust)</span>
+                                          </div>
+                                          <p className="text-[11px] text-zinc-500 leading-relaxed pl-5">
+                                            Gunakan token tunnel resmi untuk menghubungkan domain sekolah permanen (contoh: <code className="text-zinc-800 bg-zinc-200/60 px-1 rounded">ujian.sekolah.sch.id</code>).
+                                          </p>
+                                        </div>
+                                      </div>
+
+                                      {/* Named Tunnel Form (Jika Mode Token) */}
+                                      {institution.cloudflare_mode === 'token' && (
+                                        <div className="p-3.5 bg-zinc-50 border border-zinc-200 rounded-xl space-y-3">
+                                          <div className="flex items-center justify-between">
+                                            <span className="text-xs font-bold text-zinc-800">Kredensial Zero Trust Tunnel:</span>
+                                            <a
+                                              href="https://one.dash.cloudflare.com/"
+                                              target="_blank"
+                                              rel="noopener noreferrer"
+                                              className="text-[11px] font-medium text-blue-600 hover:underline flex items-center gap-1"
+                                            >
+                                              <span>Dashboard Zero Trust</span>
+                                              <ExternalLink className="w-3 h-3" />
+                                            </a>
+                                          </div>
+
+                                          <div className="space-y-1">
+                                            <label className="block text-xs font-medium text-zinc-700">Cloudflare Tunnel Token:</label>
+                                            <div className="relative">
+                                              <input
+                                                type={showCloudflareToken ? 'text' : 'password'}
+                                                value={institution.cloudflare_token || ''}
+                                                onChange={(e) => {
+                                                  isInstitutionDirtyRef.current = true;
+                                                  setInstitution({ ...institution, cloudflare_token: e.target.value.trim() });
+                                                }}
+                                                placeholder="Contoh: eyJhIjoiM2RhMD... (Token dari Cloudflare Zero Trust)"
+                                                className="w-full px-3 py-2 rounded-xl border border-zinc-300 text-xs font-mono focus:outline-none focus:ring-2 focus:ring-orange-500/20 focus:border-orange-500 bg-white pr-10"
+                                              />
+                                              <button
+                                                type="button"
+                                                onClick={() => setShowCloudflareToken(prev => !prev)}
+                                                className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-zinc-400 hover:text-zinc-600 cursor-pointer"
+                                              >
+                                                {showCloudflareToken ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                                              </button>
+                                            </div>
+                                          </div>
+
+                                          <div className="space-y-1">
+                                            <label className="block text-xs font-medium text-zinc-700">Domain Publik Sekolah:</label>
+                                            <input
+                                              type="text"
+                                              value={institution.cloudflare_domain || ''}
+                                              onChange={(e) => {
+                                                isInstitutionDirtyRef.current = true;
+                                                setInstitution({ ...institution, cloudflare_domain: e.target.value.trim() });
+                                              }}
+                                              placeholder="Contoh: ujian.sman1.sch.id"
+                                              className="w-full px-3 py-2 rounded-xl border border-zinc-300 text-xs font-mono focus:outline-none focus:ring-2 focus:ring-orange-500/20 focus:border-orange-500 bg-white"
+                                            />
+                                          </div>
+                                        </div>
+                                      )}
+
+                                      {/* Perintah CLI Cloudflare */}
+                                      <div className="bg-zinc-900 text-zinc-100 p-3 rounded-xl font-mono text-[11px] space-y-1.5">
+                                        <div className="flex items-center justify-between text-zinc-400">
+                                          <span># Jalankan perintah ini di Command Prompt / Terminal server:</span>
+                                          <button
+                                            type="button"
+                                            onClick={() => {
+                                              const cmd = institution.cloudflare_mode === 'token'
+                                                ? `cloudflared tunnel run --token ${(institution.cloudflare_token || '').trim() || '<TOKEN_CLOUDFLARE>'}`
+                                                : 'cloudflared tunnel --url http://localhost:5173';
+                                              navigator.clipboard.writeText(cmd);
+                                              setCopiedCloudflareCmd(true);
+                                              showNotification('Perintah cloudflared berhasil disalin!', 'success');
+                                              setTimeout(() => setCopiedCloudflareCmd(false), 2000);
+                                            }}
+                                            className="text-zinc-300 hover:text-white flex items-center gap-1 text-[10px] cursor-pointer"
+                                          >
+                                            {copiedCloudflareCmd ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
+                                            <span>{copiedCloudflareCmd ? 'Tersalin' : 'Salin Perintah'}</span>
+                                          </button>
+                                        </div>
+                                        <div className="text-orange-400 select-all overflow-x-auto">
+                                          {institution.cloudflare_mode === 'token'
+                                            ? `cloudflared tunnel run --token ${(institution.cloudflare_token || '').trim() || '<TOKEN_CLOUDFLARE>'}`
+                                            : 'cloudflared tunnel --url http://localhost:5173'}
+                                        </div>
+                                      </div>
+
+                                      {/* Sinkronisasi URL Aktif Cloudflare (Manual Paste / Applied URL) */}
+                                      <div className="p-3.5 bg-orange-50/70 border border-orange-200/80 rounded-xl space-y-2">
+                                        <div className="flex items-center gap-1.5">
+                                          <Link2 className="w-3.5 h-3.5 text-orange-700" />
+                                          <span className="text-xs font-bold text-orange-950">Tautkan URL Aktif Cloudflare ke QR Code &amp; Portal Siswa:</span>
+                                        </div>
+                                        <p className="text-[11px] text-orange-900 leading-relaxed">
+                                          Jika Anda menjalankan Quick Tunnel, salin tautan HTTPS yang muncul di terminal (misal: <code className="bg-white/80 px-1 py-0.5 rounded border border-orange-200 text-orange-950 font-mono">https://xxxx.trycloudflare.com</code>) lalu tempel ke bawah dan klik <strong>Terapkan URL</strong>.
+                                        </p>
+                                        <div className="flex gap-2">
+                                          <input
+                                            type="text"
+                                            value={institution.tunnel_custom_url || ''}
+                                            onChange={(e) => {
+                                              isInstitutionDirtyRef.current = true;
+                                              setInstitution({ ...institution, tunnel_custom_url: e.target.value.trim() });
+                                            }}
+                                            placeholder="Contoh: https://exam-school.trycloudflare.com"
+                                            className="flex-1 px-3 py-2 rounded-xl border border-orange-300 text-xs font-mono bg-white focus:outline-none focus:ring-2 focus:ring-orange-500/20 focus:border-orange-500"
+                                          />
+                                          <button
+                                            type="button"
+                                            onClick={() => {
+                                              const updated = {
+                                                ...institution,
+                                                tunnel_custom_url: (institution.tunnel_custom_url || '').trim(),
+                                              };
+                                              storageService.updateInstitution(updated);
+                                              dbService.updateInstitution(updated).catch(() => {});
+                                              setInstitution(updated);
+                                              checkTunnelStatus(true);
+                                              showNotification('URL Cloudflare berhasil diterapkan ke QR Code & Portal Siswa!', 'success');
+                                            }}
+                                            className="px-4 py-2 bg-orange-600 hover:bg-orange-700 text-white rounded-xl text-xs font-semibold shadow-2xs cursor-pointer transition-all shrink-0"
+                                          >
+                                            Terapkan URL
+                                          </button>
+                                          {Boolean(institution.tunnel_custom_url) && (
+                                            <button
+                                              type="button"
+                                              onClick={() => {
+                                                const updated = { ...institution, tunnel_custom_url: '' };
+                                                storageService.updateInstitution(updated);
+                                                dbService.updateInstitution(updated).catch(() => {});
+                                                setInstitution(updated);
+                                                checkTunnelStatus(true);
+                                                showNotification('URL kustom Cloudflare berhasil direset.', 'info');
+                                              }}
+                                              className="px-3 py-2 bg-zinc-200 hover:bg-zinc-300 text-zinc-700 rounded-xl text-xs font-medium cursor-pointer transition-all shrink-0"
+                                              title="Reset tautan kustom"
+                                            >
+                                              Reset
+                                            </button>
+                                          )}
+                                        </div>
+                                      </div>
+                                    </div>
+                                  </div>
+                                )}
+
+                                {/* Tombol Simpan Konfigurasi Tunnel Keseluruhan */}
+                                <div className="flex justify-end pt-2 border-t border-zinc-200">
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      storageService.updateInstitution(institution);
+                                      dbService.updateInstitution(institution).catch(() => {});
+                                      showNotification('Seluruh konfigurasi Cloud Tunneling berhasil disimpan!', 'success');
+                                    }}
+                                    className="inline-flex items-center gap-1.5 px-4 py-2 bg-zinc-900 hover:bg-zinc-800 text-white rounded-xl text-xs font-bold shadow-xs cursor-pointer active:scale-95 transition-all"
+                                  >
+                                    <Save className="w-3.5 h-3.5 text-emerald-400" />
+                                    <span>Simpan Pengaturan Tunnel</span>
+                                  </button>
                                 </div>
                               </div>
                             </div>
@@ -12120,54 +12541,42 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                         )}
                       </div>
 
-                      {/* SUBACCORDION 4: GOOGLE API SPREADSHEET (COMING SOON) */}
+                      {/* SUBACCORDION 4: GOOGLE API SPREADSHEET (AKTIF v1.4) */}
                       <div className="bg-zinc-50/70 border border-zinc-200/80 rounded-xl p-4.5 sm:p-5 transition-all">
                         <div className={`flex flex-col sm:flex-row sm:items-center justify-between gap-4 transition-all ${isSheetsCardOpen ? 'pb-4 border-b border-zinc-200/70' : ''}`}>
                           <div
                             onClick={() => setIsSheetsCardOpen(prev => !prev)}
                             className="flex items-center gap-3.5 cursor-pointer select-none group flex-1"
-                            title={isSheetsCardOpen ? 'Klik untuk menciutkan detail Google Spreadsheet' : 'Klik untuk melihat detail rencana fitur'}
+                            title={isSheetsCardOpen ? 'Klik untuk menciutkan detail Google Spreadsheet' : 'Klik untuk membuka setelan API'}
                           >
                             <div className="w-10 h-10 rounded-xl bg-white border border-zinc-200 flex items-center justify-center shrink-0">
-                              <GoogleSheetsBrandIcon className="w-5 h-5" active={false} />
+                              <GoogleSheetsBrandIcon className="w-5 h-5" active={Boolean(institution.google_sheets_api_key)} />
                             </div>
                             <div>
                               <div className="flex items-center gap-2">
                                 <h4 className="text-xs font-bold text-zinc-900 group-hover:text-emerald-600 transition-colors">
                                   Google API Spreadsheet
                                 </h4>
-                                <span className="px-2 py-0.5 rounded-full text-[9px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">
-                                  Coming Soon
+                                <span className={`px-2 py-0.5 rounded-full text-[9px] font-semibold ${
+                                  institution.google_sheets_api_key
+                                    ? 'bg-emerald-100 text-emerald-800 border border-emerald-300'
+                                    : 'bg-zinc-200 text-zinc-700'
+                                }`}>
+                                  {institution.google_sheets_api_key ? 'Aktif (Siap Tarik Data)' : 'Belum Diatur'}
                                 </span>
                               </div>
                               <p className="text-[11px] text-zinc-500 mt-0.5">
-                                Integrasi ekspor rekap nilai & data kehadiran peserta secara real-time ke Google Sheets
+                                Integrasi penarikan skor, respon gform (timestamp, email, skor) langsung ke menu Rekap Nilai
                               </p>
                             </div>
                           </div>
 
-                          {/* Sakelar Cepat (Disabled) & Tombol SubAccordion Spreadsheet */}
                           <div className="flex items-center gap-2.5 shrink-0 self-end sm:self-center">
-                            <button
-                              type="button"
-                              role="switch"
-                              aria-checked={false}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                showNotification('Fitur Google API Spreadsheet sedang dalam tahap pengembangan (Coming Soon).', 'info');
-                              }}
-                              className="relative inline-flex h-6 w-11 shrink-0 cursor-not-allowed rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out bg-zinc-200 opacity-60"
-                              title="Fitur Google API Spreadsheet segera hadir"
-                            >
-                              <span className="pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow-md transition duration-200 ease-in-out translate-x-0" />
-                            </button>
-
                             <button
                               type="button"
                               onClick={() => setIsSheetsCardOpen(prev => !prev)}
                               className="p-1.5 rounded-lg border border-zinc-200 bg-white hover:bg-zinc-100 active:bg-zinc-200 text-zinc-600 hover:text-zinc-900 shadow-2xs transition-all cursor-pointer flex items-center justify-center"
                               title={isSheetsCardOpen ? 'Tutup Detail Google Spreadsheet' : 'Buka Detail Google Spreadsheet'}
-                              aria-label={isSheetsCardOpen ? 'Tutup Detail Google Spreadsheet' : 'Buka Detail Google Spreadsheet'}
                             >
                               {isSheetsCardOpen ? <ChevronUp className="w-3.5 h-3.5 text-zinc-600" /> : <ChevronDown className="w-3.5 h-3.5 text-zinc-600" />}
                             </button>
@@ -12175,20 +12584,47 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                         </div>
 
                         {isSheetsCardOpen && (
-                          <div className="pt-3.5 space-y-3 animate-in fade-in slide-in-from-top-2 duration-200">
-                            <div className="p-4 rounded-xl bg-gradient-to-br from-emerald-50/60 to-white border border-emerald-200/80 text-xs text-zinc-700 space-y-2">
+                          <div className="pt-3.5 space-y-4 animate-in fade-in slide-in-from-top-2 duration-200 text-xs">
+                            <div className="p-3.5 rounded-xl bg-emerald-50/60 border border-emerald-200 text-xs text-zinc-700 space-y-2">
                               <div className="flex items-center gap-2 text-emerald-800 font-semibold">
                                 <Info className="w-4 h-4 text-emerald-600 shrink-0" />
-                                <span>Fitur Google Spreadsheet API Segera Hadir di Rilis Berikutnya</span>
+                                <span>Integrasi Google Sheets API v4</span>
                               </div>
                               <p className="text-[11px] text-zinc-600 leading-relaxed">
-                                Fitur ini akan menghubungkan ExamGuard langsung dengan lembar kerja Google Sheets secara dua arah:
+                                Fitur ini digunakan untuk menarik data rekap skor Google Form secara instan.
+                                Buat API Key di <strong>Google Cloud Console</strong> dengan mengaktifkan <strong>Google Sheets API</strong>.
+                                Pastikan file Spreadsheet diatur izin share-nya ke: <em>"Siapa saja yang memiliki link dapat melihat"</em>.
                               </p>
-                              <ul className="list-disc pl-5 text-[11px] text-zinc-600 space-y-1">
-                                <li><strong>Rekap Nilai Real-time:</strong> Setiap siswa menyelesaikan ujian, nilai dan riwayat pengerjaan otomatis tertulis ke baris Google Sheets institusi.</li>
-                                <li><strong>Sinkronisasi Peserta Otomatis:</strong> Menarik daftar peserta, rombel, dan sesi langsung dari link spreadsheet resmi.</li>
-                                <li><strong>Dukungan Formula & Analisis Otomatis:</strong> Lembar kerja langsung menghitung rata-rata, daya pembeda, dan statistik kelulusan.</li>
-                              </ul>
+                            </div>
+
+                            <div className="space-y-1.5">
+                              <label className="block text-xs font-bold text-zinc-800">
+                                Google Sheets API Key <span className="text-rose-500">*</span>
+                              </label>
+                              <input
+                                type="text"
+                                value={institution.google_sheets_api_key || ''}
+                                onChange={(e) => setInstitution({ ...institution, google_sheets_api_key: e.target.value })}
+                                placeholder="AIzaSy..."
+                                className="w-full px-3.5 py-2.5 bg-white border border-zinc-300 rounded-xl text-xs font-mono focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500"
+                              />
+                              <p className="text-[10.5px] text-zinc-500">
+                                Kunci API ini hanya disimpan aman di database server untuk keperluan penarikan skor.
+                              </p>
+                            </div>
+
+                            <div className="flex justify-end pt-2">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  storageService.updateInstitution(institution);
+                                  showNotification('Pengaturan Google Sheets API Key berhasil disimpan!', 'success');
+                                }}
+                                className="inline-flex items-center gap-1.5 px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-bold shadow-xs cursor-pointer active:scale-95 transition-all"
+                              >
+                                <Save className="w-3.5 h-3.5" />
+                                <span>Simpan Pengaturan Spreadsheet</span>
+                              </button>
                             </div>
                           </div>
                         )}
@@ -14169,6 +14605,50 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                   placeholder="https://docs.google.com/spreadsheets/d/.../edit"
                   className="w-full px-3 py-2 border border-zinc-300 rounded-lg font-mono text-[11px] focus:ring-2 focus:ring-zinc-900 focus:outline-none"
                 />
+              </div>
+
+              {/* Blok Pengaturan Bobot & Formula Nilai (F4) */}
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 p-3.5 bg-emerald-50/50 border border-emerald-200/80 rounded-xl">
+                <div>
+                  <label className="block text-[11px] font-bold text-zinc-800 mb-1">
+                    Nilai Maksimal Soal (Skor Max)
+                  </label>
+                  <input
+                    type="number"
+                    name="score_max"
+                    min="1"
+                    step="0.01"
+                    defaultValue={editingExam?.score_max ?? 100}
+                    className="w-full px-3 py-2 bg-white border border-zinc-300 rounded-lg font-mono text-xs focus:ring-2 focus:ring-emerald-600 focus:outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-bold text-zinc-800 mb-1">
+                    Bobot Skala Akhir (Max 100)
+                  </label>
+                  <input
+                    type="number"
+                    name="score_weight"
+                    min="1"
+                    max="100"
+                    step="0.01"
+                    defaultValue={editingExam?.score_weight ?? 100}
+                    className="w-full px-3 py-2 bg-white border border-zinc-300 rounded-lg font-mono text-xs focus:ring-2 focus:ring-emerald-600 focus:outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-bold text-zinc-800 mb-1">
+                    Formula Konversi Nilai
+                  </label>
+                  <select
+                    name="score_formula"
+                    defaultValue={(editingExam?.score_formula || 'linear').toLowerCase()}
+                    className="w-full px-3 py-2 bg-white border border-zinc-300 rounded-lg text-xs focus:ring-2 focus:ring-emerald-600 focus:outline-none"
+                  >
+                    <option value="linear">Linear: (Skor / Max) × Bobot</option>
+                    <option value="raw">Nilai Mentah Langsung (Max 100)</option>
+                  </select>
+                </div>
               </div>
 
               {/* Blok Token Mulai & Token Selesai Ujian */}

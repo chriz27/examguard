@@ -342,6 +342,35 @@ db.exec(`
     updated_at    TEXT NOT NULL DEFAULT (datetime('now'))
   );
 
+  CREATE TABLE IF NOT EXISTS admin_bypass_pin (
+    id            TEXT PRIMARY KEY DEFAULT 'singleton',
+    current_pin   TEXT NOT NULL DEFAULT '000000',
+    generated_at  TEXT NOT NULL DEFAULT (datetime('now')),
+    expires_at    TEXT NOT NULL DEFAULT (datetime('now', '+10 minutes')),
+    usage_count   INTEGER NOT NULL DEFAULT 0
+  );
+
+  CREATE TABLE IF NOT EXISTS exam_scores (
+    id                 TEXT PRIMARY KEY,
+    exam_session_id    TEXT NOT NULL,
+    student_id         TEXT,
+    student_email      TEXT NOT NULL DEFAULT '',
+    score_raw          REAL DEFAULT 0,
+    score_max          REAL DEFAULT 100,
+    score_final        REAL DEFAULT 0,
+    submission_time    TEXT DEFAULT '',
+    source             TEXT NOT NULL DEFAULT 'gform' CHECK(source IN ('gform','manual','import')),
+    status             TEXT NOT NULL DEFAULT 'draft' CHECK(status IN ('draft','locked_hidden','locked_published')),
+    pulled_at          TEXT NOT NULL DEFAULT (datetime('now')),
+    updated_at         TEXT NOT NULL DEFAULT (datetime('now')),
+    FOREIGN KEY (exam_session_id) REFERENCES exam_sessions(id) ON DELETE CASCADE,
+    FOREIGN KEY (student_id)      REFERENCES users(id)         ON DELETE SET NULL
+  );
+
+  CREATE UNIQUE INDEX IF NOT EXISTS idx_scores_unique  ON exam_scores(exam_session_id, student_email);
+  CREATE INDEX IF NOT EXISTS idx_scores_session ON exam_scores(exam_session_id);
+  CREATE INDEX IF NOT EXISTS idx_scores_student ON exam_scores(student_id);
+
   CREATE INDEX IF NOT EXISTS idx_error_logs_timestamp ON system_error_logs(timestamp DESC);
   CREATE INDEX IF NOT EXISTS idx_error_logs_level     ON system_error_logs(level);
 `);
@@ -367,6 +396,26 @@ try {
 } catch (_) {}
 try {
   rawDb.exec(`CREATE INDEX IF NOT EXISTS idx_users_login_token ON users(login_token);`);
+} catch (_) {}
+
+// Migration v1.4
+try {
+  rawDb.exec(`ALTER TABLE institution ADD COLUMN google_sheets_api_key TEXT DEFAULT '';`);
+} catch (_) {}
+try {
+  rawDb.exec(`ALTER TABLE institution ADD COLUMN max_violations INTEGER NOT NULL DEFAULT 3;`);
+} catch (_) {}
+try {
+  rawDb.exec(`ALTER TABLE exam_sessions ADD COLUMN score_max REAL NOT NULL DEFAULT 100;`);
+} catch (_) {}
+try {
+  rawDb.exec(`ALTER TABLE exam_sessions ADD COLUMN score_weight REAL NOT NULL DEFAULT 100;`);
+} catch (_) {}
+try {
+  rawDb.exec(`ALTER TABLE exam_sessions ADD COLUMN score_formula TEXT NOT NULL DEFAULT 'linear';`);
+} catch (_) {}
+try {
+  rawDb.exec(`ALTER TABLE exam_sessions ADD COLUMN score_status TEXT NOT NULL DEFAULT 'draft';`);
 } catch (_) {}
 
 // ─── Seed Data Default ────────────────────────────────────────────────────────
@@ -473,6 +522,8 @@ function rowToInstitution(r) {
     google_oauth_verified: intToBool(r.google_oauth_verified),
     google_oauth_verified_email: r.google_oauth_verified_email || '',
     google_oauth_verified_at: r.google_oauth_verified_at || '',
+    google_sheets_api_key: r.google_sheets_api_key || '',
+    max_violations: Number(r.max_violations) || 3,
     updated_at: r.updated_at,
   };
 }
@@ -525,8 +576,30 @@ function rowToExamSession(r) {
     start_time: r.start_time,
     end_time: r.end_time,
     duration_minutes: r.duration_minutes,
+    score_max: Number(r.score_max !== undefined && r.score_max !== null ? r.score_max : 100),
+    score_weight: Number(r.score_weight !== undefined && r.score_weight !== null ? r.score_weight : 100),
+    score_formula: r.score_formula || 'linear',
+    score_status: r.score_status || 'draft',
     created_at: r.created_at,
     updated_at: r.updated_at,
+  };
+}
+
+function rowToScore(r) {
+  if (!r) return null;
+  return {
+    id: r.id,
+    exam_session_id: r.exam_session_id,
+    student_id: r.student_id || null,
+    student_email: r.student_email || '',
+    score_raw: Number(r.score_raw || 0),
+    score_max: Number(r.score_max || 100),
+    score_final: Number(r.score_final || 0),
+    submission_time: r.submission_time || '',
+    source: r.source || 'gform',
+    status: r.status || 'draft',
+    pulled_at: r.pulled_at || '',
+    updated_at: r.updated_at || '',
   };
 }
 
@@ -601,12 +674,12 @@ const stmts = {
       idle_timeout_minutes,gps_enabled,center_lat,center_lng,max_radius_meters,
       gmaps_url,auth_method,google_oauth_enabled,google_client_id,google_client_secret,
       recaptcha_enabled,recaptcha_site_key,recaptcha_secret_key,recaptcha_version,
-      finish_token_lead_minutes,browser_permissions,google_oauth_verified,google_oauth_verified_email,google_oauth_verified_at,lock_device_enabled,ngrok_authtoken,updated_at)
+      finish_token_lead_minutes,browser_permissions,google_oauth_verified,google_oauth_verified_email,google_oauth_verified_at,lock_device_enabled,ngrok_authtoken,google_sheets_api_key,max_violations,updated_at)
     VALUES (@id,@name,@npsn,@logo_url,@education_level,@allowed_grades,
       @idle_timeout_minutes,@gps_enabled,@center_lat,@center_lng,@max_radius_meters,
       @gmaps_url,@auth_method,@google_oauth_enabled,@google_client_id,@google_client_secret,
       @recaptcha_enabled,@recaptcha_site_key,@recaptcha_secret_key,@recaptcha_version,
-      @finish_token_lead_minutes,@browser_permissions,@google_oauth_verified,@google_oauth_verified_email,@google_oauth_verified_at,@lock_device_enabled,@ngrok_authtoken,@updated_at)
+      @finish_token_lead_minutes,@browser_permissions,@google_oauth_verified,@google_oauth_verified_email,@google_oauth_verified_at,@lock_device_enabled,@ngrok_authtoken,@google_sheets_api_key,@max_violations,@updated_at)
     ON CONFLICT(id) DO UPDATE SET
       name=excluded.name,npsn=excluded.npsn,logo_url=excluded.logo_url,
       education_level=excluded.education_level,allowed_grades=excluded.allowed_grades,
@@ -624,6 +697,8 @@ const stmts = {
       google_oauth_verified_at=excluded.google_oauth_verified_at,
       lock_device_enabled=excluded.lock_device_enabled,
       ngrok_authtoken=excluded.ngrok_authtoken,
+      google_sheets_api_key=excluded.google_sheets_api_key,
+      max_violations=excluded.max_violations,
       updated_at=excluded.updated_at
   `),
 
@@ -669,10 +744,10 @@ const stmts = {
   insertExamSession: db.prepare(`
     INSERT INTO exam_sessions (id,subject,title,session_group,description,grade_level,
       is_active,is_archived,gform_base_url,respon_base_url,exam_token,finish_token,
-      start_time,end_time,duration_minutes,created_at,updated_at)
+      start_time,end_time,duration_minutes,score_max,score_weight,score_formula,score_status,created_at,updated_at)
     VALUES (@id,@subject,@title,@session_group,@description,@grade_level,
       @is_active,@is_archived,@gform_base_url,@respon_base_url,@exam_token,@finish_token,
-      @start_time,@end_time,@duration_minutes,@created_at,@updated_at)
+      @start_time,@end_time,@duration_minutes,@score_max,@score_weight,@score_formula,@score_status,@created_at,@updated_at)
   `),
   updateExamSession: db.prepare(`
     UPDATE exam_sessions SET
@@ -681,6 +756,7 @@ const stmts = {
       gform_base_url=@gform_base_url,respon_base_url=@respon_base_url,
       exam_token=@exam_token,finish_token=@finish_token,
       start_time=@start_time,end_time=@end_time,duration_minutes=@duration_minutes,
+      score_max=@score_max,score_weight=@score_weight,score_formula=@score_formula,score_status=@score_status,
       updated_at=@updated_at
     WHERE id=@id
   `),
@@ -812,6 +888,53 @@ const stmts = {
   clearActiveBroadcast: db.prepare(`
     UPDATE active_broadcast SET message='', scheduled_at=NULL, broadcast_id='', updated_at=datetime('now') WHERE id='singleton'
   `),
+
+  // Admin Bypass PIN (v1.4)
+  getBypassPin: db.prepare("SELECT * FROM admin_bypass_pin WHERE id='singleton'"),
+  upsertBypassPin: db.prepare(`
+    INSERT INTO admin_bypass_pin (id, current_pin, generated_at, expires_at, usage_count)
+    VALUES ('singleton', @current_pin, @generated_at, @expires_at, @usage_count)
+    ON CONFLICT(id) DO UPDATE SET
+      current_pin=excluded.current_pin,
+      generated_at=excluded.generated_at,
+      expires_at=excluded.expires_at,
+      usage_count=excluded.usage_count
+  `),
+  incrementBypassPinUsage: db.prepare(`
+    UPDATE admin_bypass_pin SET usage_count = usage_count + 1 WHERE id='singleton'
+  `),
+
+  // Exam Scores (v1.4)
+  getAllScores: db.prepare('SELECT * FROM exam_scores ORDER BY updated_at DESC'),
+  getScoresBySession: db.prepare('SELECT * FROM exam_scores WHERE exam_session_id=? ORDER BY student_email ASC'),
+  getScoreByStudentSession: db.prepare('SELECT * FROM exam_scores WHERE student_id=? AND exam_session_id=?'),
+  getScoreByEmailSession: db.prepare('SELECT * FROM exam_scores WHERE student_email=? AND exam_session_id=?'),
+  getApprovedScoresByStudent: db.prepare(`
+    SELECT s.*, e.title as exam_title, e.subject as exam_subject, e.session_group as exam_group
+    FROM exam_scores s
+    JOIN exam_sessions e ON s.exam_session_id = e.id
+    WHERE s.student_id=? AND s.status='locked_published'
+    ORDER BY s.updated_at DESC
+  `),
+  upsertScore: db.prepare(`
+    INSERT INTO exam_scores (id, exam_session_id, student_id, student_email, score_raw, score_max, score_final, submission_time, source, status, pulled_at, updated_at)
+    VALUES (@id, @exam_session_id, @student_id, @student_email, @score_raw, @score_max, @score_final, @submission_time, @source, @status, @pulled_at, @updated_at)
+    ON CONFLICT(exam_session_id, student_email) DO UPDATE SET
+      student_id=COALESCE(excluded.student_id, exam_scores.student_id),
+      score_raw=excluded.score_raw,
+      score_max=excluded.score_max,
+      score_final=excluded.score_final,
+      submission_time=excluded.submission_time,
+      source=excluded.source,
+      status=excluded.status,
+      pulled_at=excluded.pulled_at,
+      updated_at=excluded.updated_at
+  `),
+  updateScoreStatusBySession: db.prepare(`
+    UPDATE exam_scores SET status=@status, updated_at=datetime('now') WHERE exam_session_id=@exam_session_id
+  `),
+  deleteScore: db.prepare('DELETE FROM exam_scores WHERE id=?'),
+  deleteScoresBySession: db.prepare('DELETE FROM exam_scores WHERE exam_session_id=?'),
 };
 
 // ─── API Handler Functions ────────────────────────────────────────────────────
@@ -863,6 +986,8 @@ const dbApi = {
       google_oauth_verified_at: safeStr(data.google_oauth_verified_at, current.google_oauth_verified_at || ''),
       lock_device_enabled: boolToInt(data.lock_device_enabled !== undefined ? data.lock_device_enabled : (current.lock_device_enabled !== undefined ? current.lock_device_enabled : true)),
       ngrok_authtoken: safeStr(data.ngrok_authtoken, current.ngrok_authtoken || ''),
+      google_sheets_api_key: safeStr(data.google_sheets_api_key, current.google_sheets_api_key || ''),
+      max_violations: Number(data.max_violations !== undefined ? data.max_violations : (current.max_violations || 3)),
       updated_at: now,
     });
     return this.getInstitution();
@@ -1105,9 +1230,9 @@ const dbApi = {
     const user = this.getUserById(studentId);
     if (!user) throw new Error('Data peserta tidak ditemukan.');
     if (!user.password) {
-      this.saveUser({ id: studentId, google_linked: false, google_id: null, google_email: null, google_linked_at: null, password: safeStr(user.nis || user.nisn, '').trim() });
+      this.saveUser({ id: studentId, email: '', google_linked: false, google_id: null, google_email: null, google_linked_at: null, password: safeStr(user.nis || user.nisn, '').trim() });
     } else {
-      this.saveUser({ id: studentId, google_linked: false, google_id: null, google_email: null, google_linked_at: null });
+      this.saveUser({ id: studentId, email: '', google_linked: false, google_id: null, google_email: null, google_linked_at: null });
     }
     return this.getUserById(studentId);
   },
@@ -1248,6 +1373,10 @@ const dbApi = {
       start_time: safeStr(data.start_time, '').trim(),
       end_time: safeStr(data.end_time, '').trim(),
       duration_minutes: parseInt(data.duration_minutes, 10) || 60,
+      score_max: Number(data.score_max !== undefined && data.score_max !== null ? data.score_max : (existing?.score_max || 100)),
+      score_weight: Number(data.score_weight !== undefined && data.score_weight !== null ? data.score_weight : (existing?.score_weight || 100)),
+      score_formula: safeStr(data.score_formula, existing?.score_formula || 'linear').trim(),
+      score_status: safeStr(data.score_status, existing?.score_status || 'draft').trim(),
       created_at: existing ? existing.created_at : (data.created_at || now),
       updated_at: now,
     };
@@ -1688,6 +1817,155 @@ const dbApi = {
     const empty = { id: 'singleton', message: '', scheduled_at: null, broadcast_id: '' };
     broadcast('broadcast_updated', { broadcast: empty });
     return empty;
+  },
+
+  // ── Admin Bypass PIN (v1.4) ───────────────────────────────────────────────
+  getOrGenerateBypassPin(forceRegenerate = false) {
+    const now = new Date();
+    if (!forceRegenerate) {
+      const row = stmts.getBypassPin.get();
+      if (row && row.current_pin && row.expires_at) {
+        const expiresAt = new Date(row.expires_at);
+        if (expiresAt > now) {
+          const remainingSeconds = Math.max(0, Math.round((expiresAt - now) / 1000));
+          return {
+            success: true,
+            pin: row.current_pin,
+            expires_at: row.expires_at,
+            remaining_seconds: remainingSeconds,
+            usage_count: row.usage_count || 0,
+          };
+        }
+      }
+    }
+
+    // Generate PIN 6 digit baru
+    const newPin = Math.floor(100000 + Math.random() * 900000).toString();
+    const expiresAt = new Date(now.getTime() + 10 * 60 * 1000).toISOString();
+    const generatedAt = now.toISOString();
+
+    stmts.upsertBypassPin.run({
+      current_pin: newPin,
+      generated_at: generatedAt,
+      expires_at: expiresAt,
+      usage_count: 0,
+    });
+
+    return {
+      success: true,
+      pin: newPin,
+      expires_at: expiresAt,
+      remaining_seconds: 600,
+      usage_count: 0,
+    };
+  },
+
+  validateBypassPin(pin, purpose = 'gps', studentId = null, examSessionId = null) {
+    const inputPin = String(pin || '').trim();
+    if (!inputPin || inputPin.length !== 6) {
+      return { success: false, message: 'PIN harus terdiri dari 6 digit angka.' };
+    }
+
+    const currentInfo = this.getOrGenerateBypassPin();
+    if (inputPin !== currentInfo.pin) {
+      return { success: false, message: 'PIN Akses Khusus salah atau telah kedaluwarsa.' };
+    }
+
+    // PIN Valid! Increment usage count
+    stmts.incrementBypassPinUsage.run();
+
+    // Jika purpose unlock ujian, lakukan unlock otomatis di database
+    if (purpose === 'unlock' && studentId && examSessionId) {
+      try {
+        this.proctorUnlockAttempt(studentId, examSessionId);
+      } catch (_) {}
+    }
+
+    return {
+      success: true,
+      message: 'PIN berhasil diverifikasi!',
+      purpose,
+      verified_at: new Date().toISOString(),
+    };
+  },
+
+  // ── Exam Scores (v1.4) ────────────────────────────────────────────────────
+  getScores(examSessionId = null) {
+    if (examSessionId) {
+      return stmts.getScoresBySession.all(examSessionId).map(rowToScore);
+    }
+    return stmts.getAllScores.all().map(rowToScore);
+  },
+
+  getStudentApprovedScores(studentId) {
+    if (!studentId) return [];
+    return stmts.getApprovedScoresByStudent.all(studentId).map(r => ({
+      ...rowToScore(r),
+      exam_title: r.exam_title || '',
+      exam_subject: r.exam_subject || '',
+      exam_group: r.exam_group || '',
+    }));
+  },
+
+  saveScore(data) {
+    const id = data.id || generateUUID();
+    const now = new Date().toISOString();
+    const session = data.exam_session_id ? this.getExamSessionById(data.exam_session_id) : null;
+    const scoreMax = Math.max(1, Number(data.score_max || session?.score_max || 100) || 100);
+    const scoreWeight = Math.max(1, Number(data.score_weight || session?.score_weight || 100) || 100);
+    const formula = String(data.score_formula || session?.score_formula || 'linear').toLowerCase();
+    const rawScore = Number(data.score_raw || 0);
+
+    // Hitung calculated score (format 00.00, maks 100)
+    let finalScore = formula === 'raw'
+      ? rawScore
+      : (rawScore / scoreMax) * scoreWeight;
+    if (data.score_final !== undefined && data.score_final !== null && data.score_final !== '') {
+      finalScore = Number(data.score_final);
+    }
+    finalScore = Math.max(0, Math.min(100, Math.round(finalScore * 100) / 100));
+
+    const payload = {
+      id,
+      exam_session_id: data.exam_session_id,
+      student_id: data.student_id || null,
+      student_email: String(data.student_email || '').trim().toLowerCase(),
+      score_raw: rawScore,
+      score_max: scoreMax,
+      score_final: finalScore,
+      submission_time: data.submission_time || now,
+      source: data.source || 'manual',
+      status: data.status || 'draft',
+      pulled_at: data.pulled_at || now,
+      updated_at: now,
+    };
+
+    stmts.upsertScore.run(payload);
+    const saved = db.prepare('SELECT * FROM exam_scores WHERE id=?').get(id) ||
+                  stmts.getScoreByEmailSession.get(payload.student_email, payload.exam_session_id);
+    return rowToScore(saved);
+  },
+
+  updateSessionScoreStatus(examSessionId, status) {
+    if (!['draft', 'locked_hidden', 'locked_published'].includes(status)) {
+      throw new Error('Status nilai tidak valid.');
+    }
+    stmts.updateScoreStatusBySession.run({ exam_session_id: examSessionId, status });
+    const exam = this.getExamSessionById(examSessionId);
+    if (exam) {
+      this.saveExamSession({ ...exam, score_status: status });
+    }
+    return { success: true, examSessionId, status };
+  },
+
+  deleteScore(id) {
+    stmts.deleteScore.run(id);
+    return true;
+  },
+
+  deleteScoresBySession(examSessionId) {
+    stmts.deleteScoresBySession.run(examSessionId);
+    return true;
   },
 
   // ── Full System Data (Backup/Restore) ─────────────────────────────────────

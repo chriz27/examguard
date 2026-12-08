@@ -1,8 +1,8 @@
 {
   "name": "ExamGuard",
-  "version": "1.3.0",
-  "release_name": "ExamGuard v1.3.0 Production Release",
-  "build_timestamp": "2026-11-27T13:30:00.000000",
+  "version": "1.4.0",
+  "release_name": "ExamGuard v1.4.0 Production Release",
+  "build_timestamp": "2026-12-01T00:00:00.000000",
   "min_php_version": "8.0",
   "author": "Fandi dari Jawa tech",
   "required_files": [
@@ -16,19 +16,19 @@
     "api/examguard.db-shm"
   ],
   "changelog": [
-    "Mode Offline & Online: Deteksi otomatis lingkungan server cPanel, Cloud Ngrok HTTPS, dan Wi-Fi Lokal.",
-    "Integrasi Cloud Tunneling Ngrok: Koneksi HTTPS aman bebas error izin kamera, mikrofon, dan GPS pada ponsel siswa.",
-    "Manajemen Ngrok Authtoken: Form input token dengan fitur sembunyikan/lihat token dan proteksi enkripsi admin.",
-    "Hardening Keamanan Data Rahasia (Masking): Sanitasi kredensial Google Client Secret, reCAPTCHA Secret Key, dan Ngrok Authtoken agar tidak bocor ke browser peserta.",
-    "Perbaikan login proktor: Validasi kata sandi terenkripsi & sinkronisasi multi-role proktor.",
-    "Fitur Reset Password Peserta: Sinkronisasi instan ke database dan cache lokal.",
-    "Akses Form Admin Tersembunyi: 7x ketuk logo sekolah untuk membuka login admin, ketukan ke-8 untuk mengunci kembali ke portal siswa.",
-    "Accordion Terpadu Pengaturan Google: 4 sub-bagian (OAuth, reCAPTCHA, Google Drive Coming Soon, Sheets Coming Soon).",
-    "Dukungan Unggah Berkas JSON Service Account reCAPTCHA langsung dari dashboard.",
-    "Menu Rekap Nilai (Coming Soon untuk rilis v2.0.0 auto-sync nilai Google Forms).",
-    "Pusat Pembaruan Sistem (OTA Update Hub): Panduan 5 langkah & rekomendasi backup data sebelum update.",
-    "Modal QR Code Portal Siswa Otomatis: Menghasilkan barcode instan sesuai URL aktif (Ngrok/Wi-Fi/cPanel).",
-    "SQLite Concurrency Hardening: PRAGMA busy_timeout = 5000, WAL mode, ACID compliance."
+    "Fitur PIN Bypass Admin (6 Digit, 10 Menit Refresh) untuk Izin GPS (ketuk 3x Posisi Saya) dan Buka Kunci Red Screen (ketuk 3x icon gembok). PIN otomatis hangus saat peserta logout.",
+    "Integrasi Google Sheets API v4 untuk menarik respon Google Form (Timestamp, Email, Skor) secara otomatis dan aman.",
+    "Menu Rekap Nilai 2-Tier: Tingkat 1 Daftar Ujian -> Tingkat 2 Daftar Peserta & Nilai dengan filter Rombel/Ruang, Input Manual, dan Export Excel CSV.",
+    "Pengaturan Formula Bobot Penilaian ((Skor/Max) x Bobot) dengan format baku 00.00 dan batas maksimal 100.",
+    "Sistem Lifecycle Nilai 3 Status: Draf (bisa tarik ulang), Kunci & Sembunyi (tidak dikirim ke peserta), Kunci & Terbitkan (peserta dapat melihat nilai).",
+    "Login SuperAdmin SSO Opsional menggunakan Akun Google resmi yang terdaftar di pengaturan OAuth.",
+    "Badge Jumlah Pelanggaran Dinamis (2/3) pada bilah navigasi atas lembar soal dengan popup balon keterangan.",
+    "Pemeriksaan Pelanggaran Berkala Tiap 3 Menit Adaptif dengan Jitter ±20s tanpa membebani server dan 100% aman tanpa reload iframe Google Form.",
+    "Pemeriksaan Mode Layar Penuh (Fullscreen) di background frontend tiap 60 detik khusus di laman soal.",
+    "Tombol Lihat Nilai Resmi di Card Identitas Beranda Siswa berdampingan rapi dengan tombol Ubah Password.",
+    "Reset SSO Siswa Otomatis Mengosongkan Email Tersimpan.",
+    "Perbaikan Komprehensif iOS Safari: Deteksi perpindahan tab via pagehide/pageshow, deteksi fullscreen via rasio viewport tinggi, dan audio alarm darurat persisten.",
+    "CI/CD GitHub Actions: Otomatisasi kompilasi Vite dan pembuatan paket rilis ZIP serta release branch untuk pembaruan online 1-klik."
   ],
-  "cpanel_update_note": "Khusus pembaruan di server cPanel, wajib mengunggah berkas rilis kompilasi examguard-v1.3.0-cpanel.zip atau menggunakan 1-Klik Otomatis jika paket rilis terhubung di GitHub Releases."
+  "cpanel_update_note": "Khusus pembaruan di server cPanel, wajib mengunggah berkas rilis kompilasi examguard-v1.4.0-cpanel.zip atau menggunakan 1-Klik Otomatis jika paket rilis terhubung di GitHub Releases."
 }

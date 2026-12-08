@@ -50,8 +50,11 @@ import {
   Crosshair,
   Home,
   Navigation,
+  Award,
+  FileSpreadsheet,
 } from 'lucide-react';
 import { storageService, convertGoogleFormUrl, subscribeSync, getOrCreateDeviceId } from '../../services/storageService';
+import { dbService } from '../../services/dbService';
 import { APP_VERSION } from '../../constants/appVersion';
 import {
   calculateHaversineDistance,
@@ -161,6 +164,42 @@ function MobileSchoolHeader({ schoolName, gradeLabel }) {
       </div>
     </div>
   );
+}
+
+// Generator nada alarm WAV PCM murni (offline & kompatibel hardware audio channel iOS Safari)
+function createIosAlarmWavDataUrl() {
+  try {
+    const sampleRate = 8000;
+    const durationSec = 0.6;
+    const numSamples = Math.floor(sampleRate * durationSec);
+    const buffer = new ArrayBuffer(44 + numSamples);
+    const view = new DataView(buffer);
+    const writeStr = (off, str) => { for (let i = 0; i < str.length; i++) view.setUint8(off + i, str.charCodeAt(i)); };
+    writeStr(0, 'RIFF');
+    view.setUint32(4, 36 + numSamples, true);
+    writeStr(8, 'WAVE');
+    writeStr(12, 'fmt ');
+    view.setUint32(16, 16, true);
+    view.setUint16(20, 1, true);
+    view.setUint16(22, 1, true);
+    view.setUint32(24, sampleRate, true);
+    view.setUint32(28, sampleRate, true);
+    view.setUint16(32, 1, true);
+    view.setUint16(34, 8, true);
+    writeStr(36, 'data');
+    view.setUint32(40, numSamples, true);
+    for (let i = 0; i < numSamples; i++) {
+      const freq = (Math.floor(i / 1200) % 2 === 0) ? 1150 : 880;
+      const val = Math.sin((2 * Math.PI * freq * i) / sampleRate);
+      view.setUint8(44 + i, Math.floor((val * 0.85 + 1) * 127));
+    }
+    const bytes = new Uint8Array(buffer);
+    let bin = '';
+    for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+    return 'data:audio/wav;base64,' + btoa(bin);
+  } catch {
+    return '';
+  }
 }
 
 export default function StudentPortal({ currentUser: propCurrentUser, onLogout }) {
@@ -447,6 +486,8 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
         try {
           sessionStorage.removeItem(`examguard_preflight_passed_${currentUser?.id}`);
           localStorage.removeItem(`examguard_preflight_passed_${currentUser?.id}`);
+          sessionStorage.removeItem(`examguard_gps_bypassed_${currentUser?.id}`);
+          setGpsPinBypassed(false);
         } catch { }
         if (onLogout) onLogout();
       },
@@ -524,7 +565,12 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
   const [appModeConfig, setAppModeConfig] = useState(() => storageService.getAppModeConfig());
   const isProduction = appModeConfig?.app_mode === 'production';
   const isSimMode = !isProduction;
-  const effectiveGpsOverride = isSimMode && (gpsSimulatedOverride || Boolean(appModeConfig?.bypass_gps));
+  const [gpsPinBypassed, setGpsPinBypassed] = useState(() => {
+    try {
+      return Boolean(currentUser?.id && sessionStorage.getItem(`examguard_gps_bypassed_${currentUser.id}`) === 'true');
+    } catch { return false; }
+  });
+  const effectiveGpsOverride = gpsPinBypassed || (isSimMode && (gpsSimulatedOverride || Boolean(appModeConfig?.bypass_gps)));
 
   // Izin Peramban Institusi & Status Evaluasi
   const browserPerms = typeof institution?.browser_permissions === 'string'
@@ -945,6 +991,36 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
   const [remainingSeconds, setRemainingSeconds] = useState(0);
   const [isLocked, setIsLocked] = useState(false);
   const [lockReason, setLockReason] = useState('');
+
+  // Nilai Resmi Siswa (F9 v1.4)
+  const [showScoresModal, setShowScoresModal] = useState(false);
+  const [studentApprovedScores, setStudentApprovedScores] = useState([]);
+  const [loadingScores, setLoadingScores] = useState(false);
+
+  // PIN Bypass Admin (F1 v1.4 - GPS & Red Screen Unlock)
+  const [showPinModal, setShowPinModal] = useState(false);
+  const [pinPurpose, setPinPurpose] = useState('gps'); // 'gps' | 'unlock'
+  const [pinInput, setPinInput] = useState('');
+  const [pinError, setPinError] = useState('');
+  const [validatingPin, setValidatingPin] = useState(false);
+  const gpsTripleTapRef = useRef({ count: 0, lastTime: 0 });
+  const lockTripleTapRef = useRef({ count: 0, lastTime: 0 });
+
+  // Violation Header Balloon (F6 v1.4) & iOS Sync Refs
+  const [showViolationBalloon, setShowViolationBalloon] = useState(false);
+  const pendingIosWarningRef = useRef(false);
+  const iosAlarmWavUrl = React.useMemo(() => createIosAlarmWavDataUrl(), []);
+  const fallbackAudioRef = useRef(null);
+
+  useEffect(() => {
+    if (!iosAlarmWavUrl || typeof Audio === 'undefined') return;
+    try {
+      const audioEl = new Audio(iosAlarmWavUrl);
+      audioEl.preload = 'auto';
+      audioEl.setAttribute('playsinline', '');
+      fallbackAudioRef.current = audioEl;
+    } catch { }
+  }, [iosAlarmWavUrl]);
   const [copiedToken, setCopiedToken] = useState(false);
   const [showFinishConfirmModal, setShowFinishConfirmModal] = useState(false);
   const [showRefreshConfirmModal, setShowRefreshConfirmModal] = useState(false);
@@ -1045,6 +1121,10 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
                   document.msExitFullscreen().catch(() => { });
                 }
               }
+            } catch { }
+            try {
+              sessionStorage.removeItem(`examguard_gps_bypassed_${currentUser?.id}`);
+              setGpsPinBypassed(false);
             } catch { }
             onLogout();
           },
@@ -1470,6 +1550,17 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
           message: 'Pemeriksaan lokasi GPS dinonaktifkan oleh sekolah (Bebas lokasi)',
         },
       }));
+    } else if (gpsPinBypassed || (typeof window !== 'undefined' && currentUser?.id && sessionStorage.getItem(`examguard_gps_bypassed_${currentUser.id}`) === 'true')) {
+      setPreflightStatus((prev) => ({
+        ...prev,
+        gps: {
+          checking: false,
+          passed: true,
+          distance: 0,
+          accuracy: 10,
+          message: 'Izin Lokasi Di-Bypass oleh Pengawas (PIN Valid)',
+        },
+      }));
     } else if (isSimMode && appMode.bypass_gps) {
       setPreflightStatus((prev) => ({
         ...prev,
@@ -1598,6 +1689,113 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
   // ========================================================
   // HANDLER INTERAKTIF PERIZINAN RIIL BROWSER PESERTA
   // ========================================================
+
+  // Format Nilai 00.00 / max 100 (F4 & F9)
+  const formatScoreDisplay = (val) => {
+    const num = Math.min(100, Math.max(0, Number(val) || 0));
+    const rounded = Math.round(num * 100) / 100;
+    if (rounded >= 100) return '100';
+    const fixed = rounded.toFixed(2);
+    return rounded < 10 ? `0${fixed}` : fixed;
+  };
+
+  // Triple-tap Handler untuk Bypass GPS & Buka Kunci Layar (F1 v1.4)
+  const handleGpsTripleTap = () => {
+    const now = Date.now();
+    if (now - gpsTripleTapRef.current.lastTime < 650) {
+      gpsTripleTapRef.current.count += 1;
+    } else {
+      gpsTripleTapRef.current.count = 1;
+    }
+    gpsTripleTapRef.current.lastTime = now;
+
+    if (gpsTripleTapRef.current.count >= 3) {
+      gpsTripleTapRef.current.count = 0;
+      setPinPurpose('gps');
+      setPinInput('');
+      setPinError('');
+      setShowPinModal(true);
+    }
+  };
+
+  const handleLockTripleTap = () => {
+    const now = Date.now();
+    if (now - lockTripleTapRef.current.lastTime < 650) {
+      lockTripleTapRef.current.count += 1;
+    } else {
+      lockTripleTapRef.current.count = 1;
+    }
+    lockTripleTapRef.current.lastTime = now;
+
+    if (lockTripleTapRef.current.count >= 3) {
+      lockTripleTapRef.current.count = 0;
+      setPinPurpose('unlock');
+      setPinInput('');
+      setPinError('');
+      setShowPinModal(true);
+    }
+  };
+
+  const handleSubmitBypassPin = async (e) => {
+    if (e && e.preventDefault) e.preventDefault();
+    if (!pinInput || pinInput.trim().length !== 6) {
+      setPinError('Masukkan 6 digit angka PIN khusus dari pengawas.');
+      return;
+    }
+    setValidatingPin(true);
+    setPinError('');
+    try {
+      const res = await dbService.validateBypassPin(
+        pinInput.trim(),
+        pinPurpose,
+        currentUser?.id,
+        activeExam?.id
+      );
+
+      if (res && res.success) {
+        setShowPinModal(false);
+        setPinInput('');
+        if (pinPurpose === 'gps') {
+          try {
+            if (currentUser?.id) {
+              sessionStorage.setItem(`examguard_gps_bypassed_${currentUser.id}`, 'true');
+            }
+          } catch { }
+          setGpsPinBypassed(true);
+          setPreflightStatus(prev => ({
+            ...prev,
+            gps: {
+              checking: false,
+              passed: true,
+              distance: 0,
+              accuracy: 10,
+              message: 'Izin Lokasi Di-Bypass oleh Pengawas (PIN Valid)',
+            },
+          }));
+          showNotification('Bypass GPS berhasil diverifikasi dengan izin pengawas!', 'success');
+        } else if (pinPurpose === 'unlock') {
+          setIsLocked(false);
+          setLockReason('');
+          stopContinuousWarningAlarm();
+          if (activeAttempt) {
+            setActiveAttempt(prev => ({ ...prev, status: 'UNLOCKED' }));
+          }
+          try {
+            if (document.documentElement.requestFullscreen) {
+              document.documentElement.requestFullscreen().catch(() => {});
+            }
+          } catch { }
+          showNotification('Layar ujian berhasil dibuka menggunakan PIN pengawas!', 'success');
+        }
+      } else {
+        setPinError(res?.message || 'PIN Akses Khusus salah atau telah kedaluwarsa.');
+      }
+    } catch (err) {
+      setPinError(err.message || 'Gagal memvalidasi PIN ke server.');
+    } finally {
+      setValidatingPin(false);
+    }
+  };
 
   // 1. Minta Izin & Periksa Lokasi GPS Riil
   const handleRequestGps = () => {
@@ -1779,7 +1977,7 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
   const warningAlarmLoopRef = useRef(null);
   const lockAlarmTimerRef = useRef(null);
 
-  // Listener sentuhan layar (touchstart) khusus iOS Safari untuk membuka kunci AudioContext
+  // Listener sentuhan/klik persistent khusus iOS Safari agar AudioContext & hardware <audio> selalu terbuka kembali
   useEffect(() => {
     const unlockIosAudio = () => {
       try {
@@ -1787,10 +1985,27 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
         if (ctx && ctx.state === 'suspended') {
           ctx.resume().catch(() => { });
         }
+        if (fallbackAudioRef.current && fallbackAudioRef.current.paused && !fallbackAudioRef.current.dataset.primed) {
+          fallbackAudioRef.current.dataset.primed = '1';
+          fallbackAudioRef.current.volume = 0.01;
+          fallbackAudioRef.current.play().then(() => {
+            try {
+              fallbackAudioRef.current.pause();
+              fallbackAudioRef.current.currentTime = 0;
+              fallbackAudioRef.current.volume = 1.0;
+            } catch { }
+          }).catch(() => {
+            try { delete fallbackAudioRef.current.dataset.primed; } catch { }
+          });
+        }
       } catch { }
     };
-    window.addEventListener('touchstart', unlockIosAudio, { passive: true, once: true });
-    return () => window.removeEventListener('touchstart', unlockIosAudio);
+    window.addEventListener('touchstart', unlockIosAudio, { passive: true });
+    window.addEventListener('click', unlockIosAudio, { passive: true });
+    return () => {
+      window.removeEventListener('touchstart', unlockIosAudio);
+      window.removeEventListener('click', unlockIosAudio);
+    };
   }, []);
 
   const getOrCreateAudioContext = () => {
@@ -1815,6 +2030,12 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
    * Hentikan pengulangan alarm peringatan dan matikan seluruh osilator audio aktif seketika
    */
   const stopContinuousWarningAlarm = () => {
+    try {
+      if (fallbackAudioRef.current) {
+        fallbackAudioRef.current.pause();
+        fallbackAudioRef.current.currentTime = 0;
+      }
+    } catch { }
     if (warningAlarmLoopRef.current) {
       clearInterval(warningAlarmLoopRef.current);
       warningAlarmLoopRef.current = null;
@@ -1836,6 +2057,14 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
    */
   const playHighVolumeAlarm = (type = 'warning') => {
     try {
+      // Fallback hardware channel <audio> untuk Safari iOS saat Web Audio tersuspend
+      if (type !== 'test' && fallbackAudioRef.current && iosAlarmWavUrl) {
+        try {
+          fallbackAudioRef.current.volume = 1.0;
+          fallbackAudioRef.current.currentTime = 0;
+          fallbackAudioRef.current.play().catch(() => { });
+        } catch { }
+      }
       const ctx = getOrCreateAudioContext();
       if (!ctx) return;
       if (ctx.state === 'suspended') {
@@ -2435,6 +2664,19 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
       if (ctx && ctx.state === 'suspended') {
         ctx.resume().catch(() => { });
       }
+      if (fallbackAudioRef.current && !fallbackAudioRef.current.dataset?.primed) {
+        fallbackAudioRef.current.dataset.primed = '1';
+        fallbackAudioRef.current.volume = 0.01;
+        fallbackAudioRef.current.play().then(() => {
+          try {
+            fallbackAudioRef.current.pause();
+            fallbackAudioRef.current.currentTime = 0;
+            fallbackAudioRef.current.volume = 1.0;
+          } catch { }
+        }).catch(() => {
+          try { delete fallbackAudioRef.current.dataset.primed; } catch { }
+        });
+      }
     } catch (e) {
       console.warn('AudioContext user gesture unlock:', e);
     }
@@ -2752,10 +2994,15 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
       if (document.hidden) {
         handleViolation('Terdeteksi berpindah tab atau meminimalkan browser.');
       } else {
-        // Peserta kembali aktif di halaman ujian:
-        // Alarm HANYA boleh berhenti jika jendela sudah kembali dalam mode Layar Penuh (Fullscreen)
+        // B4: Jika ada peringatan pelanggaran iOS yang tertunda saat tab ditinggalkan, tampilkan modal & alarm segera!
+        if (pendingIosWarningRef.current && !isLocked) {
+          pendingIosWarningRef.current = false;
+          setShowViolationWarningModal(true);
+          startContinuousWarningAlarm();
+          return;
+        }
         const isFullscreen = Boolean(document.fullscreenElement || document.webkitFullscreenElement);
-        if (!isLocked && (isFullscreen || isIOS || !hasNativeFullscreen)) {
+        if (!isLocked && !showViolationWarningModal && (isFullscreen || isIOS || !hasNativeFullscreen)) {
           stopContinuousWarningAlarm();
           setShowViolationWarningModal(false);
         }
@@ -2791,9 +3038,7 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
         ) {
           return;
         }
-        if (isMobileDevice && !document.hidden) {
-          return;
-        }
+        // iOS/Mobile: tetap cek kehilangan fokus (tanpa bypass mobile)
         if (document.hasFocus()) {
           return;
         }
@@ -2804,7 +3049,16 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
     const handleFullscreenChange = () => {
       if (Date.now() - examEnterTimestampRef.current < 4000) return;
 
-      if (isIOS || !hasNativeFullscreen) {
+      if (isIOS) {
+        const screenH = window.screen?.availHeight || window.screen?.height || window.innerHeight;
+        const ratio = screenH > 0 ? (window.innerHeight / screenH) : 1;
+        if (ratio < 0.88) {
+          handleViolation('Keluar dari mode Layar Penuh (Toolbar Safari/Tab lain muncul).');
+        }
+        return;
+      }
+
+      if (!hasNativeFullscreen) {
         return;
       }
 
@@ -2812,10 +3066,8 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
       setIsDomFullscreen(isFullscreen);
 
       if (!isFullscreen) {
-        // Selalu picu peringatan pelanggaran ringan & banner saat peramban keluar dari Fullscreen
         handleViolation('Keluar dari mode Layar Penuh (Fullscreen).');
       } else {
-        // Peserta kembali masuk ke mode Layar Penuh (Fullscreen)
         if (!isLocked) {
           stopContinuousWarningAlarm();
           setShowViolationWarningModal(false);
@@ -2881,7 +3133,115 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
       e.preventDefault();
     };
 
+    // B1 & B4: Native pagehide/pageshow + resize untuk Safari iOS
+    const handlePageHide = () => {
+      const appMode = storageService.getAppModeConfig();
+      if (appMode.app_mode === 'simulation' && appMode.bypass_fullscreen) return;
+      if (Date.now() - examEnterTimestampRef.current < 5000) return;
+      pendingIosWarningRef.current = true;
+      handleViolation('Meninggalkan tab atau membuka aplikasi lain (iOS/Mobile detected).');
+    };
+
+    const handlePageShow = () => {
+      try {
+        const ctx = getOrCreateAudioContext();
+        if (ctx && ctx.state === 'suspended') {
+          ctx.resume().catch(() => { });
+        }
+      } catch { }
+      if (pendingIosWarningRef.current && !isLocked) {
+        pendingIosWarningRef.current = false;
+        setShowViolationWarningModal(true);
+        startContinuousWarningAlarm();
+      }
+    };
+
+    const handleIosResize = () => {
+      if (!isIOS) return;
+      const appMode = storageService.getAppModeConfig();
+      if (appMode.app_mode === 'simulation' && appMode.bypass_fullscreen) return;
+      if (Date.now() - examEnterTimestampRef.current < 5000) return;
+      const screenH = window.screen?.availHeight || window.screen?.height || window.innerHeight;
+      const ratio = screenH > 0 ? (window.innerHeight / screenH) : 1;
+      if (ratio < 0.88) {
+        handleViolation('Keluar dari mode Layar Penuh (Toolbar Safari/Split-View terbuka).');
+      }
+    };
+
+    // F7 — Adaptive 3-minute violation sync check with jitter & backoff (zero-interference on iframe)
+    let syncTimer = null;
+    let isCheckingServer = false;
+    let currentBackoffMs = 180000;
+
+    const schedulePeriodicCheck = () => {
+      const jitter = Math.floor(Math.random() * 40000) - 20000; // +-20 detik
+      const delay = Math.max(60000, currentBackoffMs + jitter);
+      syncTimer = setTimeout(async () => {
+        if (currentStage !== 'exam' || !activeExam || isLocked || isCheckingServer) {
+          schedulePeriodicCheck();
+          return;
+        }
+        isCheckingServer = true;
+        const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
+        try {
+          const serverAttempt = await dbService.getAttempt(currentUser.id, activeExam.id);
+          const latency = (typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0;
+          // Adaptive load control: perpanjang interval menjadi 5 menit jika server lambat (>1500ms)
+          currentBackoffMs = latency > 1500 ? 300000 : 180000;
+
+          if (serverAttempt) {
+            if (serverAttempt.status === 'LOCKED' && !isLocked) {
+              setIsLocked(true);
+              setLockReason(serverAttempt.last_violation_reason || 'Terkunci oleh server pengawas.');
+              playLockedAlarmFor3Seconds();
+            } else if ((serverAttempt.status === 'IN_PROGRESS' || serverAttempt.status === 'UNLOCKED') && isLocked) {
+              setIsLocked(false);
+              setLockReason('');
+            }
+            setActiveAttempt(prev => {
+              if (!prev) return serverAttempt;
+              if (prev.violation_count === serverAttempt.violation_count && prev.status === serverAttempt.status) {
+                return prev;
+              }
+              return { ...prev, ...serverAttempt };
+            });
+          }
+        } catch {
+          currentBackoffMs = 300000; // Backoff ke 5 menit jika error/sibuk
+        } finally {
+          isCheckingServer = false;
+          schedulePeriodicCheck();
+        }
+      }, delay);
+    };
+
+    schedulePeriodicCheck();
+
+    // F8 — Cek Fullscreen background frontend tiap 60 detik (100% client-side, 0 byte network)
+    const fsCheckInterval = setInterval(() => {
+      if (currentStage !== 'exam' || !activeExam || isLocked) return;
+      const appMode = storageService.getAppModeConfig();
+      if (appMode.app_mode === 'simulation' && appMode.bypass_fullscreen) return;
+      if (Date.now() - examEnterTimestampRef.current < 5000) return;
+
+      if (isIOS) {
+        const screenH = window.screen?.availHeight || window.screen?.height || window.innerHeight;
+        const ratio = screenH > 0 ? (window.innerHeight / screenH) : 1;
+        if (ratio < 0.88) {
+          handleViolation('Pemeriksaan berkala: Peramban iOS tidak dalam mode Layar Penuh.');
+        }
+      } else if (hasNativeFullscreen) {
+        const isFs = Boolean(document.fullscreenElement || document.webkitFullscreenElement);
+        if (!isFs) {
+          handleViolation('Pemeriksaan berkala: Peramban tidak dalam mode Layar Penuh.');
+        }
+      }
+    }, 60000);
+
     window.addEventListener('visibilitychange', handleVisibilityChange);
+    window.addEventListener('pagehide', handlePageHide);
+    window.addEventListener('pageshow', handlePageShow);
+    window.addEventListener('resize', handleIosResize);
     window.addEventListener('focus', handleWindowFocus);
     window.addEventListener('blur', handleWindowBlur);
     window.addEventListener('beforeunload', handleBeforeUnload);
@@ -2896,7 +3256,12 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
       if (lockAlarmTimerRef.current) {
         clearTimeout(lockAlarmTimerRef.current);
       }
+      if (syncTimer) clearTimeout(syncTimer);
+      clearInterval(fsCheckInterval);
       window.removeEventListener('visibilitychange', handleVisibilityChange);
+      window.removeEventListener('pagehide', handlePageHide);
+      window.removeEventListener('pageshow', handlePageShow);
+      window.removeEventListener('resize', handleIosResize);
       window.removeEventListener('focus', handleWindowFocus);
       window.removeEventListener('blur', handleWindowBlur);
       window.removeEventListener('beforeunload', handleBeforeUnload);
@@ -3339,6 +3704,169 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
               </div>
             </form>
           )}
+        </div>
+      </div>
+    );
+  };
+
+  // Render Modal PIN Bypass Admin (F1 v1.4 - GPS & Red Screen Unlock)
+  const renderBypassPinModal = () => {
+    if (!showPinModal) return null;
+    return (
+      <div className="fixed inset-0 z-[100000] bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
+        <div className="bg-white rounded-2xl max-w-sm w-full p-6 shadow-2xl border border-zinc-200 animate-in zoom-in-95 space-y-4">
+          <div className="flex items-center justify-between pb-3 border-b border-zinc-100">
+            <div className="flex items-center gap-2.5">
+              <div className="w-10 h-10 rounded-xl bg-amber-50 text-amber-600 border border-amber-200 flex items-center justify-center shrink-0">
+                <KeyRound className="w-5 h-5" />
+              </div>
+              <div>
+                <h3 className="font-bold text-base text-zinc-900">PIN Bypass Pengawas</h3>
+                <p className="text-[11px] text-zinc-500">
+                  {pinPurpose === 'gps' ? 'Izin Radius & Lokasi GPS' : 'Buka Kunci Layar Merah'}
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => { setShowPinModal(false); setPinInput(''); setPinError(''); }}
+              className="p-1.5 rounded-lg text-zinc-400 hover:text-zinc-700 hover:bg-zinc-100 transition-colors cursor-pointer"
+            >
+              <X className="w-5 h-5" />
+            </button>
+          </div>
+
+          <form onSubmit={handleSubmitBypassPin} className="space-y-4">
+            <div className="text-xs text-zinc-600 leading-relaxed">
+              Minta <strong>6 digit angka PIN khusus</strong> kepada Pengawas/Proktor ruangan Anda untuk melanjutkan.
+            </div>
+
+            <div>
+              <input
+                type="text"
+                inputMode="numeric"
+                maxLength={6}
+                value={pinInput}
+                onChange={(e) => setPinInput(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                placeholder="000000"
+                autoFocus
+                className="w-full text-center tracking-[0.5em] font-mono text-2xl font-bold py-3 px-4 rounded-xl border border-zinc-300 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-transparent bg-zinc-50/50"
+              />
+            </div>
+
+            {pinError && (
+              <div className="p-2.5 rounded-xl bg-rose-50 border border-rose-200 text-[11px] text-rose-700 font-medium text-center">
+                {pinError}
+              </div>
+            )}
+
+            <div className="flex gap-2.5 pt-2">
+              <button
+                type="button"
+                onClick={() => { setShowPinModal(false); setPinInput(''); setPinError(''); }}
+                className="flex-1 py-2.5 rounded-xl border border-zinc-300 text-xs font-semibold text-zinc-700 hover:bg-zinc-50 cursor-pointer"
+              >
+                Batal
+              </button>
+              <button
+                type="submit"
+                disabled={validatingPin || pinInput.length !== 6}
+                className="flex-1 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold shadow-xs cursor-pointer active:scale-[0.98] disabled:opacity-50 inline-flex items-center justify-center gap-1.5"
+              >
+                {validatingPin ? <Loader2 className="w-4 h-4 animate-spin" /> : <CheckCircle2 className="w-4 h-4" />}
+                <span>{validatingPin ? 'Memverifikasi...' : 'Verifikasi PIN'}</span>
+              </button>
+            </div>
+          </form>
+        </div>
+      </div>
+    );
+  };
+
+  // Render Modal Daftar Nilai Ujian Resmi Peserta (F9 v1.4)
+  const renderStudentScoresModal = () => {
+    if (!showScoresModal) return null;
+    return (
+      <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4">
+        <div className="bg-white rounded-2xl max-w-lg w-full p-5 sm:p-6 shadow-2xl border border-zinc-200 animate-in zoom-in-95 space-y-4 max-h-[85vh] flex flex-col">
+          <div className="flex items-center justify-between pb-3 border-b border-zinc-100 shrink-0">
+            <div className="flex items-center gap-2.5">
+              <div className="w-10 h-10 rounded-xl bg-blue-50 text-blue-600 border border-blue-200 flex items-center justify-center shrink-0">
+                <Award className="w-5 h-5" />
+              </div>
+              <div>
+                <h3 className="font-bold text-base text-zinc-900">Daftar Nilai Ujian</h3>
+                <p className="text-[11px] text-zinc-500">Nilai resmi yang telah disetujui admin &amp; dewan guru</p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowScoresModal(false)}
+              className="p-1.5 rounded-lg text-zinc-400 hover:text-zinc-700 hover:bg-zinc-100 transition-colors cursor-pointer"
+            >
+              <X className="w-5 h-5" />
+            </button>
+          </div>
+
+          <div className="overflow-y-auto flex-1 space-y-2.5 pr-1">
+            {loadingScores ? (
+              <div className="py-12 flex flex-col items-center justify-center gap-2 text-zinc-400 text-xs">
+                <Loader2 className="w-6 h-6 animate-spin text-blue-500" />
+                <span>Memuat daftar nilai resmi...</span>
+              </div>
+            ) : studentApprovedScores.length === 0 ? (
+              <div className="py-10 px-4 text-center bg-zinc-50 border border-zinc-200/80 rounded-xl space-y-2">
+                <FileSpreadsheet className="w-8 h-8 mx-auto text-zinc-300" />
+                <p className="text-xs font-semibold text-zinc-700">Belum Ada Nilai Dipublikasikan</p>
+                <p className="text-[11px] text-zinc-500 leading-relaxed">
+                  Nilai ujian Anda sedang dalam proses rekapitulasi oleh dewan guru.
+                </p>
+              </div>
+            ) : (
+              studentApprovedScores.map((sc, idx) => (
+                <div key={sc.id || idx} className="p-3.5 rounded-xl border border-zinc-200/90 bg-zinc-50/70 flex items-center justify-between gap-3">
+                  <div className="min-w-0 space-y-0.5">
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-blue-50 text-blue-700 border border-blue-200">
+                        {sc.exam_subject || 'Mata Pelajaran'}
+                      </span>
+                      {sc.exam_group && (
+                        <span className="text-[10px] text-zinc-500 font-medium">{sc.exam_group}</span>
+                      )}
+                    </div>
+                    <div className="text-xs font-bold text-zinc-900 truncate">
+                      {sc.exam_title || 'Sesi Ujian'}
+                    </div>
+                    <div className="text-[10px] text-zinc-500 flex items-center gap-1">
+                      <Clock className="w-3 h-3 text-zinc-400" />
+                      <span>
+                        Tarik data: {sc.pulled_at ? new Date(sc.pulled_at).toLocaleString('id-ID', { dateStyle: 'medium', timeStyle: 'short' }) : '-'}
+                      </span>
+                    </div>
+                  </div>
+                  <div className="text-right shrink-0">
+                    <div className="text-[10px] text-zinc-400 uppercase font-semibold">Nilai Akhir</div>
+                    <div className="text-xl font-black font-mono text-emerald-600">
+                      {formatScoreDisplay(sc.score_final)}
+                    </div>
+                    <div className="text-[10px] text-zinc-500 font-mono">
+                      Skor: {sc.score_raw ?? '-'}
+                    </div>
+                  </div>
+                </div>
+              ))
+            )}
+          </div>
+
+          <div className="pt-2 border-t border-zinc-100 flex justify-end shrink-0">
+            <button
+              type="button"
+              onClick={() => setShowScoresModal(false)}
+              className="px-4 py-2 bg-zinc-900 hover:bg-zinc-800 text-white rounded-xl text-xs font-semibold cursor-pointer"
+            >
+              Tutup
+            </button>
+          </div>
         </div>
       </div>
     );
@@ -3837,6 +4365,13 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
                     </span>
                     <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-white text-zinc-600 text-[9px] font-medium border border-zinc-200" title="Didukung di Laptop / PC">
                       <Laptop className="w-2.5 h-2.5" /> Laptop
+                    </span>
+                    <span
+                      onClick={handleGpsTripleTap}
+                      className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-amber-50 hover:bg-amber-100 text-amber-700 text-[9px] font-semibold border border-amber-200 cursor-pointer select-none active:scale-95 transition-all"
+                      title="Ketuk 3x untuk memasukkan PIN Pengawas jika di luar radius"
+                    >
+                      <MapPin className="w-2.5 h-2.5" /> Posisi Saya
                     </span>
                     {isGpsDisabled ? (
                       <span className="text-[9px] px-1.5 py-0.5 rounded bg-zinc-200 text-zinc-600 font-medium">
@@ -4414,6 +4949,9 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
         {/* Modal Autentikasi Google SSO Sesi Ini */}
         {renderGoogleLoginModal()}
 
+        {/* Modal PIN Bypass Admin */}
+        {renderBypassPinModal()}
+
         {/* Modal Popup Lebar Peta Pemeriksaan Lokasi & Garis Jarak */}
         {renderLocationDetailModal()}
 
@@ -4616,6 +5154,33 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
                 >
                   <KeyRound className="w-3.5 h-3.5 text-zinc-500" />
                   <span>Ubah Password</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={async () => {
+                    setLoadingScores(true);
+                    setShowScoresModal(true);
+                    try {
+                      const res = await dbService.getStudentApprovedScores(currentUser.id);
+                      if (Array.isArray(res)) {
+                        setStudentApprovedScores(res);
+                      } else if (res && Array.isArray(res.scores)) {
+                        setStudentApprovedScores(res.scores);
+                      } else {
+                        setStudentApprovedScores([]);
+                      }
+                    } catch {
+                      setStudentApprovedScores([]);
+                    } finally {
+                      setLoadingScores(false);
+                    }
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-blue-50 hover:bg-blue-100 text-blue-700 border border-blue-200 text-xs font-semibold cursor-pointer transition-colors shadow-2xs"
+                  title="Lihat daftar nilai ujian resmi yang sudah dipublikasikan"
+                >
+                  <Award className="w-3.5 h-3.5 text-blue-600" />
+                  <span>Lihat Nilai</span>
                 </button>
               </div>
             </div>
@@ -5228,6 +5793,13 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
                     <div className="min-w-0">
                       <div className="flex items-center gap-1.5 flex-wrap">
                         <span className="font-semibold text-zinc-900 text-[12px]">1. Izinkan Lokasi (GPS & Radius)</span>
+                        <span
+                          onClick={handleGpsTripleTap}
+                          className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-amber-50 hover:bg-amber-100 text-amber-700 text-[9px] font-semibold border border-amber-200 cursor-pointer select-none active:scale-95 transition-all"
+                          title="Ketuk 3x untuk memasukkan PIN Pengawas jika di luar radius"
+                        >
+                          <MapPin className="w-2.5 h-2.5" /> Posisi Saya
+                        </span>
                         <span className={`text-[9px] px-1.5 py-0.2 rounded font-medium ${isGpsDisabled ? 'bg-zinc-200 text-zinc-600' : 'bg-blue-50 text-blue-700'
                           }`}>
                           {isGpsDisabled ? 'Bebas' : 'Wajib'}
@@ -5591,6 +6163,10 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
 
         {renderGoogleLoginModal()}
 
+        {renderBypassPinModal()}
+
+        {renderStudentScoresModal()}
+
         {/* Modal Popup Lebar Peta Pemeriksaan Lokasi & Garis Jarak */}
         {renderLocationDetailModal()}
 
@@ -5685,6 +6261,70 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
               <BatteryMedium className={`w-3 h-3 sm:w-3.5 sm:h-3.5 ${batteryLevel >= 50 ? 'text-emerald-400' : 'text-amber-400'}`} />
             )}
             <span className="font-bold">{batteryLevel !== null ? `${batteryLevel}%` : '100%'}</span>
+          </div>
+
+          {/* Badge Jumlah Pelanggaran (F6 v1.4) */}
+          <div className="relative shrink-0">
+            <button
+              type="button"
+              onClick={() => setShowViolationBalloon(prev => !prev)}
+              className={`flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-mono border transition-all cursor-pointer ${
+                (activeAttempt?.violation_count || 0) >= Number(institution?.max_violations || 3)
+                  ? 'bg-rose-950/90 text-rose-300 border-rose-500 animate-pulse'
+                  : (activeAttempt?.violation_count || 0) >= 2
+                    ? 'bg-orange-950/80 text-orange-300 border-orange-500'
+                    : (activeAttempt?.violation_count || 0) === 1
+                      ? 'bg-amber-950/80 text-amber-300 border-amber-600'
+                      : 'bg-zinc-800/90 text-zinc-300 border-zinc-700/80 hover:bg-zinc-700'
+              }`}
+              title="Klik untuk melihat keterangan pelanggaran"
+            >
+              <AlertTriangle className={`w-3 h-3 ${
+                (activeAttempt?.violation_count || 0) > 0 ? 'text-amber-400' : 'text-zinc-400'
+              }`} />
+              <span className="font-bold">
+                {activeAttempt?.violation_count || 0}/{Number(institution?.max_violations || 3)}
+              </span>
+            </button>
+
+            {/* Balon Keterangan Pelanggaran */}
+            {showViolationBalloon && (
+              <div className="absolute top-full left-0 mt-1.5 w-64 p-3 bg-zinc-900/95 text-white text-xs rounded-xl shadow-2xl border border-zinc-700 z-50 animate-in fade-in zoom-in-95 backdrop-blur-md">
+                <div className="flex items-center justify-between pb-1.5 border-b border-zinc-800">
+                  <span className="font-bold text-zinc-200 flex items-center gap-1.5">
+                    <Shield className="w-3.5 h-3.5 text-amber-400" />
+                    Catatan Pelanggaran
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setShowViolationBalloon(false)}
+                    className="text-zinc-400 hover:text-white cursor-pointer"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+                <div className="pt-2 space-y-1.5">
+                  <div className="flex items-center justify-between text-[11px]">
+                    <span className="text-zinc-400">Jumlah Pelanggaran:</span>
+                    <span className={`font-bold font-mono ${
+                      (activeAttempt?.violation_count || 0) > 0 ? 'text-rose-400' : 'text-emerald-400'
+                    }`}>
+                      {activeAttempt?.violation_count || 0} dari {Number(institution?.max_violations || 3)} kali
+                    </span>
+                  </div>
+                  <p className="text-[10px] text-zinc-400 leading-relaxed">
+                    {(activeAttempt?.violation_count || 0) >= Number(institution?.max_violations || 3)
+                      ? 'Batas toleransi terlampaui. Layar terkunci dan hanya dapat dibuka oleh Pengawas.'
+                      : 'Jika mencapai batas maksimal, layar akan terkunci otomatis dan memerlukan PIN/izin Pengawas.'}
+                  </p>
+                  {activeAttempt?.last_violation_reason && (
+                    <div className="p-1.5 bg-rose-950/60 border border-rose-800/80 rounded text-[10px] text-rose-300">
+                      <strong>Terakhir:</strong> {activeAttempt.last_violation_reason}
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
           </div>
         </div>
 
@@ -6021,7 +6661,11 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
       {isLocked && (
         <div className="fixed inset-0 z-[99999] bg-rose-600/95 backdrop-blur-md flex items-center justify-center p-4 animate-in fade-in duration-300">
           <div className="bg-white rounded-2xl max-w-md w-full p-6 sm:p-7 text-center shadow-2xl border border-rose-200 animate-in zoom-in-95">
-            <div className="w-14 h-14 rounded-2xl bg-rose-100 text-rose-600 flex items-center justify-center mx-auto mb-3">
+            <div
+              onClick={handleLockTripleTap}
+              className="w-14 h-14 rounded-2xl bg-rose-100 hover:bg-rose-200 text-rose-600 flex items-center justify-center mx-auto mb-3 cursor-pointer select-none active:scale-95 transition-transform"
+              title="Ketuk 3x untuk membuka popup PIN Pengawas"
+            >
               <Lock className="w-7 h-7" />
             </div>
 
@@ -6321,6 +6965,12 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
           </div>
         </div>
       )}
+
+      {/* Modal PIN Bypass Admin */}
+      {renderBypassPinModal()}
+
+      {/* Modal Daftar Nilai Ujian Resmi */}
+      {renderStudentScoresModal()}
 
       {/* Modal Autentikasi Google SSO Sesi Ini */}
       {renderGoogleLoginModal()}

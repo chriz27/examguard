@@ -1,4 +1,5 @@
 import React, { useState, useEffect, Suspense, lazy, Component } from 'react';
+import { serverLogout } from './utils/auth';
 import { storageService, subscribeSync } from './services/storageService';
 import LoginPortal from './pages/auth/LoginPortal';
 import BroadcastRibbon from './components/common/BroadcastRibbon';
@@ -140,6 +141,7 @@ export default function App() {
   };
 
   const handleLogout = () => {
+    serverLogout();
     // Keluar dari mode Fullscreen peramban saat logout
     try {
       if (document.fullscreenElement || document.webkitFullscreenElement || document.mozFullScreenElement || document.msFullscreenElement) {

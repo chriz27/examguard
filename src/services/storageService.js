@@ -538,6 +538,22 @@ export const storageService = {
     return await dbService.getTunnelStatus();
   },
 
+  generateNgrokCommand(authtoken = '', customDomain = '', port = 5173) {
+    const cleanDomain = (customDomain || '').trim();
+    const domainFlag = cleanDomain ? `--url=${cleanDomain} ` : '';
+    return {
+      authCmd: authtoken ? `ngrok config add-authtoken ${authtoken.trim()}` : '',
+      startCmd: `ngrok http ${domainFlag}${port}`,
+    };
+  },
+
+  generateCloudflareCommand(mode = 'quick', token = '', port = 5173) {
+    if (mode === 'token' && token) {
+      return `cloudflared tunnel run --token ${token.trim()}`;
+    }
+    return `cloudflared tunnel --url http://localhost:${port}`;
+  },
+
   // ── Users ─────────────────────────────────────────────────────────────────
   getUsers() {
     return _cache.users ? [..._cache.users] : [];
@@ -823,6 +839,7 @@ export const storageService = {
   resetStudentSSO(studentId) {
     const idx = (_cache.users || []).findIndex(u => u.id === studentId);
     if (idx >= 0) {
+      _cache.users[idx].email = '';
       _cache.users[idx].google_linked = false;
       _cache.users[idx].google_id = null;
       _cache.users[idx].google_email = null;

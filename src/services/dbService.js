@@ -772,6 +772,52 @@ export const dbService = {
     return _fetch('/restore', { method: 'POST', body: JSON.stringify(data) });
   },
 
+  // ── Admin Bypass PIN (v1.4) ───────────────────────────────────────────────
+  async getBypassPin(regenerate = false) {
+    return _fetch(`/bypass-pin${regenerate ? '?regenerate=1' : ''}`);
+  },
+
+  async validateBypassPin(pin, purpose = 'gps', studentId = null, examSessionId = null) {
+    return _fetch('/bypass-pin/validate', {
+      method: 'POST',
+      body: JSON.stringify({ pin, purpose, studentId, examSessionId }),
+    });
+  },
+
+  // ── Exam Scores (v1.4) ────────────────────────────────────────────────────
+  async getScores(examSessionId = null) {
+    return _fetch(`/scores${examSessionId ? `?exam_session_id=${encodeURIComponent(examSessionId)}` : ''}`);
+  },
+
+  async getStudentApprovedScores(studentId) {
+    return _fetch(`/scores/student/${encodeURIComponent(studentId)}`);
+  },
+
+  async pullScoresFromSheets(examSessionId, spreadsheetUrl = '', range = '') {
+    return _fetch('/scores/pull', {
+      method: 'POST',
+      body: JSON.stringify({ examSessionId, spreadsheetUrl, range }),
+    });
+  },
+
+  async saveScore(data) {
+    return _fetch('/scores', {
+      method: 'POST',
+      body: JSON.stringify(data),
+    });
+  },
+
+  async updateSessionScoreStatus(examSessionId, status) {
+    return _fetch(`/scores/status/${encodeURIComponent(examSessionId)}`, {
+      method: 'PUT',
+      body: JSON.stringify({ status }),
+    });
+  },
+
+  async deleteScore(id) {
+    return _fetch(`/scores/${encodeURIComponent(id)}`, { method: 'DELETE' });
+  },
+
   // ── Session Management (tetap di localStorage) ─────────────────────────────
   getCurrentUser() {
     try {
@@ -787,6 +833,15 @@ export const dbService = {
 
   clearCurrentUser() {
     localStorage.removeItem('examguard_current_user');
+    try {
+      if (typeof sessionStorage !== 'undefined') {
+        Object.keys(sessionStorage).forEach((k) => {
+          if (k.startsWith('examguard_gps_bypassed_')) {
+            sessionStorage.removeItem(k);
+          }
+        });
+      }
+    } catch { }
   },
 
   getDeviceId() {

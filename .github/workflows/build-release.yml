@@ -1,0 +1,87 @@
+name: Build & Release ExamGuard
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build & Package ExamGuard
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: 'npm'
+
+      - name: Install Dependencies
+        run: npm ci || npm install
+
+      - name: Run Database Tests
+        run: npm run test:db
+
+      - name: Build Vite Application
+        run: npm run build
+
+      - name: Package Release ZIP for cPanel & Local Deployment
+        run: |
+          mkdir -p release-pkg
+          # Salin berkas rilis siap pakai ke folder release-pkg
+          cp -r dist/* release-pkg/
+          cp -r api release-pkg/
+          cp -r server release-pkg/
+          [ -f .htaccess ] && cp .htaccess release-pkg/
+          [ -f package.json ] && cp package.json release-pkg/
+          
+          # Hapus file database SQLite riil lokal jika terbawa agar database sekolah bersih
+          rm -f release-pkg/api/examguard.db* release-pkg/examguard.db*
+
+          # Buat arsip ZIP rilis
+          cd release-pkg
+          zip -r ../ExamGuard-v1.4.zip .
+          cd ..
+          cp ExamGuard-v1.4.zip examguard-v1.4.0-cpanel.zip
+
+      - name: Upload Build Artifacts (Actions Tab)
+        uses: actions/upload-artifact@v4
+        with:
+          name: ExamGuard-v1.4-Release
+          path: |
+            ExamGuard-v1.4.zip
+            examguard-v1.4.0-cpanel.zip
+            dist/
+
+      - name: Deploy Compiled dist/ to release branch
+        if: github.ref == 'refs/heads/main'
+        uses: peaceiris/actions-gh-pages@v4
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          publish_branch: release
+          publish_dir: ./dist
+          keep_files: false
+          commit_message: "Automated Build Release v1.4.0 [skip ci]"
+
+      - name: Create or Update GitHub Release (When Tagged)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            ExamGuard-v1.4.zip
+            examguard-v1.4.0-cpanel.zip
+          draft: false
+          prerelease: false
+          generate_release_notes: true

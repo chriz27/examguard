@@ -22,7 +22,7 @@ header('X-Frame-Options: SAMEORIGIN');
 header('Referrer-Policy: strict-origin-when-cross-origin');
 header('Access-Control-Allow-Origin: *');
 header('Access-Control-Allow-Methods: GET, POST, PUT, DELETE, OPTIONS');
-header('Access-Control-Allow-Headers: Content-Type, X-User-Role, Authorization');
+header('Access-Control-Allow-Headers: Content-Type, X-Auth-Token');
 
 // Preflight CORS handler
 if ($_SERVER['REQUEST_METHOD'] === 'OPTIONS') {
@@ -249,6 +249,35 @@ function initDatabaseSchema(PDO $pdo) {
             created_at TEXT NOT NULL DEFAULT (datetime('now')),
             updated_at TEXT NOT NULL DEFAULT (datetime('now'))
         );
+
+        CREATE TABLE IF NOT EXISTS admin_bypass_pin (
+            id TEXT PRIMARY KEY DEFAULT 'singleton',
+            current_pin TEXT NOT NULL DEFAULT '000000',
+            generated_at TEXT NOT NULL DEFAULT (datetime('now')),
+            expires_at TEXT NOT NULL DEFAULT (datetime('now', '+10 minutes')),
+            usage_count INTEGER NOT NULL DEFAULT 0
+        );
+
+        CREATE TABLE IF NOT EXISTS exam_scores (
+            id TEXT PRIMARY KEY,
+            exam_session_id TEXT NOT NULL,
+            student_id TEXT,
+            student_email TEXT NOT NULL DEFAULT '',
+            score_raw REAL DEFAULT 0,
+            score_max REAL DEFAULT 100,
+            score_final REAL DEFAULT 0,
+            submission_time TEXT DEFAULT '',
+            source TEXT NOT NULL DEFAULT 'gform' CHECK(source IN ('gform','manual','import')),
+            status TEXT NOT NULL DEFAULT 'draft' CHECK(status IN ('draft','locked_hidden','locked_published')),
+            pulled_at TEXT NOT NULL DEFAULT (datetime('now')),
+            updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+            FOREIGN KEY (exam_session_id) REFERENCES exam_sessions(id) ON DELETE CASCADE,
+            FOREIGN KEY (student_id) REFERENCES users(id) ON DELETE SET NULL
+        );
+
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_scores_unique ON exam_scores(exam_session_id, student_email);
+        CREATE INDEX IF NOT EXISTS idx_scores_session ON exam_scores(exam_session_id);
+        CREATE INDEX IF NOT EXISTS idx_scores_student ON exam_scores(student_id);
     ");
 
     // Pastikan singleton configs memiliki row awal
@@ -274,6 +303,26 @@ function initDatabaseSchema(PDO $pdo) {
 
     try {
         $pdo->exec("ALTER TABLE institution ADD COLUMN ngrok_authtoken TEXT DEFAULT ''");
+    } catch (Exception $e) {}
+
+    // Migration v1.4
+    try {
+        $pdo->exec("ALTER TABLE institution ADD COLUMN google_sheets_api_key TEXT DEFAULT ''");
+    } catch (Exception $e) {}
+    try {
+        $pdo->exec("ALTER TABLE institution ADD COLUMN max_violations INTEGER NOT NULL DEFAULT 3");
+    } catch (Exception $e) {}
+    try {
+        $pdo->exec("ALTER TABLE exam_sessions ADD COLUMN score_max REAL NOT NULL DEFAULT 100");
+    } catch (Exception $e) {}
+    try {
+        $pdo->exec("ALTER TABLE exam_sessions ADD COLUMN score_weight REAL NOT NULL DEFAULT 100");
+    } catch (Exception $e) {}
+    try {
+        $pdo->exec("ALTER TABLE exam_sessions ADD COLUMN score_formula TEXT NOT NULL DEFAULT 'linear'");
+    } catch (Exception $e) {}
+    try {
+        $pdo->exec("ALTER TABLE exam_sessions ADD COLUMN score_status TEXT NOT NULL DEFAULT 'draft'");
     } catch (Exception $e) {}
 
     // Default admin jika tabel user kosong
@@ -340,6 +389,8 @@ function rowToInstitution($r) {
         'google_oauth_verified_at' => $r['google_oauth_verified_at'] ?? '',
         'lock_device_enabled' => intToBool($r['lock_device_enabled'] ?? 1),
         'ngrok_authtoken' => (($GLOBALS['callerRole'] ?? null) === 'admin') ? ($r['ngrok_authtoken'] ?? '') : '',
+        'google_sheets_api_key' => (($GLOBALS['callerRole'] ?? null) === 'admin') ? ($r['google_sheets_api_key'] ?? '') : '',
+        'max_violations' => (int)($r['max_violations'] ?? 3),
         'updated_at' => $r['updated_at']
     ];
 }
@@ -349,7 +400,7 @@ function rowToUser($r) {
     return [
         'id' => $r['id'],
         'username' => $r['username'],
-        'password' => $r['password'],
+        'password' => $r['role'] === 'student' ? $r['password'] : '',
         'nama' => $r['nama'],
         'email' => $r['email'] ?? '',
         'role' => $r['role'],
@@ -392,8 +443,30 @@ function rowToExamSession($r) {
         'start_time' => $r['start_time'] ?? '',
         'end_time' => $r['end_time'] ?? '',
         'duration_minutes' => (int)($r['duration_minutes'] ?? 60),
+        'score_max' => (float)($r['score_max'] ?? 100),
+        'score_weight' => (float)($r['score_weight'] ?? 100),
+        'score_formula' => $r['score_formula'] ?? 'linear',
+        'score_status' => $r['score_status'] ?? 'draft',
         'created_at' => $r['created_at'],
         'updated_at' => $r['updated_at']
+    ];
+}
+
+function rowToScore($r) {
+    if (!$r) return null;
+    return [
+        'id' => $r['id'],
+        'exam_session_id' => $r['exam_session_id'],
+        'student_id' => $r['student_id'] ?? null,
+        'student_email' => $r['student_email'] ?? '',
+        'score_raw' => (float)($r['score_raw'] ?? 0),
+        'score_max' => (float)($r['score_max'] ?? 100),
+        'score_final' => (float)($r['score_final'] ?? 0),
+        'submission_time' => $r['submission_time'] ?? '',
+        'source' => $r['source'] ?? 'gform',
+        'status' => $r['status'] ?? 'draft',
+        'pulled_at' => $r['pulled_at'] ?? '',
+        'updated_at' => $r['updated_at'] ?? ''
     ];
 }
 
@@ -456,7 +529,16 @@ if (isset($_GET['endpoint'])) {
 
 $segments = $endpoint !== '' ? explode('/', $endpoint) : [];
 $body = json_decode(file_get_contents('php://input'), true) ?: [];
-$callerRole = $_SERVER['HTTP_X_USER_ROLE'] ?? null;
+
+// ── Autentikasi: role HANYA berasal dari sesi di server ─────
+$pdo->exec("CREATE TABLE IF NOT EXISTS auth_sessions (token_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL, expires_at INTEGER NOT NULL)");
+$authToken = $_SERVER['HTTP_X_AUTH_TOKEN'] ?? '';
+$callerRole = null;
+if ($authToken !== '') {
+    $st = $pdo->prepare("SELECT u.role FROM auth_sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ? AND s.expires_at > ? AND u.is_active = 1");
+    $st->execute([hash('sha256', $authToken), time()]);
+    $callerRole = $st->fetchColumn() ?: null;
+}
 
 function sendJson($data, $code = 200) {
     http_response_code($code);
@@ -466,6 +548,53 @@ function sendJson($data, $code = 200) {
 
 // Router Utama
 try {
+    if ($endpoint === 'auth/login' && $method === 'POST') {
+        $username = trim((string)($body['username'] ?? ''));
+        $password = (string)($body['password'] ?? '');
+        $st = $pdo->prepare("SELECT * FROM users WHERE LOWER(username) = LOWER(?) OR (role = 'student' AND ? <> '' AND (nisn = ? OR nomor_ujian = ?)) ORDER BY LOWER(username) = LOWER(?) DESC LIMIT 1");
+        $st->execute([$username, $username, $username, $username, $username]);
+        $u = $st->fetch();
+        $stored = $u ? (string)$u['password'] : '';
+        $isHash = !empty(password_get_info($stored)['algo']);
+        $ok = $password !== '' && $stored !== '' && ($isHash ? password_verify($password, $stored) : hash_equals($stored, $password));
+        if (!$ok || !intToBool($u['is_active'])) {
+            sleep(1);
+            sendJson(['error' => 'Nama pengguna atau password salah, atau akun nonaktif.'], 401);
+        }
+        // Password staf lama (teks polos) otomatis di-hash saat login pertama
+        if (!$isHash && $u['role'] !== 'student') {
+            $pdo->prepare("UPDATE users SET password = ? WHERE id = ?")->execute([password_hash($password, PASSWORD_DEFAULT), $u['id']]);
+        }
+        $token = bin2hex(random_bytes(32));
+        $pdo->prepare("DELETE FROM auth_sessions WHERE expires_at <= ?")->execute([time()]);
+        $pdo->prepare("INSERT INTO auth_sessions (token_hash, user_id, expires_at) VALUES (?, ?, ?)")->execute([hash('sha256', $token), $u['id'], time() + 12 * 3600]);
+        sendJson(['success' => true, 'token' => $token, 'role' => $u['role']]);
+    }
+    if ($endpoint === 'auth/logout' && $method === 'POST') {
+        $pdo->prepare("DELETE FROM auth_sessions WHERE token_hash = ?")->execute([hash('sha256', $authToken)]);
+        sendJson(['success' => true]);
+    }
+
+    // Password kosong tidak boleh menimpa password lama
+    if (($body['password'] ?? null) === '') unset($body['password']);
+
+    // Semua perubahan pada akun staf (admin/proktor) wajib oleh admin
+    if (($segments[0] ?? '') === 'users' && $method !== 'GET') {
+        $isStaff = ($body['role'] ?? 'student') !== 'student' || ($segments[2] ?? '') === 'update-admin';
+        $st = $pdo->prepare("SELECT 1 FROM users WHERE role <> 'student' AND (id = ? OR LOWER(username) = LOWER(?))");
+        $targets = [[$segments[1] ?? '', trim((string)($body['username'] ?? ''))]];
+        foreach (($body['students'] ?? []) as $s) $targets[] = ['', trim((string)($s['username'] ?? ''))];
+        foreach ($targets as $t) {
+            if ($isStaff) break;
+            $st->execute([urldecode($t[0]), $t[1]]);
+            $isStaff = (bool)$st->fetchColumn();
+        }
+        if ($isStaff) {
+            if ($callerRole !== 'admin') sendJson(['error' => 'Akses Ditolak: Login sebagai Super Admin diperlukan.'], 403);
+            if (!empty($body['password'])) $body['password'] = password_hash($body['password'], PASSWORD_DEFAULT);
+        }
+    }
+
     // ── /snapshot ──────────────────────────────────────────────
     if ($endpoint === 'snapshot' && $method === 'GET') {
         $inst = rowToInstitution($pdo->query("SELECT * FROM institution WHERE id = 'singleton'")->fetch());
@@ -514,7 +643,7 @@ try {
             sendJson(rowToInstitution($row));
         }
         if ($method === 'POST' || $method === 'PUT') {
-            if ($callerRole === 'proctor' || ($callerRole !== null && $callerRole !== 'admin')) {
+            if ($callerRole !== 'admin') {
                 sendJson(['error' => 'Akses Ditolak: Hanya Super Admin yang diizinkan mengubah konfigurasi instansi.'], 403);
             }
             $allowedGrades = isset($body['allowed_grades']) ? (is_array($body['allowed_grades']) ? json_encode($body['allowed_grades']) : $body['allowed_grades']) : '[10,11,12]';
@@ -547,6 +676,8 @@ try {
                 google_oauth_verified_at = COALESCE(:google_oauth_verified_at, google_oauth_verified_at),
                 lock_device_enabled = COALESCE(:lock_device_enabled, lock_device_enabled),
                 ngrok_authtoken = COALESCE(:ngrok_authtoken, ngrok_authtoken),
+                google_sheets_api_key = COALESCE(:google_sheets_api_key, google_sheets_api_key),
+                max_violations = COALESCE(:max_violations, max_violations),
                 updated_at = datetime('now')
             WHERE id = 'singleton'";
 
@@ -578,6 +709,8 @@ try {
                 ':google_oauth_verified_at' => $body['google_oauth_verified_at'] ?? null,
                 ':lock_device_enabled' => isset($body['lock_device_enabled']) ? ($body['lock_device_enabled'] ? 1 : 0) : null,
                 ':ngrok_authtoken' => isset($body['ngrok_authtoken']) ? $body['ngrok_authtoken'] : null,
+                ':google_sheets_api_key' => isset($body['google_sheets_api_key']) ? $body['google_sheets_api_key'] : null,
+                ':max_violations' => isset($body['max_violations']) ? (int)$body['max_violations'] : null,
             ]);
 
             $row = $pdo->query("SELECT * FROM institution WHERE id = 'singleton'")->fetch();
@@ -628,7 +761,7 @@ try {
 
     // /users/delete-all-students
     if ($endpoint === 'users/delete-all-students' && $method === 'DELETE') {
-        if ($callerRole === 'proctor' || ($callerRole !== null && $callerRole !== 'admin')) {
+        if ($callerRole !== 'admin') {
             sendJson(['error' => 'Akses Ditolak: Hanya Super Admin yang dapat menghapus seluruh data peserta.'], 403);
         }
         $pdo->exec("DELETE FROM users WHERE role = 'student'");
@@ -762,7 +895,7 @@ try {
             }
 
             if ($sub === 'update-admin') {
-                if ($callerRole === 'proctor' || ($callerRole !== null && $callerRole !== 'admin')) {
+                if ($callerRole !== 'admin') {
                     sendJson(['error' => 'Akses Ditolak: Proktor tidak diizinkan mengubah akun administrator.'], 403);
                 }
                 $targetId = $userId;
@@ -886,15 +1019,21 @@ try {
                 start_time = :start_time,
                 end_time = :end_time,
                 duration_minutes = :duration_minutes,
+                score_max = :score_max,
+                score_weight = :score_weight,
+                score_formula = :score_formula,
+                score_status = :score_status,
                 updated_at = datetime('now')
             WHERE id = :id");
         } else {
             $stmt = $pdo->prepare("INSERT INTO exam_sessions (
                 id, subject, title, session_group, description, grade_level, is_active, is_archived,
-                gform_base_url, respon_base_url, exam_token, finish_token, start_time, end_time, duration_minutes, created_at, updated_at
+                gform_base_url, respon_base_url, exam_token, finish_token, start_time, end_time, duration_minutes,
+                score_max, score_weight, score_formula, score_status, created_at, updated_at
             ) VALUES (
                 :id, :subject, :title, :session_group, :description, :grade_level, :is_active, :is_archived,
-                :gform_base_url, :respon_base_url, :exam_token, :finish_token, :start_time, :end_time, :duration_minutes, datetime('now'), datetime('now')
+                :gform_base_url, :respon_base_url, :exam_token, :finish_token, :start_time, :end_time, :duration_minutes,
+                :score_max, :score_weight, :score_formula, :score_status, datetime('now'), datetime('now')
             )");
         }
 
@@ -914,6 +1053,10 @@ try {
             ':start_time' => $body['start_time'] ?? '',
             ':end_time' => $body['end_time'] ?? '',
             ':duration_minutes' => (int)($body['duration_minutes'] ?? 60),
+            ':score_max' => (float)($body['score_max'] ?? ($existing['score_max'] ?? 100)),
+            ':score_weight' => (float)($body['score_weight'] ?? ($existing['score_weight'] ?? 100)),
+            ':score_formula' => $body['score_formula'] ?? ($existing['score_formula'] ?? 'linear'),
+            ':score_status' => $body['score_status'] ?? ($existing['score_status'] ?? 'draft')
         ]);
 
         $saved = $pdo->query("SELECT * FROM exam_sessions WHERE id = " . $pdo->quote($id))->fetch();
@@ -1367,6 +1510,374 @@ try {
         }
     }
 
+    // ── /bypass-pin (v1.4 PIN Akses Khusus Proktor) ───────────
+    if ($endpoint === 'bypass-pin') {
+        if ($method === 'GET') {
+            $regenerate = !empty($_GET['regenerate']) && $_GET['regenerate'] === '1';
+            $now = time();
+            if (!$regenerate) {
+                $row = $pdo->query("SELECT * FROM admin_bypass_pin WHERE id = 'singleton'")->fetch();
+                if ($row && !empty($row['current_pin']) && !empty($row['expires_at'])) {
+                    $expiresTime = strtotime($row['expires_at']);
+                    if ($expiresTime > $now) {
+                        $remainingSeconds = max(0, $expiresTime - $now);
+                        sendJson([
+                            'success' => true,
+                            'pin' => $row['current_pin'],
+                            'expires_at' => $row['expires_at'],
+                            'remaining_seconds' => $remainingSeconds,
+                            'usage_count' => (int)($row['usage_count'] ?? 0)
+                        ]);
+                    }
+                }
+            }
+
+            // Generate PIN 6 digit baru
+            $newPin = (string)random_int(100000, 999999);
+            $expiresAt = date('Y-m-d H:i:s', $now + (10 * 60));
+            $generatedAt = date('Y-m-d H:i:s', $now);
+
+            $stmt = $pdo->prepare("INSERT INTO admin_bypass_pin (id, current_pin, generated_at, expires_at, usage_count)
+                VALUES ('singleton', :pin, :gen, :exp, 0)
+                ON CONFLICT(id) DO UPDATE SET
+                    current_pin = :pin,
+                    generated_at = :gen,
+                    expires_at = :exp,
+                    usage_count = 0");
+            $stmt->execute([':pin' => $newPin, ':gen' => $generatedAt, ':exp' => $expiresAt]);
+
+            sendJson([
+                'success' => true,
+                'pin' => $newPin,
+                'expires_at' => $expiresAt,
+                'remaining_seconds' => 600,
+                'usage_count' => 0
+            ]);
+        }
+    }
+
+    if ($endpoint === 'bypass-pin/validate' && $method === 'POST') {
+        $pin = trim($body['pin'] ?? '');
+        $purpose = $body['purpose'] ?? 'gps';
+        $studentId = $body['studentId'] ?? null;
+        $examSessionId = $body['examSessionId'] ?? null;
+
+        if (empty($pin) || strlen($pin) !== 6) {
+            sendJson(['success' => false, 'message' => 'PIN harus terdiri dari 6 digit angka.'], 400);
+        }
+
+        $row = $pdo->query("SELECT * FROM admin_bypass_pin WHERE id = 'singleton'")->fetch();
+        $now = time();
+        if (!$row || empty($row['current_pin']) || strtotime($row['expires_at']) <= $now || $row['current_pin'] !== $pin) {
+            sendJson(['success' => false, 'message' => 'PIN Akses Khusus salah atau telah kedaluwarsa.'], 400);
+        }
+
+        // Increment usage count
+        $pdo->exec("UPDATE admin_bypass_pin SET usage_count = usage_count + 1 WHERE id = 'singleton'");
+
+        // Jika unlock ujian, update status attempt
+        if ($purpose === 'unlock' && $studentId && $examSessionId) {
+            $stmtUnlock = $pdo->prepare("UPDATE student_attempts SET status = 'UNLOCKED', unlocked_at = datetime('now'), updated_at = datetime('now'), is_proctor_action = 1 WHERE student_id = ? AND exam_session_id = ?");
+            $stmtUnlock->execute([$studentId, $examSessionId]);
+        }
+
+        sendJson([
+            'success' => true,
+            'message' => 'PIN berhasil diverifikasi!',
+            'purpose' => $purpose,
+            'verified_at' => date('Y-m-d H:i:s')
+        ]);
+    }
+
+    // ── /scores (v1.4 Rekap Nilai Ujian Siswa) ─────────────────
+    if (strpos($endpoint, 'scores') === 0) {
+        // GET /scores/student/:studentId
+        if (preg_match('#^scores/student/([^/]+)$#', $endpoint, $sm)) {
+            $studentId = urldecode($sm[1]);
+            $stmt = $pdo->prepare("SELECT s.*, e.title as exam_title, e.subject as exam_subject, e.session_group as exam_group
+                FROM exam_scores s
+                JOIN exam_sessions e ON s.exam_session_id = e.id
+                WHERE s.student_id = ? AND s.status = 'locked_published'
+                ORDER BY s.updated_at DESC");
+            $stmt->execute([$studentId]);
+            $rows = $stmt->fetchAll();
+            $result = array_map(function($r) {
+                $sc = rowToScore($r);
+                $sc['exam_title'] = $r['exam_title'] ?? '';
+                $sc['exam_subject'] = $r['exam_subject'] ?? '';
+                $sc['exam_group'] = $r['exam_group'] ?? '';
+                return $sc;
+            }, $rows);
+            sendJson($result);
+        }
+
+        // PUT /scores/status/:examSessionId
+        if (preg_match('#^scores/status/([^/]+)$#', $endpoint, $sm) && ($method === 'PUT' || $method === 'POST')) {
+            $sessionId = urldecode($sm[1]);
+            $status = $body['status'] ?? 'draft';
+            if (!in_array($status, ['draft', 'locked_hidden', 'locked_published'])) {
+                sendJson(['error' => 'Status nilai tidak valid.'], 400);
+            }
+            $stmt = $pdo->prepare("UPDATE exam_scores SET status = ?, updated_at = datetime('now') WHERE exam_session_id = ?");
+            $stmt->execute([$status, $sessionId]);
+            $stmtExam = $pdo->prepare("UPDATE exam_sessions SET score_status = ?, updated_at = datetime('now') WHERE id = ?");
+            $stmtExam->execute([$status, $sessionId]);
+            sendJson(['success' => true, 'examSessionId' => $sessionId, 'status' => $status]);
+        }
+
+        // POST /scores/pull (Tarik data Google Sheets API)
+        if ($endpoint === 'scores/pull' && $method === 'POST') {
+            $examSessionId = $body['examSessionId'] ?? '';
+            $stmtExam = $pdo->prepare("SELECT * FROM exam_sessions WHERE id = ?");
+            $stmtExam->execute([$examSessionId]);
+            $exam = $stmtExam->fetch();
+            if (!$exam) {
+                sendJson(['error' => 'Sesi ujian tidak ditemukan.'], 404);
+            }
+            if (($exam['score_status'] ?? 'draft') !== 'draft') {
+                sendJson(['error' => 'Status nilai ujian sudah dikunci. Ubah status ke Draf untuk menarik ulang data.'], 400);
+            }
+
+            $inst = $pdo->query("SELECT * FROM institution WHERE id = 'singleton'")->fetch();
+            $apiKey = trim($inst['google_sheets_api_key'] ?? '');
+            if (empty($apiKey)) {
+                sendJson(['error' => 'Google Sheets API Key belum dikonfigurasi di Pengaturan Instansi.'], 400);
+            }
+
+            $targetUrl = trim($body['spreadsheetUrl'] ?? ($exam['respon_base_url'] ?? ''));
+            preg_match('/[-\w]{25,}/', $targetUrl, $idMatch);
+            $spreadsheetId = $idMatch[0] ?? $targetUrl;
+            if (empty($spreadsheetId)) {
+                sendJson(['error' => 'ID Spreadsheet / URL Respon Google Sheet tidak valid.'], 400);
+            }
+
+            $range = urlencode($body['range'] ?? 'Form Responses 1!A1:Z500');
+            $sheetsApiUrl = "https://sheets.googleapis.com/v4/spreadsheets/{$spreadsheetId}/values/{$range}?key={$apiKey}";
+
+            $ctx = stream_context_create([
+                'http' => [
+                    'timeout' => 15,
+                    'ignore_errors' => true
+                ],
+                'ssl' => [
+                    'verify_peer' => false,
+                    'verify_peer_name' => false
+                ]
+            ]);
+
+            $jsonResponse = @file_get_contents($sheetsApiUrl, false, $ctx);
+            if ($jsonResponse === false) {
+                sendJson(['error' => 'Gagal menghubungi server Google Sheets API.'], 500);
+            }
+
+            $gData = json_decode($jsonResponse, true);
+            if (!empty($gData['error'])) {
+                sendJson(['error' => 'Google Sheets API: ' . ($gData['error']['message'] ?? 'Error')], 400);
+            }
+
+            $rows = $gData['values'] ?? [];
+            if (count($rows) < 2) {
+                sendJson(['success' => true, 'count' => 0, 'message' => 'Tidak ada baris data respon pada spreadsheet.']);
+            }
+
+            $headers = array_map(function($h) { return strtolower(trim((string)$h)); }, $rows[0]);
+            $emailColIdx = -1;
+            $scoreColIdx = -1;
+            $timestampColIdx = -1;
+
+            foreach ($headers as $idx => $h) {
+                if ($emailColIdx === -1 && (strpos($h, 'email') !== false || strpos($h, 'surel') !== false || strpos($h, 'username') !== false)) {
+                    $emailColIdx = $idx;
+                }
+                if ($scoreColIdx === -1 && (strpos($h, 'score') !== false || strpos($h, 'skor') !== false || strpos($h, 'total point') !== false || strpos($h, 'nilai') !== false)) {
+                    $scoreColIdx = $idx;
+                }
+                if ($timestampColIdx === -1 && (strpos($h, 'timestamp') !== false || strpos($h, 'waktu') !== false || strpos($h, 'tanggal') !== false)) {
+                    $timestampColIdx = $idx;
+                }
+            }
+
+            if ($emailColIdx === -1) {
+                sendJson(['error' => 'Kolom Email tidak ditemukan pada baris header sheet.'], 400);
+            }
+
+            $hasOAuth = !empty(trim($inst['google_client_id'] ?? ''));
+            $allUsers = $pdo->query("SELECT * FROM users WHERE role = 'student'")->fetchAll();
+            $stmtExisting = $pdo->prepare("SELECT student_id, student_email FROM exam_scores WHERE exam_session_id = ?");
+            $stmtExisting->execute([$examSessionId]);
+            $existingRows = $stmtExisting->fetchAll();
+            $existingStudentEmailMap = [];
+            foreach ($existingRows as $er) {
+                if (!empty($er['student_id'])) {
+                    $existingStudentEmailMap[$er['student_id']] = strtolower(trim((string)($er['student_email'] ?? '')));
+                }
+            }
+            $matchedCount = 0;
+            $updatedCount = 0;
+
+            $stmtUpsert = $pdo->prepare("INSERT INTO exam_scores (
+                id, exam_session_id, student_id, student_email, score_raw, score_max, score_final, submission_time, source, status, pulled_at, updated_at
+            ) VALUES (
+                :id, :exam_session_id, :student_id, :student_email, :score_raw, :score_max, :score_final, :submission_time, :source, :status, datetime('now'), datetime('now')
+            ) ON CONFLICT(exam_session_id, student_email) DO UPDATE SET
+                student_id = COALESCE(excluded.student_id, exam_scores.student_id),
+                score_raw = excluded.score_raw,
+                score_max = excluded.score_max,
+                score_final = excluded.score_final,
+                submission_time = excluded.submission_time,
+                source = excluded.source,
+                status = excluded.status,
+                pulled_at = excluded.pulled_at,
+                updated_at = excluded.updated_at");
+
+            $scoreMax = (float)($exam['score_max'] ?? 100);
+            if ($scoreMax <= 0) $scoreMax = 100;
+            $scoreWeight = (float)($exam['score_weight'] ?? 100);
+            if ($scoreWeight <= 0) $scoreWeight = 100;
+            $scoreFormula = strtolower((string)($exam['score_formula'] ?? 'linear'));
+
+            for ($i = 1; $i < count($rows); $i++) {
+                $row = $rows[$i];
+                $email = strtolower(trim((string)($row[$emailColIdx] ?? '')));
+                if (empty($email)) continue;
+
+                $matchedUser = null;
+                foreach ($allUsers as $u) {
+                    $isLinked = !empty($u['google_linked']);
+                    if ($isLinked && !empty($u['google_email'])) {
+                        if (strtolower(trim($u['google_email'])) === $email) {
+                            $matchedUser = $u;
+                            break;
+                        }
+                    } elseif (!$hasOAuth && !empty($u['email'])) {
+                        if (strtolower(trim($u['email'])) === $email) {
+                            $matchedUser = $u;
+                            break;
+                        }
+                    }
+                }
+
+                // Immutability: jika siswa sudah memiliki rekaman nilai di sesi ini dengan email berbeda, jangan timpa
+                if ($matchedUser && isset($existingStudentEmailMap[$matchedUser['id']]) && $existingStudentEmailMap[$matchedUser['id']] !== $email) {
+                    continue;
+                }
+
+                $rawScore = 0;
+                if ($scoreColIdx !== -1 && isset($row[$scoreColIdx])) {
+                    $scoreStr = str_replace(',', '.', (string)$row[$scoreColIdx]);
+                    if (preg_match('/[0-9.]+/', $scoreStr, $pm)) {
+                        $rawScore = (float)$pm[0];
+                    }
+                }
+
+                $finalScore = ($scoreFormula === 'raw') ? $rawScore : (($rawScore / $scoreMax) * $scoreWeight);
+                $finalScore = max(0, min(100, round($finalScore, 2)));
+
+                $subTime = ($timestampColIdx !== -1 && isset($row[$timestampColIdx])) ? (string)$row[$timestampColIdx] : date('Y-m-d H:i:s');
+                $scoreId = 'sc_' . bin2hex(random_bytes(8));
+
+                $stmtUpsert->execute([
+                    ':id' => $scoreId,
+                    ':exam_session_id' => $examSessionId,
+                    ':student_id' => $matchedUser ? $matchedUser['id'] : null,
+                    ':student_email' => $email,
+                    ':score_raw' => $rawScore,
+                    ':score_max' => $scoreMax,
+                    ':score_final' => $finalScore,
+                    ':submission_time' => $subTime,
+                    ':source' => 'gform',
+                    ':status' => $exam['score_status'] ?? 'draft'
+                ]);
+
+                if ($matchedUser) $matchedCount++;
+                $updatedCount++;
+            }
+
+            $stmtFetch = $pdo->prepare("SELECT * FROM exam_scores WHERE exam_session_id = ? ORDER BY student_email ASC");
+            $stmtFetch->execute([$examSessionId]);
+            $scores = array_map('rowToScore', $stmtFetch->fetchAll());
+
+            sendJson([
+                'success' => true,
+                'totalRows' => count($rows) - 1,
+                'processed' => $updatedCount,
+                'matchedStudents' => $matchedCount,
+                'scores' => $scores
+            ]);
+        }
+
+        // GET /scores?exam_session_id=xxx
+        if ($method === 'GET') {
+            $sessionId = $_GET['exam_session_id'] ?? null;
+            if ($sessionId) {
+                $stmt = $pdo->prepare("SELECT * FROM exam_scores WHERE exam_session_id = ? ORDER BY student_email ASC");
+                $stmt->execute([$sessionId]);
+                sendJson(array_map('rowToScore', $stmt->fetchAll()));
+            } else {
+                $rows = $pdo->query("SELECT * FROM exam_scores ORDER BY updated_at DESC")->fetchAll();
+                sendJson(array_map('rowToScore', $rows));
+            }
+        }
+
+        // POST /scores (Input manual)
+        if ($method === 'POST') {
+            $id = $body['id'] ?? ('sc_' . bin2hex(random_bytes(8)));
+            $sessionId = $body['exam_session_id'] ?? '';
+            $stmtExam = $pdo->prepare("SELECT * FROM exam_sessions WHERE id = ?");
+            $stmtExam->execute([$sessionId]);
+            $exam = $stmtExam->fetch();
+
+            $scoreMax = (float)($body['score_max'] ?? ($exam['score_max'] ?? 100));
+            if ($scoreMax <= 0) $scoreMax = 100;
+            $scoreWeight = (float)($body['score_weight'] ?? ($exam['score_weight'] ?? 100));
+            if ($scoreWeight <= 0) $scoreWeight = 100;
+            $scoreFormula = strtolower((string)($body['score_formula'] ?? ($exam['score_formula'] ?? 'linear')));
+            $rawScore = (float)($body['score_raw'] ?? 0);
+            $finalScore = isset($body['score_final']) && $body['score_final'] !== '' && $body['score_final'] !== null
+                ? (float)$body['score_final']
+                : (($scoreFormula === 'raw') ? $rawScore : (($rawScore / $scoreMax) * $scoreWeight));
+            $finalScore = max(0, min(100, round($finalScore, 2)));
+
+            $stmt = $pdo->prepare("INSERT INTO exam_scores (
+                id, exam_session_id, student_id, student_email, score_raw, score_max, score_final, submission_time, source, status, pulled_at, updated_at
+            ) VALUES (
+                :id, :exam_session_id, :student_id, :student_email, :score_raw, :score_max, :score_final, :submission_time, :source, :status, datetime('now'), datetime('now')
+            ) ON CONFLICT(exam_session_id, student_email) DO UPDATE SET
+                student_id = COALESCE(excluded.student_id, exam_scores.student_id),
+                score_raw = excluded.score_raw,
+                score_max = excluded.score_max,
+                score_final = excluded.score_final,
+                submission_time = excluded.submission_time,
+                source = excluded.source,
+                status = excluded.status,
+                updated_at = datetime('now')");
+
+            $stmt->execute([
+                ':id' => $id,
+                ':exam_session_id' => $sessionId,
+                ':student_id' => $body['student_id'] ?? null,
+                ':student_email' => strtolower(trim((string)($body['student_email'] ?? ''))),
+                ':score_raw' => $rawScore,
+                ':score_max' => $scoreMax,
+                ':score_final' => $finalScore,
+                ':submission_time' => $body['submission_time'] ?? date('Y-m-d H:i:s'),
+                ':source' => $body['source'] ?? 'manual',
+                ':status' => $body['status'] ?? 'draft'
+            ]);
+
+            $saved = $pdo->query("SELECT * FROM exam_scores WHERE id = " . $pdo->quote($id))->fetch();
+            sendJson(['success' => true, 'score' => rowToScore($saved)]);
+        }
+
+        // DELETE /scores/:id
+        if ($method === 'DELETE') {
+            $scoreId = urldecode(end($segments));
+            $stmt = $pdo->prepare("DELETE FROM exam_scores WHERE id = ?");
+            $stmt->execute([$scoreId]);
+            sendJson(['success' => true]);
+        }
+    }
+
     // ── /tunnel/status (Ngrok Cloud Tunnel Status) ─────────────
     if ($endpoint === 'tunnel/status' || $endpoint === 'tunnel') {
         $publicUrl = null;
@@ -1409,7 +1920,7 @@ try {
 
     // ── /backup & /restore ─────────────────────────────────────
     if ($endpoint === 'backup' && $method === 'GET') {
-        if ($callerRole === 'proctor' || ($callerRole !== null && $callerRole !== 'admin')) {
+        if ($callerRole !== 'admin') {
             sendJson(['error' => 'Akses Ditolak: Fitur Backup hanya dapat diakses oleh Super Admin.'], 403);
         }
         $inst = rowToInstitution($pdo->query("SELECT * FROM institution WHERE id = 'singleton'")->fetch());
@@ -1437,6 +1948,9 @@ try {
 
     // ── /system/auto-update (1-Klik GitHub & Upload ZIP Verifikasi Meta) ──────
     if ($endpoint === 'system/auto-update' && $method === 'POST') {
+        // DINONAKTIFKAN: belum ada autentikasi server; ZIP dari luar bisa menimpa file PHP.
+        sendJson(['error' => 'Fitur auto-update dinonaktifkan demi keamanan. Perbarui lewat File Manager cPanel.'], 403);
+
         if ($callerRole !== 'admin') {
             sendJson(['error' => 'Akses Ditolak: Hanya Super Admin yang berwenang memperbarui sistem.'], 403);
         }
@@ -1698,7 +2212,7 @@ try {
                 id, username, password, nama, email, role, nisn, nis, nomor_ujian, jenis_kelamin, agama, kelas, tingkat, ruang, is_active, is_verified
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
             foreach ($body['users'] as $u) {
-                if (($u['role'] ?? '') === 'admin') continue; // Pertahankan akun admin aktif
+                if (($u['role'] ?? 'student') !== 'student') continue; // Pertahankan akun admin aktif
                 $uStmt->execute([
                     $u['id'], $u['username'], $u['password'] ?? '123456', $u['nama'], $u['email'] ?? '',
                     $u['role'] ?? 'student', $u['nisn'] ?? '', $u['nis'] ?? '', $u['nomor_ujian'] ?? '',

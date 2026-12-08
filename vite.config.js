@@ -497,6 +497,187 @@ function examGuardSQLitePlugin() {
         }
       }
 
+      // ── /api/db/bypass-pin (v1.4 PIN Akses Khusus Proktor) ────────────────
+      if (url.startsWith('/api/db/bypass-pin') && !url.startsWith('/api/db/bypass-pin/validate')) {
+        if (method === 'GET') {
+          const parsedUrl = new URL(url, 'http://localhost');
+          const regenerate = parsedUrl.searchParams.get('regenerate') === '1';
+          return sendJson(res, 200, dbApi.getOrGenerateBypassPin(regenerate));
+        }
+      }
+
+      if (url === '/api/db/bypass-pin/validate' && method === 'POST') {
+        const { pin, purpose, studentId, examSessionId } = body || {};
+        const validation = dbApi.validateBypassPin(pin, purpose, studentId, examSessionId);
+        return sendJson(res, validation.success ? 200 : 400, validation);
+      }
+
+      // ── /api/db/scores (v1.4 Rekap Nilai Ujian Siswa) ─────────────────────
+      if (url.startsWith('/api/db/scores')) {
+        // GET /api/db/scores/student/:studentId (approved scores untuk peserta)
+        if (url.startsWith('/api/db/scores/student/')) {
+          const studentId = decodeURIComponent(url.replace('/api/db/scores/student/', '').split('?')[0]);
+          return sendJson(res, 200, dbApi.getStudentApprovedScores(studentId));
+        }
+
+        // PUT /api/db/scores/status/:examSessionId (ubah status draft/locked_hidden/locked_published)
+        if (url.startsWith('/api/db/scores/status/') && (method === 'PUT' || method === 'POST')) {
+          const sessionId = decodeURIComponent(url.replace('/api/db/scores/status/', '').split('?')[0]);
+          const status = body?.status;
+          try {
+            const r = dbApi.updateSessionScoreStatus(sessionId, status);
+            return sendJson(res, 200, r);
+          } catch (e) {
+            return sendJson(res, 400, { error: e.message });
+          }
+        }
+
+        // POST /api/db/scores/pull (Tarik data dari Google Sheets API)
+        if (url === '/api/db/scores/pull' && method === 'POST') {
+          const { examSessionId, spreadsheetUrl, range } = body || {};
+          const exam = dbApi.getExamSessionById(examSessionId);
+          if (!exam) return sendJson(res, 404, { error: 'Sesi ujian tidak ditemukan.' });
+          if ((exam.score_status || 'draft') !== 'draft') {
+            return sendJson(res, 400, { error: 'Status nilai ujian sudah dikunci. Ubah status ke Draf untuk menarik ulang data.' });
+          }
+
+          const inst = dbApi.getInstitution();
+          const apiKey = (inst?.google_sheets_api_key || '').trim();
+          if (!apiKey) {
+            return sendJson(res, 400, { error: 'Google Sheets API Key belum dikonfigurasi di Pengaturan Instansi.' });
+          }
+
+          // Ekstrak spreadsheet ID dari URL atau ID mentah
+          const targetUrl = (spreadsheetUrl || exam.respon_base_url || '').trim();
+          const match = targetUrl.match(/[-\w]{25,}/);
+          const spreadsheetId = match ? match[0] : targetUrl;
+          if (!spreadsheetId) {
+            return sendJson(res, 400, { error: 'ID Spreadsheet / URL Respon Google Sheet tidak valid.' });
+          }
+
+          const targetRange = encodeURIComponent(range || 'Form Responses 1!A1:Z500');
+          const sheetsApiUrl = `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${targetRange}?key=${apiKey}`;
+
+          try {
+            const https = require('https');
+            const gReq = https.get(sheetsApiUrl, (gRes) => {
+              let raw = '';
+              gRes.on('data', c => raw += c);
+              gRes.on('end', () => {
+                try {
+                  const gData = JSON.parse(raw);
+                  if (gData.error) {
+                    return sendJson(res, 400, { error: `Google Sheets API: ${gData.error.message || 'Gagal menarik data'}` });
+                  }
+                  const rows = gData.values || [];
+                  if (rows.length < 2) {
+                    return sendJson(res, 200, { success: true, count: 0, message: 'Tidak ada baris data respon.' });
+                  }
+
+                  const headers = rows[0].map(h => String(h || '').trim().toLowerCase());
+                  const emailColIdx = headers.findIndex(h => h.includes('email') || h.includes('surel') || h.includes('username'));
+                  const scoreColIdx = headers.findIndex(h => h.includes('score') || h.includes('skor') || h.includes('total point') || h.includes('nilai'));
+                  const timestampColIdx = headers.findIndex(h => h.includes('timestamp') || h.includes('waktu') || h.includes('tanggal'));
+
+                  if (emailColIdx === -1) {
+                    return sendJson(res, 400, { error: 'Kolom Email tidak ditemukan pada header sheet. Pastikan form mengumpulkan email.' });
+                  }
+
+                  const hasOAuth = Boolean((inst?.google_client_id || '').trim());
+                  const allUsers = dbApi.getUsers().filter(u => u.role === 'student');
+                  const existingScores = dbApi.getScores(examSessionId);
+                  let matchedCount = 0;
+                  let updatedCount = 0;
+
+                  for (let i = 1; i < rows.length; i++) {
+                    const row = rows[i];
+                    const email = String(row[emailColIdx] || '').trim().toLowerCase();
+                    if (!email) continue;
+
+                    // 1 siswa = 1 email terverifikasi SSO
+                    const matchedUser = allUsers.find(u => {
+                      if (u.google_linked && u.google_email) {
+                        return u.google_email.toLowerCase() === email;
+                      }
+                      if (!hasOAuth && u.email) {
+                        return u.email.toLowerCase() === email;
+                      }
+                      return false;
+                    });
+
+                    // Immutability: jika siswa sudah memiliki rekaman nilai di sesi ini dengan email berbeda, jangan timpa
+                    if (matchedUser) {
+                      const existingForStudent = existingScores.find(
+                        sc => sc.student_id === matchedUser.id && sc.student_email !== email
+                      );
+                      if (existingForStudent) continue;
+                    }
+
+                    let rawScore = 0;
+                    if (scoreColIdx !== -1 && row[scoreColIdx]) {
+                      const scoreStr = String(row[scoreColIdx]).replace(',', '.');
+                      const parsed = parseFloat(scoreStr.match(/[0-9.]+/)?.[0] || '0');
+                      rawScore = isNaN(parsed) ? 0 : parsed;
+                    }
+
+                    const subTime = timestampColIdx !== -1 && row[timestampColIdx] ? String(row[timestampColIdx]) : new Date().toISOString();
+
+                    dbApi.saveScore({
+                      exam_session_id: examSessionId,
+                      student_id: matchedUser ? matchedUser.id : null,
+                      student_email: email,
+                      score_raw: rawScore,
+                      score_max: exam.score_max || 100,
+                      submission_time: subTime,
+                      source: 'gform',
+                      status: exam.score_status || 'draft',
+                    });
+
+                    if (matchedUser) matchedCount++;
+                    updatedCount++;
+                  }
+
+                  return sendJson(res, 200, {
+                    success: true,
+                    totalRows: rows.length - 1,
+                    processed: updatedCount,
+                    matchedStudents: matchedCount,
+                    scores: dbApi.getScores(examSessionId),
+                  });
+                } catch (parseErr) {
+                  return sendJson(res, 500, { error: `Gagal memproses data Sheet: ${parseErr.message}` });
+                }
+              });
+            });
+
+            gReq.on('error', (e) => sendJson(res, 500, { error: `Koneksi Google API gagal: ${e.message}` }));
+            return;
+          } catch (netErr) {
+            return sendJson(res, 500, { error: `Gagal menghubungi Google Sheets API: ${netErr.message}` });
+          }
+        }
+
+        // GET /api/db/scores?exam_session_id=xxx
+        if (method === 'GET') {
+          const parsedUrl = new URL(url, 'http://localhost');
+          const sessionId = parsedUrl.searchParams.get('exam_session_id');
+          return sendJson(res, 200, dbApi.getScores(sessionId));
+        }
+
+        // POST /api/db/scores (Input nilai manual)
+        if (method === 'POST') {
+          const saved = dbApi.saveScore(body);
+          return sendJson(res, 200, { success: true, score: saved });
+        }
+
+        // DELETE /api/db/scores/:id
+        if (method === 'DELETE') {
+          const scoreId = decodeURIComponent(url.replace('/api/db/scores/', '').split('?')[0]);
+          dbApi.deleteScore(scoreId);
+          return sendJson(res, 200, { success: true });
+        }
+      }
+
       // ── /api/db/tunnel/status (Ngrok Cloud Tunnel Status) ────────────────
       if (url === '/api/db/tunnel/status' || url === '/api/db/tunnel' || url === '/api/tunnel/status') {
         const httpReq = require('http').get('http://127.0.0.1:4040/api/tunnels', { timeout: 1000 }, (tRes) => {
