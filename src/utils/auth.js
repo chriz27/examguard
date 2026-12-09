@@ -36,4 +36,7 @@ export async function serverLogout() {
     await fetch('/api/db/auth/logout', { method: 'POST' });
   } catch { /* abaikan */ }
   localStorage.removeItem(KEY);
+  // Jangan tinggalkan data di perangkat bersama
+  ['examguard_users', 'examguard_attempts', 'examguard_attendance', 'examguard_exam_sessions']
+    .forEach((k) => localStorage.removeItem(k));
 }

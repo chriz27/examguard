@@ -521,6 +521,12 @@ export default function LoginPortal({ institution: propInstitution, onLoginSucce
       return;
     }
 
+    const auth = await serverLogin(trimmedUser, password);
+    if (auth.ok === false) {
+      setErrorMsg(auth.message);
+      return;
+    }
+    if (auth.ok) await storageService.syncWithServer();
     const user = storageService.getUserByUsername(trimmedUser);
 
     if (!user) {
@@ -542,7 +548,6 @@ export default function LoginPortal({ institution: propInstitution, onLoginSucce
       return;
     }
 
-    const auth = await serverLogin(trimmedUser, password);
     let isPwMatch = auth.ok === true;
     if (auth.unsupported) {
       if (user.role === 'admin' || user.username === 'admin') {

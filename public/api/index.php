@@ -535,12 +535,35 @@ $pdo->exec("CREATE TABLE IF NOT EXISTS auth_sessions (token_hash TEXT PRIMARY KE
 $authToken = $_SERVER['HTTP_X_AUTH_TOKEN'] ?? '';
 $callerRole = null;
 if ($authToken !== '') {
-    $st = $pdo->prepare("SELECT u.role FROM auth_sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ? AND s.expires_at > ? AND u.is_active = 1");
+    $st = $pdo->prepare("SELECT u.id, u.role FROM auth_sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ? AND s.expires_at > ? AND u.is_active = 1");
     $st->execute([hash('sha256', $authToken), time()]);
-    $callerRole = $st->fetchColumn() ?: null;
+    $me = $st->fetch();
+    $callerRole = $me['role'] ?? null;
+}
+$callerId = $callerRole ? $me['id'] : null;
+
+// Saring respons untuk siswa dan pengunjung tanpa login
+function scopeData($d) {
+    global $callerRole, $callerId;
+    if ($callerRole === 'admin' || $callerRole === 'proctor' || !is_array($d)) return $d;
+    foreach ($d as $k => $v) $d[$k] = scopeData($v);
+    if (array_key_exists('finish_token', $d)) $d['finish_token'] = '';
+    if (array_key_exists('password', $d)) $d['password'] = '';
+    foreach (['users' => 'id', 'attempts' => 'student_id', 'student_attempts' => 'student_id', 'attendance' => 'student_id'] as $list => $col) {
+        if (isset($d[$list]) && is_array($d[$list])) {
+            $d[$list] = array_values(array_filter($d[$list], fn($r) => $callerId && ($r[$col] ?? null) === $callerId));
+        }
+    }
+    // Daftar polos (GET /attempts, GET /attendance)
+    if (isset($d[0]['student_id'])) $d = array_values(array_filter($d, fn($r) => $callerId && ($r['student_id'] ?? null) === $callerId));
+    if (!$callerId) {
+        foreach (['examSessions', 'exam_sessions', 'logs', 'beritaAcara', 'berita_acara'] as $list) if (isset($d[$list])) $d[$list] = [];
+    }
+    return $d;
 }
 
 function sendJson($data, $code = 200) {
+    $data = scopeData($data);
     http_response_code($code);
     echo json_encode($data, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
     exit;
@@ -573,6 +596,71 @@ try {
     if ($endpoint === 'auth/logout' && $method === 'POST') {
         $pdo->prepare("DELETE FROM auth_sessions WHERE token_hash = ?")->execute([hash('sha256', $authToken)]);
         sendJson(['success' => true]);
+    }
+
+    // ── Tolak secara default, buka per role ──
+    $s0 = $segments[0] ?? '';
+    $s1 = urldecode($segments[1] ?? '');
+    $s2 = urldecode($segments[2] ?? '');
+    $sub = $segments[3] ?? '';
+    $isGet = $method === 'GET';
+    $allowed = $callerRole === 'admin' || $method === 'OPTIONS'
+        || ($isGet && in_array($endpoint, ['snapshot', 'institution', 'app-mode', 'broadcast'], true));
+
+    if (!$allowed && $callerRole === 'proctor') {
+        $allowed = ($isGet && $endpoint !== 'backup')
+            || in_array($s0, ['attempts', 'attendance', 'berita-acara', 'broadcast', 'bypass-pin'], true)
+            || ($endpoint === 'logs' && $method === 'POST')
+            || ($s0 === 'users' && in_array($s2, ['toggle-active', 'toggle-verified', 'reset-device', 'reset-password', 'reset-sso', 'reset-token'], true));
+    }
+
+    if (!$allowed && $callerRole === 'student') {
+        $self = $s1 === $callerId;
+        if ($isGet) {
+            $allowed = in_array($endpoint, ['attempts', 'attendance', 'exam-sessions'], true)
+                || (($s0 === 'users' || $s0 === 'attempts') && $self)
+                || ($s0 === 'scores' && $s1 === 'student' && $s2 === $callerId)
+                || ($s0 === 'exam-sessions' && $s2 === 'finish-token');
+        } elseif ($method === 'POST' && ($endpoint === 'attempts' || $endpoint === 'attendance')) {
+            $allowed = ($body['student_id'] ?? '') === $callerId;
+            if ($allowed && $endpoint === 'attempts') {
+                // Siswa tidak boleh membuka kunci sendiri, mengurangi pelanggaran, atau mengatur waktu mulai
+                $st = $pdo->prepare("SELECT status, violation_count FROM student_attempts WHERE student_id = ? AND exam_session_id = ?");
+                $st->execute([$callerId, $body['exam_session_id'] ?? '']);
+                $old = $st->fetch();
+                if ($old && $old['status'] === 'LOCKED') $body['status'] = 'LOCKED';
+                elseif (($body['status'] ?? '') === 'UNLOCKED') $body['status'] = $old['status'] ?? 'IN_PROGRESS';
+                if ($old) $body['violation_count'] = max((int)$old['violation_count'], (int)($body['violation_count'] ?? 0));
+                unset($body['started_at'], $body['id']);
+            }
+        } elseif ($method === 'PUT' && $s0 === 'attempts') {
+            $allowed = $self && in_array($sub, ['heartbeat', 'update-time'], true);
+        } elseif ($method === 'PUT' && $s0 === 'users') {
+            $allowed = $self && $s2 === '';
+            // Hanya kolom perangkat dan akun Google; kolom lain dibuang
+            $body = array_intersect_key($body ?? [], array_flip(['active_device_id', 'google_email', 'google_name', 'google_picture']));
+        } elseif ($method === 'POST' && $endpoint === 'bypass-pin/validate') {
+            $allowed = true;
+            $body['studentId'] = $callerId;
+        } elseif ($method === 'POST' && $endpoint === 'logs') {
+            $allowed = true;
+        }
+    }
+
+    if (!$allowed) {
+        sendJson(['error' => 'Akses ditolak.'], $callerRole ? 403 : 401);
+    }
+
+    // Token selesai hanya dikirim saat jendela rilis tiba (dihitung dari jam server)
+    if ($s0 === 'exam-sessions' && $s2 === 'finish-token' && $isGet) {
+        $lead = (int)($pdo->query("SELECT finish_token_lead_minutes FROM institution LIMIT 1")->fetchColumn() ?: 10);
+        $st = $pdo->prepare("SELECT e.finish_token FROM exam_sessions e JOIN student_attempts a ON a.exam_session_id = e.id
+            WHERE e.id = ? AND a.student_id = ? AND a.status IN ('IN_PROGRESS','UNLOCKED')
+            AND e.duration_minutes * 60 - (strftime('%s','now') - strftime('%s', a.started_at)) <= ?");
+        $st->execute([$s1, $callerId, $lead * 60]);
+        // Dikirim langsung agar tidak ikut disaring scopeData
+        echo json_encode(['token' => (string)($st->fetchColumn() ?: '')]);
+        exit;
     }
 
     // Password kosong tidak boleh menimpa password lama

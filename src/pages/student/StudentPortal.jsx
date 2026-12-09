@@ -1033,6 +1033,21 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
   const [hasOpenedStartTokenHint, setHasOpenedStartTokenHint] = useState(false);
   const [hasOpenedFinishTokenHint, setHasOpenedFinishTokenHint] = useState(false);
 
+  // Minta token selesai ke server; baru dikirim saat jendela rilis tiba
+  useEffect(() => {
+    if (currentStage !== 'exam' || !activeExam?.id || activeExam.finish_token) return;
+    const check = async () => {
+      try {
+        const res = await fetch(`/api/db/exam-sessions/${encodeURIComponent(activeExam.id)}/finish-token`);
+        const data = res.ok ? await res.json() : null;
+        if (data?.token) setActiveExam((prev) => (prev ? { ...prev, finish_token: data.token } : prev));
+      } catch { /* coba lagi */ }
+    };
+    check();
+    const timer = setInterval(check, 30000);
+    return () => clearInterval(timer);
+  }, [currentStage, activeExam?.id, activeExam?.finish_token]);
+
   // Auto-dismiss balon panduan token setelah 20 detik agar tidak menghalangi jika diabaikan peserta
   useEffect(() => {
     if (currentStage === 'exam' && !hasOpenedStartTokenHint) {
