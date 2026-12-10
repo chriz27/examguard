@@ -159,4 +159,5 @@ Dokumen serah-terima untuk AI agent. Baca sebelum mengubah kode. Ini mencatat re
 - **Status Verifikasi (Berbasis Bukti):**
   - **Lulus:** Uji otomatis terisolasi Node (`node --experimental-sqlite server/test-stage-0-2.cjs`): **15 lulus, 0 gagal** (impor 220 & 1.000 peserta sintetis, leading-zero, rollback 1 baris duplikat, edit tanpa timpa password, reset SSO pertahankan email profil, bulk actions, deleteAllStudents, start/heartbeat/finish atomik+idempotent, tolak 409 pasca-COMPLETED, reset naikkan `attempt_revision` & tolak heartbeat/finish lama, `started_at` baru, pertahankan presensi manual `SAKIT`).
   - **Lulus:** Lint sintaks PHP (`php -l api/index.php` dan `php -l public/api/index.php`): **No syntax errors detected**.
-  - **Belum dijalankan / menunggu bukti:** `npm.cmd run build` (sebelumnya `npm.ps1` diblokir ExecutionPolicy PowerShell), uji HTTP paritas PHP end-to-end, dan uji aplikasi nyata di browser. Belum ada commit/push/deploy.
+  - **Lulus:** Build produksi frontend (`npm.cmd run build` / Vite v6.4.6): **built in 13.16s**, 0 error.
+  - **Belum dijalankan / menunggu bukti:** Uji HTTP paritas PHP end-to-end dan uji aplikasi nyata di browser. Belum ada commit/push/deploy.
