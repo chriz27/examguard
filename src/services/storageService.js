@@ -16,9 +16,9 @@ export { dbService };
 // ─── Export Utilitas Pendukung yang Dibutuhkan Komponen ────────────────────────
 export function cleanNomorUjian(raw, fallback = '') {
   if (!raw || !String(raw).trim()) {
-    return String(fallback || '').trim().toUpperCase();
+    return String(fallback || '').trim();
   }
-  return String(raw).trim().toUpperCase();
+  return String(raw).trim();
 }
 
 export function generateStudentLoginToken(seed = '') {
@@ -374,17 +374,46 @@ if (typeof window !== 'undefined') {
           localStorage.setItem('examguard_attendance', JSON.stringify(_cache.attendance));
         } catch { }
         break;
+      case 'users_imported':
+        fetch('/api/db/users')
+          .then(r => r.ok ? r.json() : null)
+          .then(list => {
+            if (Array.isArray(list)) {
+              _cache.users = list;
+              try { localStorage.setItem('examguard_users', JSON.stringify(list)); } catch { }
+              window.dispatchEvent(new CustomEvent('examguard_storage_updated', { detail: { event: 'users_imported', users: list } }));
+              window.dispatchEvent(new CustomEvent('examguard_db_updated', { detail: { event: 'users_imported', users: list } }));
+            }
+          })
+          .catch(() => { });
+        break;
       case 'attempt_updated':
       case 'attempt_unlocked':
       case 'violations_reset':
       case 'work_reset':
       case 'attempt_completed':
-        if (data.attempt) {
+        if (Array.isArray(data?.attempts)) {
+          _cache.attempts = data.attempts;
+          try { localStorage.setItem('examguard_attempts', JSON.stringify(_cache.attempts)); } catch { }
+        } else if (data?.attempt) {
           const idx = _cache.attempts.findIndex(a => a.id === data.attempt.id || (a.student_id === data.attempt.student_id && a.exam_session_id === data.attempt.exam_session_id));
           if (idx >= 0) _cache.attempts[idx] = data.attempt;
           else _cache.attempts.unshift(data.attempt);
           try { localStorage.setItem('examguard_attempts', JSON.stringify(_cache.attempts)); } catch { }
         }
+        break;
+      case 'bulk_attempt_updated':
+        fetch('/api/db/attempts')
+          .then(r => r.ok ? r.json() : null)
+          .then(list => {
+            if (Array.isArray(list)) {
+              _cache.attempts = list;
+              try { localStorage.setItem('examguard_attempts', JSON.stringify(list)); } catch { }
+              window.dispatchEvent(new CustomEvent('examguard_storage_updated', { detail: { event: 'bulk_attempt_updated', attempts: list } }));
+              window.dispatchEvent(new CustomEvent('examguard_db_updated', { detail: { event: 'bulk_attempt_updated', attempts: list } }));
+            }
+          })
+          .catch(() => { });
         break;
       case 'attempt_removed':
         if (data.studentId && data.examSessionId) {
@@ -397,6 +426,12 @@ if (typeof window !== 'undefined') {
           const idx = _cache.attendance.findIndex(a => a.student_id === data.record.student_id && a.exam_session_id === data.record.exam_session_id);
           if (idx >= 0) _cache.attendance[idx] = data.record;
           else _cache.attendance.push(data.record);
+          try { localStorage.setItem('examguard_attendance', JSON.stringify(_cache.attendance)); } catch { }
+        }
+        break;
+      case 'attendance_removed':
+        if (data.studentId && data.examSessionId) {
+          _cache.attendance = _cache.attendance.filter(a => !(a.student_id === data.studentId && a.exam_session_id === data.examSessionId));
           try { localStorage.setItem('examguard_attendance', JSON.stringify(_cache.attendance)); } catch { }
         }
         break;
@@ -636,32 +671,90 @@ export const storageService = {
     return updated;
   },
 
-  deleteUser(id) {
-    _cache.users = (_cache.users || []).filter(u => u.id !== id);
-    _cache.attempts = (_cache.attempts || []).filter(a => a.student_id !== id);
-    _cache.attendance = (_cache.attendance || []).filter(a => a.student_id !== id);
-    try {
-      localStorage.setItem('examguard_users', JSON.stringify(_cache.users));
-      localStorage.setItem('examguard_attempts', JSON.stringify(_cache.attempts));
-      localStorage.setItem('examguard_attendance', JSON.stringify(_cache.attendance));
-    } catch { }
-    dbService.deleteUser(id).catch(err => console.error('[ExamGuard Storage] Sync error deleteUser:', err));
-    return true;
-  },
-
-  deleteAllStudents() {
-    _cache.users = (_cache.users || []).filter(u => u.role !== 'student');
+  clearCacheOnAuthChange() {
+    _cache.users = [];
     _cache.attempts = [];
     _cache.attendance = [];
-    try {
-      localStorage.setItem('examguard_users', JSON.stringify(_cache.users));
-      localStorage.setItem('examguard_attempts', JSON.stringify([]));
-      localStorage.setItem('examguard_attendance', JSON.stringify([]));
-    } catch { }
-    dbService.deleteAllStudents().catch(err => console.error('[ExamGuard Storage] Sync error deleteAllStudents:', err));
-    return true;
+    _cache.examSessions = [];
+    dbService.invalidateCache();
+    if (typeof window !== 'undefined') {
+      ['examguard_users', 'examguard_attempts', 'examguard_attendance', 'examguard_exam_sessions']
+        .forEach((k) => { try { localStorage.removeItem(k); } catch { } });
+    }
   },
 
+  async deleteUser(id) {
+    try {
+      await dbService.deleteUser(id);
+      _cache.users = (_cache.users || []).filter(u => u.id !== id);
+      _cache.attempts = (_cache.attempts || []).filter(a => a.student_id !== id);
+      _cache.attendance = (_cache.attendance || []).filter(a => a.student_id !== id);
+      try {
+        localStorage.setItem('examguard_users', JSON.stringify(_cache.users));
+        localStorage.setItem('examguard_attempts', JSON.stringify(_cache.attempts));
+        localStorage.setItem('examguard_attendance', JSON.stringify(_cache.attendance));
+      } catch { }
+      return { success: true };
+    } catch (error) {
+      return { success: false, message: error.message || 'Gagal menghapus peserta di server.' };
+    }
+  },
+
+  async deleteAllStudents() {
+    try {
+      await dbService.deleteAllStudents();
+      _cache.users = (_cache.users || []).filter(u => u.role !== 'student');
+      _cache.attempts = [];
+      _cache.attendance = [];
+      try {
+        localStorage.setItem('examguard_users', JSON.stringify(_cache.users));
+        localStorage.setItem('examguard_attempts', JSON.stringify([]));
+        localStorage.setItem('examguard_attendance', JSON.stringify([]));
+      } catch { }
+      return { success: true };
+    } catch (error) {
+      return { success: false, message: error.message || 'Gagal mengosongkan peserta di server.' };
+    }
+  },
+
+  async bulkUsersAction(action, userIds) {
+    try {
+      const result = await dbService.bulkUsersAction(action, userIds);
+      if (!result || !result.success) {
+        return { success: false, message: result?.message || 'Aksi massal gagal di server.' };
+      }
+      if (Array.isArray(result.users)) {
+        _cache.users = result.users;
+        try { localStorage.setItem('examguard_users', JSON.stringify(_cache.users)); } catch { }
+      }
+      if (action === 'delete' && Array.isArray(result.affectedIds)) {
+        const removed = new Set(result.affectedIds);
+        _cache.attempts = (_cache.attempts || []).filter(a => !removed.has(a.student_id));
+        _cache.attendance = (_cache.attendance || []).filter(a => !removed.has(a.student_id));
+        try {
+          localStorage.setItem('examguard_attempts', JSON.stringify(_cache.attempts));
+          localStorage.setItem('examguard_attendance', JSON.stringify(_cache.attendance));
+        } catch { }
+      }
+      return result;
+    } catch (error) {
+      return { success: false, message: error.message || 'Gagal menjalankan aksi massal di server.' };
+    }
+  },
+
+  async addStudent(data) {
+    try {
+      const result = await dbService.addStudent({ ...data, role: 'student' });
+      if (!result.success || !result.user) return { ...result, success: false };
+      _cache.users = [...(_cache.users || []).filter(user => user.id !== result.user.id), result.user];
+      try { localStorage.setItem('examguard_users', JSON.stringify(_cache.users)); } catch { }
+      return result;
+    } catch (error) {
+      return { success: false, message: error.message || 'Gagal menyimpan peserta ke server.' };
+    }
+  },
+
+  /* Legacy local participant creation, no longer used for server writes.
   addStudent(data) {
     const nisn = String(data.nisn || '').trim();
     if (!nisn) return { success: false, message: 'NISN wajib diisi.', field: 'nisn' };
@@ -721,6 +814,20 @@ export const storageService = {
     return { success: true, user: newStudent };
   },
 
+  */
+  async updateStudent(id, data) {
+    try {
+      const result = await dbService.updateStudent(id, data);
+      if (!result.success || !result.user) return { ...result, success: false };
+      _cache.users = [...(_cache.users || []).filter(user => user.id !== id), result.user];
+      try { localStorage.setItem('examguard_users', JSON.stringify(_cache.users)); } catch { }
+      return result;
+    } catch (error) {
+      return { success: false, message: error.message || 'Gagal memperbarui peserta di server.' };
+    }
+  },
+
+  /*
   updateStudent(id, data) {
     const idx = (_cache.users || []).findIndex(u => u.id === id);
     if (idx < 0) return { success: false, message: 'Peserta tidak ditemukan.' };
@@ -764,44 +871,52 @@ export const storageService = {
     return { success: true, user: updated };
   },
 
-  toggleUserActive(id) {
-    const idx = (_cache.users || []).findIndex(u => u.id === id);
-    if (idx >= 0) {
-      _cache.users[idx].is_active = !_cache.users[idx].is_active;
-      _cache.users[idx].updated_at = new Date().toISOString();
+  */
+  async toggleUserActive(id) {
+    try {
+      const result = await dbService.toggleUserActive(id);
+      if (!result || !result.success || !result.user) {
+        return { success: false, message: result?.message || 'Gagal mengubah status aktif peserta.' };
+      }
+      const idx = (_cache.users || []).findIndex(u => u.id === id);
+      if (idx >= 0) _cache.users[idx] = result.user;
+      else _cache.users.push(result.user);
       try { localStorage.setItem('examguard_users', JSON.stringify(_cache.users)); } catch { }
-      dbService.toggleUserActive(id).catch(() => { });
-      return { success: true, user: _cache.users[idx] };
+      return { success: true, user: result.user };
+    } catch (error) {
+      return { success: false, message: error.message || 'Gagal mengubah status aktif peserta di server.' };
     }
-    return { success: false };
   },
 
-  toggleUserVerified(id) {
-    const idx = (_cache.users || []).findIndex(u => u.id === id);
-    if (idx >= 0) {
-      _cache.users[idx].is_verified = !_cache.users[idx].is_verified;
-      _cache.users[idx].updated_at = new Date().toISOString();
+  async toggleUserVerified(id) {
+    try {
+      const result = await dbService.toggleUserVerified(id);
+      if (!result || !result.success || !result.user) {
+        return { success: false, message: result?.message || 'Gagal mengubah status verifikasi peserta.' };
+      }
+      const idx = (_cache.users || []).findIndex(u => u.id === id);
+      if (idx >= 0) _cache.users[idx] = result.user;
+      else _cache.users.push(result.user);
       try { localStorage.setItem('examguard_users', JSON.stringify(_cache.users)); } catch { }
-      dbService.toggleUserVerified(id).catch(() => { });
-      return { success: true, user: _cache.users[idx] };
+      return { success: true, user: result.user };
+    } catch (error) {
+      return { success: false, message: error.message || 'Gagal mengubah status verifikasi peserta di server.' };
     }
-    return { success: false };
   },
 
-  resetUserDevice(id) {
-    const idx = (_cache.users || []).findIndex(u => String(u.id) === String(id));
-    if (idx >= 0) {
-      _cache.users[idx].active_device_id = null;
-      _cache.users[idx].updated_at = new Date().toISOString();
+  async resetUserDevice(id) {
+    try {
+      const result = await dbService.resetUserDevice(id);
+      if (!result || !result.success || !result.user) {
+        return { success: false, message: result?.message || 'Gagal mereset kunci perangkat.' };
+      }
+      const idx = (_cache.users || []).findIndex(u => String(u.id) === String(id));
+      if (idx >= 0) _cache.users[idx] = result.user;
       try { localStorage.setItem('examguard_users', JSON.stringify(_cache.users)); } catch { }
-      try {
-        if (typeof dbService.resetUserDevice === 'function') {
-          dbService.resetUserDevice(id).catch(() => { });
-        }
-      } catch (e) { }
-      return { success: true, user: _cache.users[idx] };
+      return { success: true, user: result.user };
+    } catch (error) {
+      return { success: false, message: error.message || 'Gagal mereset kunci perangkat di server.' };
     }
-    return { success: false };
   },
 
   changeStudentPassword(studentId, oldPassword, newPassword) {
@@ -823,33 +938,35 @@ export const storageService = {
     return { success: true, message: 'Kata sandi berhasil diperbarui.', user: _cache.users[idx] };
   },
 
-  resetStudentPassword(studentId) {
-    const idx = (_cache.users || []).findIndex(u => u.id === studentId);
-    if (idx >= 0) {
-      const defPass = _cache.users[idx].nis || _cache.users[idx].nisn;
-      _cache.users[idx].password = defPass;
-      _cache.users[idx].updated_at = new Date().toISOString();
+  async resetStudentPassword(studentId) {
+    try {
+      const result = await dbService.resetStudentPassword(studentId);
+      if (!result || !result.success || !result.user) {
+        return { success: false, message: result?.message || 'Gagal mereset password peserta.' };
+      }
+      const idx = (_cache.users || []).findIndex(u => u.id === studentId);
+      if (idx >= 0) _cache.users[idx] = result.user;
       try { localStorage.setItem('examguard_users', JSON.stringify(_cache.users)); } catch { }
-      dbService.resetStudentPassword(studentId).catch(() => { });
-      return { success: true, defaultPassword: defPass };
+      const defPass = result.user.nis || result.user.nisn || result.user.password;
+      return { success: true, defaultPassword: defPass, user: result.user };
+    } catch (error) {
+      return { success: false, message: error.message || 'Gagal mereset password peserta di server.' };
     }
-    return { success: false };
   },
 
-  resetStudentSSO(studentId) {
-    const idx = (_cache.users || []).findIndex(u => u.id === studentId);
-    if (idx >= 0) {
-      _cache.users[idx].email = '';
-      _cache.users[idx].google_linked = false;
-      _cache.users[idx].google_id = null;
-      _cache.users[idx].google_email = null;
-      _cache.users[idx].google_linked_at = null;
-      _cache.users[idx].updated_at = new Date().toISOString();
+  async resetStudentSSO(studentId) {
+    try {
+      const result = await dbService.resetStudentSSO(studentId);
+      if (!result || !result.success || !result.user) {
+        return { success: false, message: result?.message || 'Gagal mereset SSO peserta.' };
+      }
+      const idx = (_cache.users || []).findIndex(u => u.id === studentId);
+      if (idx >= 0) _cache.users[idx] = result.user;
       try { localStorage.setItem('examguard_users', JSON.stringify(_cache.users)); } catch { }
-      dbService.resetStudentSSO(studentId).catch(() => { });
-      return { success: true, user: _cache.users[idx] };
+      return { success: true, user: result.user };
+    } catch (error) {
+      return { success: false, message: error.message || 'Gagal mereset SSO peserta di server.' };
     }
-    return { success: false };
   },
 
   resetStudentLoginToken(studentId) {
@@ -896,6 +1013,15 @@ export const storageService = {
     return { success: false, message: 'Akun tidak ditemukan.' };
   },
 
+  async validateImportStudents(students) {
+    try {
+      return await dbService.validateImportStudents(students);
+    } catch (error) {
+      return { isValid: false, validStudents: [], errors: [{ rowNumber: 0, description: error.message }], message: error.message };
+    }
+  },
+
+  /*
   validateImportStudents(students) {
     const existingUsers = _cache.users || [];
     const errors = [];
@@ -944,6 +1070,21 @@ export const storageService = {
     return { isValid: errors.length === 0, validStudents, errors };
   },
 
+  */
+  async bulkImportStudents(students) {
+    try {
+      const result = await dbService.bulkImportStudents(students);
+      if (!result.success || !Array.isArray(result.users)) return { ...result, success: false };
+      const importedIds = new Set(result.users.map(user => user.id));
+      _cache.users = [...(_cache.users || []).filter(user => !importedIds.has(user.id)), ...result.users];
+      try { localStorage.setItem('examguard_users', JSON.stringify(_cache.users)); } catch { }
+      return result;
+    } catch (error) {
+      return { success: false, message: error.message || 'Impor gagal disimpan ke server.', errors: error.details?.errors || [] };
+    }
+  },
+
+  /*
   bulkImportStudents(validList) {
     if (!Array.isArray(validList) || validList.length === 0) return { success: false, message: 'Tidak ada data valid.' };
     const newOnes = validList.map(s => ({
@@ -979,6 +1120,7 @@ export const storageService = {
     return { success: true, count: newOnes.length };
   },
 
+  */
   importStudents(validList) {
     return this.bulkImportStudents(validList);
   },
@@ -1165,13 +1307,13 @@ export const storageService = {
     return true;
   },
 
-  updateAttemptTime(studentId, examSessionId, timeSpentSeconds) {
+  updateAttemptTime(studentId, examSessionId, timeSpentSeconds, attemptRevision = null) {
     const attempt = this.getAttempt(studentId, examSessionId);
     if (!attempt) return null;
     attempt.time_spent_seconds = timeSpentSeconds;
     attempt.updated_at = new Date().toISOString();
     try { localStorage.setItem('examguard_attempts', JSON.stringify(_cache.attempts)); } catch { }
-    dbService.updateAttemptTime(studentId, examSessionId, timeSpentSeconds).catch(() => { });
+    dbService.updateAttemptTime(studentId, examSessionId, timeSpentSeconds, attemptRevision ?? attempt.attempt_revision ?? null).catch(() => { });
     return attempt;
   },
 
@@ -1181,21 +1323,84 @@ export const storageService = {
     attempt.ping_latency_ms = Math.round(latencyMs);
     attempt.last_ping_at = new Date().toISOString();
     try { localStorage.setItem('examguard_attempts', JSON.stringify(_cache.attempts)); } catch { }
-    dbService.updateAttemptPing(attemptId, latencyMs).catch(() => { });
+    dbService.updateAttemptPing(attemptId, attempt.student_id, attempt.exam_session_id, latencyMs).catch(() => { });
     return attempt;
   },
 
-  async sendExamHeartbeat(studentId, examSessionId, timeSpentSeconds, latencyMs) {
+  async startExamAttempt(studentId, examSessionId, options = {}) {
+    try {
+      const result = await dbService.startExamAttempt(studentId, examSessionId, options);
+      if (result?.attempt) {
+        const idx = (_cache.attempts || []).findIndex(a => a.student_id === result.attempt.student_id && a.exam_session_id === result.attempt.exam_session_id);
+        if (idx >= 0) _cache.attempts[idx] = result.attempt;
+        else _cache.attempts.unshift(result.attempt);
+        try { localStorage.setItem('examguard_attempts', JSON.stringify(_cache.attempts)); } catch { }
+      }
+      return result;
+    } catch (error) {
+      if (error.attempt) {
+        const idx = (_cache.attempts || []).findIndex(a => a.student_id === error.attempt.student_id && a.exam_session_id === error.attempt.exam_session_id);
+        if (idx >= 0) _cache.attempts[idx] = error.attempt;
+        else _cache.attempts.unshift(error.attempt);
+        try { localStorage.setItem('examguard_attempts', JSON.stringify(_cache.attempts)); } catch { }
+      }
+      return { success: false, status: error.status, attempt: error.attempt || null, message: error.message || 'Gagal memulai ujian di server.' };
+    }
+  },
+
+  async finishExamAttempt(studentId, examSessionId, options = {}) {
+    try {
+      const result = await dbService.finishExamAttempt(studentId, examSessionId, options);
+      if (result?.attempt) {
+        const idx = (_cache.attempts || []).findIndex(a => a.student_id === result.attempt.student_id && a.exam_session_id === result.attempt.exam_session_id);
+        if (idx >= 0) _cache.attempts[idx] = result.attempt;
+        else _cache.attempts.unshift(result.attempt);
+        try { localStorage.setItem('examguard_attempts', JSON.stringify(_cache.attempts)); } catch { }
+      }
+      if (result?.attendance) {
+        const aIdx = (_cache.attendance || []).findIndex(a => a.student_id === result.attendance.student_id && a.exam_session_id === result.attendance.exam_session_id);
+        if (aIdx >= 0) _cache.attendance[aIdx] = result.attendance;
+        else _cache.attendance.push(result.attendance);
+        try { localStorage.setItem('examguard_attendance', JSON.stringify(_cache.attendance)); } catch { }
+      }
+      return result;
+    } catch (error) {
+      if (error.attempt) {
+        const idx = (_cache.attempts || []).findIndex(a => a.student_id === error.attempt.student_id && a.exam_session_id === error.attempt.exam_session_id);
+        if (idx >= 0) _cache.attempts[idx] = error.attempt;
+        else _cache.attempts.unshift(error.attempt);
+        try { localStorage.setItem('examguard_attempts', JSON.stringify(_cache.attempts)); } catch { }
+      }
+      return { success: false, status: error.status, stale: Boolean(error.stale), attempt: error.attempt || null, message: error.message || 'Gagal menyimpan penyelesaian ujian di server.' };
+    }
+  },
+
+  async sendExamHeartbeat(studentId, examSessionId, timeSpentSeconds, latencyMs, attemptRevision = null) {
     const attempt = this.getAttempt(studentId, examSessionId);
+    const rev = attemptRevision !== null && attemptRevision !== undefined ? attemptRevision : (attempt?.attempt_revision ?? null);
+    const resp = await dbService.sendExamHeartbeat(studentId, examSessionId, timeSpentSeconds, latencyMs, rev);
+    if (resp && resp.stale) {
+      if (resp.attempt) {
+        const idx = (_cache.attempts || []).findIndex(a => a.student_id === resp.attempt.student_id && a.exam_session_id === resp.attempt.exam_session_id);
+        if (idx >= 0) _cache.attempts[idx] = resp.attempt;
+        else _cache.attempts.unshift(resp.attempt);
+        try { localStorage.setItem('examguard_attempts', JSON.stringify(_cache.attempts)); } catch { }
+      }
+      return resp;
+    }
     const now = new Date().toISOString();
-    if (attempt) {
+    if (resp?.attempt) {
+      const idx = (_cache.attempts || []).findIndex(a => a.student_id === resp.attempt.student_id && a.exam_session_id === resp.attempt.exam_session_id);
+      if (idx >= 0) _cache.attempts[idx] = resp.attempt;
+      try { localStorage.setItem('examguard_attempts', JSON.stringify(_cache.attempts)); } catch { }
+    } else if (attempt) {
       if (timeSpentSeconds !== undefined && timeSpentSeconds !== null) attempt.time_spent_seconds = timeSpentSeconds;
       if (latencyMs !== undefined && latencyMs !== null) attempt.ping_latency_ms = Math.round(latencyMs);
       attempt.last_ping_at = now;
       attempt.updated_at = now;
       try { localStorage.setItem('examguard_attempts', JSON.stringify(_cache.attempts)); } catch { }
     }
-    return dbService.sendExamHeartbeat(studentId, examSessionId, timeSpentSeconds, latencyMs);
+    return resp;
   },
 
   async syncAttemptsFromServer() {
@@ -1257,45 +1462,34 @@ export const storageService = {
       attempt = (_cache.attempts || []).find(a => a.id === studentIdOrAttemptId || a.student_id === studentIdOrAttemptId);
     }
     if (!attempt) return null;
-    return this.saveAttempt({
-      ...attempt,
-      status: 'RESET_BY_PROCTOR',
-      violation_count: 0,
-      time_spent_seconds: 0,
-      started_at: null,
-      last_violation_reason: '',
-      reset_at: new Date().toISOString(),
-      completed_at: null,
-      is_proctor_action: true,
-      is_reset_violations: true,
-    });
+    return this.proctorResetStudentWork(attempt.student_id, attempt.exam_session_id, attempt.exam_title);
   },
 
   proctorResetStudentDevice(studentId) {
     return this.resetUserDevice(studentId);
   },
 
-  proctorResetStudentWork(studentId, examSessionId, examTitle = '') {
-    const student = this.getUserById(studentId);
-    const exam = this.getExamSessionById(examSessionId);
-    return this.saveAttempt({
-      student_id: studentId,
-      student_name: student?.nama || '',
-      student_nisn: student?.nisn || '',
-      student_kelas: student?.kelas || '',
-      student_tingkat: student?.tingkat || 0,
-      exam_session_id: examSessionId,
-      exam_title: examTitle || exam?.title || '',
-      status: 'RESET_BY_PROCTOR',
-      violation_count: 0,
-      time_spent_seconds: 0,
-      started_at: null,
-      last_violation_reason: '',
-      reset_at: new Date().toISOString(),
-      completed_at: null,
-      is_proctor_action: true,
-      is_reset_violations: true,
-    });
+  async proctorResetStudentWork(studentId, examSessionId, examTitle = '') {
+    try {
+      const result = await dbService.proctorResetStudentWork(studentId, examSessionId, examTitle);
+      if (result?.attempt) {
+        const idx = (_cache.attempts || []).findIndex(a => a.student_id === studentId && a.exam_session_id === examSessionId);
+        if (idx >= 0) _cache.attempts[idx] = result.attempt;
+        else _cache.attempts.unshift(result.attempt);
+        _cache.attendance = (_cache.attendance || []).filter(
+          a => !(a.student_id === studentId && a.exam_session_id === examSessionId && a.status === 'HADIR')
+        );
+        try {
+          localStorage.setItem('examguard_attempts', JSON.stringify(_cache.attempts));
+          localStorage.setItem('examguard_attendance', JSON.stringify(_cache.attendance));
+        } catch { }
+        return result.attempt;
+      }
+      return null;
+    } catch (error) {
+      console.error('[ExamGuard Storage] Sync error proctorResetStudentWork:', error);
+      return null;
+    }
   },
 
   proctorSetAttemptCompleted(studentId, examSessionId, examTitle = '') {

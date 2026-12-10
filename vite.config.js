@@ -213,7 +213,45 @@ function examGuardSQLitePlugin() {
         if (result.success) {
           broadcast('user_saved', { user: result.user });
         }
-        return sendJson(res, result.success ? 200 : 400, result);
+        return sendJson(res, result.success ? 200 : 422, result);
+      }
+
+      // /api/db/users/delete-all-students (HARUS sebelum /api/db/users/:id!)
+      if (url === '/api/db/users/delete-all-students' && method === 'DELETE') {
+        if (callerRole === 'proctor' || (callerRole !== null && callerRole !== 'admin')) {
+          return sendJson(res, 403, { error: 'Akses Ditolak: Hanya Super Admin yang dapat menghapus seluruh data peserta.' });
+        }
+        dbApi.deleteAllStudents();
+        broadcast('all_students_deleted', {});
+        return sendJson(res, 200, { success: true });
+      }
+
+      // /api/db/users/import (HARUS sebelum /api/db/users/:id!)
+      if (url === '/api/db/users/import' && method === 'POST') {
+        if (body.validate_only) {
+          return sendJson(res, 200, dbApi.validateImportStudents(body.students || []));
+        }
+        let added;
+        try {
+          added = dbApi.bulkImportStudents(body.students || []);
+        } catch (error) {
+          if (error.validation) return sendJson(res, 422, { success: false, message: error.message, ...error.validation });
+          throw error;
+        }
+        broadcast('users_imported', { count: added.length });
+        return sendJson(res, 200, { success: true, count: added.length, users: added });
+      }
+
+      // /api/db/users/bulk (Aksi massal peserta Tahap 1)
+      if (url === '/api/db/users/bulk' && method === 'POST') {
+        if (body.action === 'delete' && (callerRole === 'proctor' || (callerRole !== null && callerRole !== 'admin'))) {
+          return sendJson(res, 403, { error: 'Akses Ditolak: Hanya Super Admin yang dapat menghapus peserta secara massal.' });
+        }
+        const r = dbApi.bulkUsersAction(body.action, body.userIds || body.studentIds || []);
+        if (r.success) {
+          broadcast('users_imported', { action: r.action, count: r.count });
+        }
+        return sendJson(res, r.success ? 200 : 400, r);
       }
 
       // ── /api/db/users/by-email/:email ────────────────────────────
@@ -276,7 +314,7 @@ function examGuardSQLitePlugin() {
           // Update student data
           const r = dbApi.updateStudent(userId, body);
           if (r.success) broadcast('user_updated', { user: r.user });
-          return sendJson(res, r.success ? 200 : 400, r);
+          return sendJson(res, r.success ? 200 : 422, r);
         }
 
         if (method === 'DELETE') {
@@ -284,23 +322,6 @@ function examGuardSQLitePlugin() {
           broadcast('user_deleted', { deletedId: userId });
           return sendJson(res, 200, { success: true });
         }
-      }
-
-      // /api/db/users/delete-all-students
-      if (url === '/api/db/users/delete-all-students' && method === 'DELETE') {
-        dbApi.deleteAllStudents();
-        broadcast('all_students_deleted', {});
-        return sendJson(res, 200, { success: true });
-      }
-
-      // /api/db/users/import
-      if (url === '/api/db/users/import' && method === 'POST') {
-        if (body.validate_only) {
-          return sendJson(res, 200, dbApi.validateImportStudents(body.students || []));
-        }
-        const added = dbApi.bulkImportStudents(body.students || []);
-        broadcast('users_imported', { count: added.length });
-        return sendJson(res, 200, { success: true, count: added.length, users: added });
       }
 
       // ── /api/db/exam-sessions ────────────────────────────────────────────
@@ -357,10 +378,24 @@ function examGuardSQLitePlugin() {
       }
       if (url === '/api/db/attempts' && method === 'POST') {
         const attempt = dbApi.saveAttempt(body);
+        if (attempt && attempt.stale) {
+          return sendJson(res, 409, { success: false, stale: true, attempt: attempt.attempt, error: attempt.message, message: attempt.message });
+        }
         if (attempt) {
           broadcast('attempt_updated', { attempt });
         }
         return sendJson(res, attempt ? 200 : 400, attempt || { error: 'Gagal menyimpan attempt.' });
+      }
+
+      // Bulk proctor actions (sebelum attemptMatch agar bersih)
+      if (url === '/api/db/attempts/bulk' && method === 'POST') {
+        const { action, studentIds, examSessionId, examTitle } = body;
+        let count = 0;
+        if (action === 'reset')       count = dbApi.proctorBulkReset(studentIds, examSessionId, examTitle);
+        if (action === 'complete')    count = dbApi.proctorBulkComplete(studentIds, examSessionId, examTitle);
+        if (action === 'not-started') count = dbApi.proctorBulkNotStarted(studentIds, examSessionId);
+        broadcast('bulk_attempt_updated', { action, examSessionId, count });
+        return sendJson(res, 200, { success: true, count });
       }
 
       const attemptMatch = url.match(/^\/api\/db\/attempts\/([^/]+)\/([^/]+)(\/.*)?$/);
@@ -371,6 +406,29 @@ function examGuardSQLitePlugin() {
 
         if (method === 'GET') {
           return sendJson(res, 200, dbApi.getAttempt(studentId, examId));
+        }
+        if (method === 'POST') {
+          if (sub === '/start') {
+            const r = dbApi.startExamAttempt(studentId, examId, {
+              examToken: body.examToken ?? body.exam_token,
+              bypassSchedule: Boolean(body.bypassSchedule),
+            });
+            if (r.success && r.attempt) {
+              broadcast('attempt_updated', { attempt: r.attempt });
+            }
+            return sendJson(res, r.statusCode || (r.success ? 200 : 400), r);
+          }
+          if (sub === '/finish') {
+            const r = dbApi.finishExamAttempt(studentId, examId, {
+              attemptRevision: body.attemptRevision ?? body.attempt_revision,
+              timeSpentSeconds: body.timeSpentSeconds ?? body.time_spent_seconds,
+            });
+            if (r.success) {
+              if (r.attempt) broadcast('attempt_completed', { attempt: r.attempt });
+              if (r.attendance) broadcast('attendance_updated', { record: r.attendance });
+            }
+            return sendJson(res, r.statusCode || (r.success ? 200 : 400), r);
+          }
         }
         if (method === 'PUT') {
           if (sub === '/unlock') {
@@ -386,6 +444,7 @@ function examGuardSQLitePlugin() {
           if (sub === '/reset-work') {
             const a = dbApi.proctorResetStudentWork(studentId, examId, body.examTitle);
             broadcast('work_reset', { attempt: a });
+            broadcast('attendance_removed', { examSessionId: examId, studentId });
             return sendJson(res, 200, { success: true, attempt: a });
           }
           if (sub === '/complete') {
@@ -394,7 +453,10 @@ function examGuardSQLitePlugin() {
             return sendJson(res, 200, { success: true, attempt: a });
           }
           if (sub === '/update-time') {
-            const a = dbApi.updateAttemptTime(studentId, examId, body.timeSpentSeconds);
+            const timeVal = body.timeSpentSeconds ?? body.time_spent_seconds;
+            const revVal = body.attemptRevision ?? body.attempt_revision;
+            const a = dbApi.updateAttemptTime(studentId, examId, timeVal, revVal);
+            if (a && a.stale) return sendJson(res, 409, { success: false, stale: true, attempt: a.attempt, message: a.message });
             return sendJson(res, 200, { success: true, attempt: a });
           }
           if (sub === '/ping') {
@@ -402,26 +464,20 @@ function examGuardSQLitePlugin() {
             return sendJson(res, 200, { success: true, attempt: a });
           }
           if (sub === '/heartbeat') {
-            const a = dbApi.updateAttemptHeartbeat(studentId, examId, body.timeSpentSeconds, body.latencyMs);
+            const timeVal = body.timeSpentSeconds ?? body.time_spent_seconds;
+            const latVal = body.latencyMs ?? body.ping_latency_ms;
+            const revVal = body.attemptRevision ?? body.attempt_revision;
+            const a = dbApi.updateAttemptHeartbeat(studentId, examId, timeVal, latVal, revVal);
+            if (a && a.stale) return sendJson(res, 409, { success: false, stale: true, attempt: a.attempt, message: a.message });
             return sendJson(res, 200, { success: true, attempt: a });
           }
         }
         if (method === 'DELETE') {
           dbApi.proctorSetAttemptNotStarted(studentId, examId);
           broadcast('attempt_removed', { studentId, examSessionId: examId });
+          broadcast('attendance_removed', { examSessionId: examId, studentId });
           return sendJson(res, 200, { success: true });
         }
-      }
-
-      // Bulk proctor actions
-      if (url === '/api/db/attempts/bulk' && method === 'POST') {
-        const { action, studentIds, examSessionId, examTitle } = body;
-        let count = 0;
-        if (action === 'reset')       count = dbApi.proctorBulkReset(studentIds, examSessionId, examTitle);
-        if (action === 'complete')    count = dbApi.proctorBulkComplete(studentIds, examSessionId, examTitle);
-        if (action === 'not-started') count = dbApi.proctorBulkNotStarted(studentIds, examSessionId);
-        broadcast('bulk_attempt_updated', { action, examSessionId, count });
-        return sendJson(res, 200, { success: true, count });
       }
 
       // ── /api/db/attendance ───────────────────────────────────────────────

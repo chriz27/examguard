@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useRef } from 'react';
 import QRCode from 'qrcode';
+import { buildXlsxBlob, parseXlsxArrayBuffer } from '../../utils/xlsxTextCodec';
 import {
   Shield,
   Building2,
@@ -826,9 +827,21 @@ export default function AdminDashboard({ currentUser, onLogout }) {
   const [showImportModal, setShowImportModal] = useState(false);
   const [importCsvText, setImportCsvText] = useState('');
   const [copiedText, setCopiedText] = useState(false);
-  const [importStep, setImportStep] = useState('input'); // 'input' | 'error_report'
+  const [importStep, setImportStep] = useState('input'); // 'input' | 'preview' | 'error_report'
   const [importValidationErrors, setImportValidationErrors] = useState(null);
+  const [importPreviewData, setImportPreviewData] = useState(null); // { students, validation }
+  const [isImporting, setIsImporting] = useState(false);
   const [copiedErrorText, setCopiedErrorText] = useState(false);
+
+  // Filter, Pagination (30/halaman), & Checkbox Aksi Massal Peserta (Tahap 1)
+  const USERS_PER_PAGE = 30;
+  const [userGradeFilter, setUserGradeFilter] = useState('ALL');
+  const [userRoomFilter, setUserRoomFilter] = useState('ALL');
+  const [userAccountStatusFilter, setUserAccountStatusFilter] = useState('ALL'); // 'ALL' | 'ACTIVE' | 'INACTIVE' | 'UNVERIFIED'
+  const [userPage, setUserPage] = useState(1);
+  const [selectedUserIds, setSelectedUserIds] = useState([]);
+  const [isBulkUserBusy, setIsBulkUserBusy] = useState(false);
+  const [printSelectedCardsList, setPrintSelectedCardsList] = useState(null);
 
   // QR Code Modal State
   const [showQrModal, setShowQrModal] = useState(false);
@@ -3570,46 +3583,72 @@ export default function AdminDashboard({ currentUser, onLogout }) {
     return parsed;
   };
 
-  // Handler Import Peserta dengan Validasi Anti-Duplikasi
-  const handleImportSubmit = (e) => {
+  // Handler Preview & Validasi Import Peserta (Tahap 1: Preview wajib sebelum commit)
+  const handleImportSubmit = async (e) => {
     if (e && e.preventDefault) e.preventDefault();
     if (!importCsvText.trim()) {
-      showNotification('Isi teks atau pilih file CSV terlebih dahulu.', 'error');
+      showNotification('Isi teks atau pilih file XLSX/CSV terlebih dahulu.', 'error');
       return;
     }
 
     const parsedStudents = parseCsvStudents(importCsvText);
     if (parsedStudents.length === 0) {
-      showNotification('Format data CSV tidak valid atau tidak ada data peserta yang terbaca.', 'error');
+      showNotification('Format data tidak valid atau tidak ada data peserta yang terbaca.', 'error');
       return;
     }
 
-    // Validasi Anti-Duplikasi terhadap Sistem dan File Import
-    const validation = storageService.validateImportStudents(parsedStudents);
+    setIsImporting(true);
+    try {
+      const validation = await storageService.validateImportStudents(parsedStudents);
+      setImportPreviewData({ students: parsedStudents, validation });
+      setImportValidationErrors(validation.errors || []);
+      setImportStep('preview');
+      if (!validation.isValid) {
+        showNotification(
+          `Validasi mendeteksi ${validation.errors?.length || 0} kesalahan/duplikasi. Seluruh batch dibatalkan hingga diperbaiki.`,
+          'error'
+        );
+      }
+    } finally {
+      setIsImporting(false);
+    }
+  };
 
-    if (!validation.isValid) {
-      setImportValidationErrors(validation.errors);
-      setImportStep('error_report');
-      showNotification(
-        `Validasi gagal: Ditemukan ${validation.errors.length} duplikasi data pada file import. Harap periksa daftar kesalahan.`,
-        'error'
-      );
+  // Handler Commit Import setelah Preview dinyatakan 100% valid
+  const handleConfirmImportCommit = async () => {
+    if (!importPreviewData?.students?.length || !importPreviewData?.validation?.isValid) {
+      showNotification('Tidak dapat menyimpan: masih ada data tidak valid atau duplikat.', 'error');
       return;
     }
-
-    // Jika validasi sukses, proses simpan data
-    const res = storageService.importStudents(validation.validStudents);
-    if (res.success) {
-      setShowImportModal(false);
-      setImportCsvText('');
-      setImportValidationErrors(null);
-      setImportStep('input');
-      refreshData();
-      showNotification(`Berhasil mengimpor ${res.count} peserta baru tanpa duplikasi. Password diset ke nomor NIS/NISN.`);
-    } else {
-      setImportValidationErrors(res.errors || []);
-      setImportStep('error_report');
-      showNotification(res.message || 'Gagal mengimpor data.', 'error');
+    setIsImporting(true);
+    try {
+      const res = await storageService.importStudents(importPreviewData.students);
+      if (res.success) {
+        setShowImportModal(false);
+        setImportCsvText('');
+        setImportValidationErrors(null);
+        setImportPreviewData(null);
+        setImportStep('input');
+        await storageService.syncWithServer();
+        refreshData();
+        showNotification(`Berhasil mengimpor ${res.count} peserta baru. Password default diset ke NIS.`);
+      } else {
+        setImportValidationErrors(res.errors || []);
+        setImportPreviewData({
+          students: importPreviewData.students,
+          validation: {
+            isValid: false,
+            total: importPreviewData.students.length,
+            validCount: res.validCount ?? 0,
+            invalidCount: res.invalidCount ?? (res.errors?.length || 1),
+            errors: res.errors || [],
+          },
+        });
+        setImportStep('preview');
+        showNotification(res.message || 'Gagal mengimpor data ke server.', 'error');
+      }
+    } finally {
+      setIsImporting(false);
     }
   };
 
@@ -3617,12 +3656,12 @@ export default function AdminDashboard({ currentUser, onLogout }) {
   const copyImportErrorsText = () => {
     if (!importValidationErrors || importValidationErrors.length === 0) return;
     const textLines = [
-      `=== LAPORAN DUPLIKASI DATA IMPORT EXAMGUARD ===`,
+      `=== LAPORAN VALIDASI & DUPLIKASI DATA IMPORT EXAMGUARD ===`,
       `Total Masalah: ${importValidationErrors.length} data`,
       `Tanggal: ${new Date().toLocaleString('id-ID')}`,
       `--------------------------------------------------`,
       ...importValidationErrors.map((err, i) =>
-        `[#${i + 1}] Baris ${err.rowNumber} (${err.nama}): ${err.fieldLabel} "${err.value}" bentrok dengan ${err.conflictWith}. Detail: ${err.description}`
+        `[#${i + 1}] Baris ${err.rowNumber} (${err.nama}): ${err.fieldLabel} "${err.value}"${err.conflictWith ? ` bentrok dengan ${err.conflictWith}` : ''}. Detail: ${err.description}`
       ),
       `--------------------------------------------------`,
       `Harap perbaiki nilai pada baris-baris tersebut sebelum melakukan import kembali.`,
@@ -3633,21 +3672,44 @@ export default function AdminDashboard({ currentUser, onLogout }) {
     setTimeout(() => setCopiedErrorText(false), 2500);
   };
 
-  // Handler Upload File CSV
-  const handleImportFileUpload = (e) => {
+  // Handler Upload File XLSX / CSV / TXT
+  const handleImportFileUpload = async (e) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    const reader = new FileReader();
-    reader.onload = (evt) => {
-      const content = evt.target?.result;
-      if (typeof content === 'string') {
+    const lowerName = file.name.toLowerCase();
+    try {
+      if (lowerName.endsWith('.xlsx')) {
+        const buffer = await file.arrayBuffer();
+        const rows = await parseXlsxArrayBuffer(buffer);
+        if (!rows || rows.length === 0) {
+          showNotification('File XLSX kosong atau tidak memiliki data pada sheet pertama.', 'error');
+          e.target.value = '';
+          return;
+        }
+        const csvLines = rows.map((cells) =>
+          cells
+            .map((cell) => {
+              const s = String(cell ?? '');
+              return /[",\r\n;]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+            })
+            .join(',')
+        );
+        setImportCsvText(csvLines.join('\n'));
+        setImportStep('input');
+        setImportValidationErrors(null);
+        setImportPreviewData(null);
+        showNotification(`File Excel "${file.name}" (${Math.max(0, rows.length - 1)} baris data) berhasil dimuat sebagai teks.`);
+      } else {
+        const content = await file.text();
         setImportCsvText(content);
         setImportStep('input');
         setImportValidationErrors(null);
+        setImportPreviewData(null);
         showNotification(`File "${file.name}" berhasil dimuat ke editor import.`);
       }
-    };
-    reader.readAsText(file);
+    } catch (err) {
+      showNotification(`Gagal membaca file "${file.name}": ${err.message}`, 'error');
+    }
     e.target.value = '';
   };
 
@@ -3679,7 +3741,7 @@ export default function AdminDashboard({ currentUser, onLogout }) {
     setShowAddStudentModal(true);
   };
 
-  const handleAddStudentSubmit = (e) => {
+  const handleAddStudentSubmit = async (e) => {
     e.preventDefault();
     const trimmedNisn = String(newStudentForm.nisn || '').trim();
     if (!newStudentForm.nama.trim() || !trimmedNisn) {
@@ -3709,7 +3771,7 @@ export default function AdminDashboard({ currentUser, onLogout }) {
       return;
     }
 
-    const res = storageService.addStudent(newStudentForm);
+    const res = await storageService.addStudent(newStudentForm);
     if (res.success) {
       if (typeof window !== 'undefined') window.__examguard_is_editing = false;
       refreshData();
@@ -3768,13 +3830,13 @@ export default function AdminDashboard({ currentUser, onLogout }) {
       cancelText: 'Batal',
       variant: 'warning',
       icon: Unlink,
-      onConfirm: () => {
-        try {
-          storageService.resetStudentSSO(student.id);
+      onConfirm: async () => {
+        const res = await storageService.resetStudentSSO(student.id);
+        if (res.success) {
           refreshData();
           showNotification(`Tautan akun Google SSO untuk ${student.nama} berhasil direset.`);
-        } catch (err) {
-          showNotification(err.message, 'error');
+        } else {
+          showNotification(res.message || 'Gagal mereset SSO peserta.', 'error');
         }
       },
     });
@@ -3804,15 +3866,15 @@ export default function AdminDashboard({ currentUser, onLogout }) {
       confirmText: 'Ya, Reset Password',
       variant: 'warning',
       icon: KeyRound,
-      onConfirm: () => {
-        try {
-          storageService.resetStudentPassword(student.id);
+      onConfirm: async () => {
+        const res = await storageService.resetStudentPassword(student.id);
+        if (res.success) {
           refreshData();
           showNotification(
-            `Password ${student.nama} berhasil direset ke NIS default: ${defaultPassword}.`
+            `Password ${student.nama} berhasil direset ke NIS default: ${res.defaultPassword || defaultPassword}.`
           );
-        } catch (err) {
-          showNotification(err.message, 'error');
+        } else {
+          showNotification(res.message || 'Gagal mereset password peserta.', 'error');
         }
       },
     });
@@ -3832,7 +3894,7 @@ export default function AdminDashboard({ currentUser, onLogout }) {
     setShowEditStudentModal(true);
   };
 
-  const handleSaveEditStudent = (e) => {
+  const handleSaveEditStudent = async (e) => {
     e.preventDefault();
     const trimmedNisn = String(editingStudent?.nisn || '').trim();
     if (!editingStudent?.nama?.trim() || !trimmedNisn) {
@@ -3862,7 +3924,7 @@ export default function AdminDashboard({ currentUser, onLogout }) {
       return;
     }
 
-    const res = storageService.updateStudent(editingStudent.id, editingStudent);
+    const res = await storageService.updateStudent(editingStudent.id, editingStudent);
     if (res.success) {
       if (typeof window !== 'undefined') window.__examguard_is_editing = false;
       refreshData();
@@ -3895,10 +3957,15 @@ export default function AdminDashboard({ currentUser, onLogout }) {
       cancelText: 'Batal',
       variant: 'danger',
       icon: Trash2,
-      onConfirm: () => {
-        storageService.deleteUser(id);
-        refreshData();
-        showNotification(`Peserta "${name}" berhasil dihapus.`);
+      onConfirm: async () => {
+        const res = await storageService.deleteUser(id);
+        if (res.success) {
+          setSelectedUserIds((prev) => prev.filter((sid) => sid !== id));
+          refreshData();
+          showNotification(`Peserta "${name}" berhasil dihapus permanen.`);
+        } else {
+          showNotification(res.message || `Gagal menghapus peserta "${name}".`, 'error');
+        }
       },
     });
   };
@@ -3926,10 +3993,69 @@ export default function AdminDashboard({ currentUser, onLogout }) {
       cancelText: 'Batal',
       variant: 'danger',
       icon: Trash2,
-      onConfirm: () => {
-        storageService.deleteAllStudents();
-        refreshData();
-        showNotification(`Berhasil menghapus seluruh data peserta.`);
+      onConfirm: async () => {
+        const res = await storageService.deleteAllStudents();
+        if (res.success) {
+          setSelectedUserIds([]);
+          setUserPage(1);
+          refreshData();
+          showNotification(`Berhasil menghapus seluruh data peserta dari server.`);
+        } else {
+          showNotification(res.message || 'Gagal mengosongkan peserta di server.', 'error');
+        }
+      },
+    });
+  };
+
+  // Handler Aksi Massal Peserta (Checkbox Tahap 1: Cetak Kartu, Hapus, Status Akun, Reset Password, Reset SSO)
+  const handleBulkUserAction = (action) => {
+    if (selectedUserIds.length === 0) {
+      showNotification('Pilih minimal 1 peserta terlebih dahulu.', 'error');
+      return;
+    }
+    const selectedList = users.filter((u) => u.role === 'student' && selectedUserIds.includes(u.id));
+    if (selectedList.length === 0) {
+      setSelectedUserIds([]);
+      return;
+    }
+
+    if (action === 'print-cards') {
+      setPrintSelectedCardsList(selectedList);
+      return;
+    }
+
+    const labels = {
+      delete: { title: `Hapus ${selectedList.length} Peserta Terpilih?`, confirm: `Ya, Hapus (${selectedList.length})`, variant: 'danger', icon: Trash2, desc: 'Akun peserta terpilih beserta riwayat ujiannya akan dihapus permanen dari server.' },
+      activate: { title: `Aktifkan ${selectedList.length} Akun Peserta?`, confirm: `Ya, Aktifkan (${selectedList.length})`, variant: 'info', icon: CheckCircle2, desc: 'Peserta terpilih yang sudah terverifikasi akan diaktifkan.' },
+      deactivate: { title: `Nonaktifkan ${selectedList.length} Akun Peserta?`, confirm: `Ya, Nonaktifkan (${selectedList.length})`, variant: 'warning', icon: XCircle, desc: 'Peserta terpilih tidak dapat masuk ke portal ujian sampai diaktifkan kembali.' },
+      'reset-password': { title: `Reset Password ${selectedList.length} Peserta?`, confirm: `Ya, Reset Password (${selectedList.length})`, variant: 'warning', icon: KeyRound, desc: 'Password peserta terpilih akan dikembalikan ke NIS default masing-masing.' },
+      'reset-sso': { title: `Reset SSO Google ${selectedList.length} Peserta?`, confirm: `Ya, Reset SSO (${selectedList.length})`, variant: 'warning', icon: Unlink, desc: 'Tautan Google SSO peserta terpilih akan diputuskan (email profil tetap dipertahankan).' },
+    };
+    const cfg = labels[action];
+    if (!cfg) return;
+
+    openConfirm({
+      title: cfg.title,
+      message: <p className="text-xs text-zinc-600 leading-relaxed">{cfg.desc}</p>,
+      confirmText: cfg.confirm,
+      cancelText: 'Batal',
+      variant: cfg.variant,
+      icon: cfg.icon,
+      onConfirm: async () => {
+        setIsBulkUserBusy(true);
+        try {
+          const res = await storageService.bulkUsersAction(action, selectedList.map((u) => u.id));
+          if (res.success) {
+            setSelectedUserIds([]);
+            refreshData();
+            const skippedNote = res.skipped?.length ? ` (${res.skipped.length} dilewati)` : '';
+            showNotification(`Berhasil memproses ${res.count} peserta${skippedNote}.`);
+          } else {
+            showNotification(res.message || 'Gagal menjalankan aksi massal di server.', 'error');
+          }
+        } finally {
+          setIsBulkUserBusy(false);
+        }
       },
     });
   };
@@ -4366,6 +4492,55 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
     setTimeout(() => setCopiedText(false), 2000);
   };
 
+  const handleDownloadXlsxTemplate = () => {
+    const headers = ['nama', 'nomor_ujian', 'nisn', 'nis', 'jenis_kelamin', 'agama', 'kelas', 'tingkat', 'ruang', 'email'];
+    const sampleRows = [
+      ['Ahmad Fauzi Ridwan', 'UJN-12-001', '0058291021', '0022101', 'L', 'Islam', 'XII MIPA 1', '12', 'Ruang 01', 'ahmad.fauzi@student.sch.id'],
+      ['Siti Rahmawati Putri', 'UJN-12-002', '0058291022', '0022102', 'P', 'Islam', 'XII MIPA 2', '12', 'Ruang 01', 'siti.rahma@student.sch.id'],
+      ['Bambang Pamungkas', '26-11.001/A@1', '0068291033', '0023101', 'L', 'Kristen', 'XI IPS 1', '11', 'Ruang 02', 'bambang.p@student.sch.id'],
+      ['Dewi Lestari', '', '0078291044', '0024101', 'P', 'Katolik', 'X-1', '10', 'Ruang 02', 'dewi.lestari@student.sch.id'],
+    ];
+    const blob = buildXlsxBlob(headers, sampleRows, 'Template Peserta');
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.setAttribute('download', 'template_import_peserta_examguard.xlsx');
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
+    showNotification('Template Excel (.xlsx) bertipe teks berhasil diunduh.');
+  };
+
+  // Tombol Unduh Peserta (Tahap 1: kolom berurutan no, no ujian, nama, L/P, rombel, tingkat, email — XLSX teks murni)
+  const handleExportParticipantsXlsx = () => {
+    if (filteredUsers.length === 0) {
+      showNotification('Tidak ada data peserta untuk diunduh.', 'error');
+      return;
+    }
+    const headers = ['no', 'no ujian', 'nama', 'L/P', 'rombel', 'tingkat', 'email'];
+    const rows = filteredUsers.map((stu, idx) => [
+      String(idx + 1),
+      String(stu.nomor_ujian || stu.nisn || ''),
+      String(stu.nama || ''),
+      String(stu.jenis_kelamin || 'L'),
+      String(stu.kelas || stu.rombel || ''),
+      String(stu.tingkat ?? ''),
+      String(stu.email || ''),
+    ]);
+    const blob = buildXlsxBlob(headers, rows, 'Daftar Peserta');
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    const dateTag = new Date().toISOString().slice(0, 10).replace(/-/g, '');
+    link.href = url;
+    link.setAttribute('download', `peserta_examguard_${dateTag}.xlsx`);
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
+    showNotification(`Berhasil mengunduh ${rows.length} data peserta dalam format Excel (.xlsx) bertipe teks.`);
+  };
+
   const handleDownloadCsvTemplate = () => {
     const blob = new Blob([sampleCsvContent], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
@@ -4376,20 +4551,44 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
     link.click();
     document.body.removeChild(link);
     URL.revokeObjectURL(url);
-    showNotification('Template CSV 10 kolom berhasil diunduh.');
+    showNotification('Template CSV 10 kolom berhasil diunduh. Jika dibuka di Excel, impor kolom NISN/NIS/No. Ujian sebagai Teks.');
   };
 
-  // Filter list data peserta beserta sorting dinamis di setiap kolom
+  // Opsi dinamis dropdown filter Tingkat & Ruang pada tab Peserta
+  const availableUserGrades = React.useMemo(() => {
+    const set = new Set();
+    users.filter((u) => u.role === 'student').forEach((u) => {
+      if (u.tingkat !== undefined && u.tingkat !== null && String(u.tingkat) !== '') set.add(String(u.tingkat));
+    });
+    return [...set].sort((a, b) => Number(a) - Number(b));
+  }, [users]);
+
+  const availableUserRooms = React.useMemo(() => {
+    const set = new Set();
+    users.filter((u) => u.role === 'student').forEach((u) => {
+      if (u.ruang && String(u.ruang).trim()) set.add(String(u.ruang).trim());
+    });
+    return [...set].sort((a, b) => a.localeCompare(b, 'id'));
+  }, [users]);
+
+  // Filter list data peserta (pencarian + tingkat + ruang + status akun) beserta sorting dinamis
   const filteredUsers = React.useMemo(() => {
+    const q = (userSearch || '').toLowerCase().trim();
     const list = users.filter((u) => {
-      const q = (userSearch || '').toLowerCase();
+      if (u.role !== 'student') return false;
+      if (userGradeFilter !== 'ALL' && String(u.tingkat ?? '') !== String(userGradeFilter)) return false;
+      if (userRoomFilter !== 'ALL' && String(u.ruang || '').trim() !== userRoomFilter) return false;
+      if (userAccountStatusFilter === 'ACTIVE' && !(u.is_active !== false && u.is_verified !== false)) return false;
+      if (userAccountStatusFilter === 'INACTIVE' && !(u.is_active === false && u.is_verified !== false)) return false;
+      if (userAccountStatusFilter === 'UNVERIFIED' && u.is_verified !== false) return false;
+      if (!q) return true;
       return (
-        u.role === 'student' &&
-        ((u.nama && u.nama.toLowerCase().includes(q)) ||
-          (u.nisn && u.nisn.toLowerCase().includes(q)) ||
-          (u.nomor_ujian && u.nomor_ujian.toLowerCase().includes(q)) ||
-          (u.kelas && u.kelas.toLowerCase().includes(q)) ||
-          (u.ruang && u.ruang.toLowerCase().includes(q)))
+        (u.nama && u.nama.toLowerCase().includes(q)) ||
+        (u.nisn && u.nisn.toLowerCase().includes(q)) ||
+        (u.nomor_ujian && u.nomor_ujian.toLowerCase().includes(q)) ||
+        (u.kelas && u.kelas.toLowerCase().includes(q)) ||
+        (u.ruang && u.ruang.toLowerCase().includes(q)) ||
+        (u.email && u.email.toLowerCase().includes(q))
       );
     });
 
@@ -4443,7 +4642,30 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
       if (valA > valB) return studentSortOrder === 'asc' ? 1 : -1;
       return 0;
     });
-  }, [users, userSearch, studentSortField, studentSortOrder]);
+  }, [users, userSearch, userGradeFilter, userRoomFilter, userAccountStatusFilter, studentSortField, studentSortOrder]);
+
+  // Pagination 30 peserta per halaman (selalu menjaga halaman tetap valid saat filter/data berubah)
+  const totalUserPages = Math.max(1, Math.ceil(filteredUsers.length / USERS_PER_PAGE));
+  const safeUserPage = Math.min(Math.max(1, userPage), totalUserPages);
+  const paginatedUsers = React.useMemo(() => {
+    const start = (safeUserPage - 1) * USERS_PER_PAGE;
+    return filteredUsers.slice(start, start + USERS_PER_PAGE);
+  }, [filteredUsers, safeUserPage]);
+
+  useEffect(() => {
+    if (userPage > totalUserPages) {
+      setUserPage(totalUserPages);
+    }
+  }, [userPage, totalUserPages]);
+
+  // Bersihkan ID terpilih yang sudah tidak ada di daftar users
+  useEffect(() => {
+    const validIds = new Set(users.filter((u) => u.role === 'student').map((u) => u.id));
+    setSelectedUserIds((prev) => {
+      const next = prev.filter((id) => validIds.has(id));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [users]);
 
   // Hitung jumlah sesi aktif vs bank soal
   const activeExamsCount = exams.filter((e) => !e.is_archived).length;
@@ -5538,6 +5760,52 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                     </tbody>
                   </table>
                 </div>
+
+                {/* Pagination Footer (30 peserta per halaman) */}
+                {filteredUsers.length > USERS_PER_PAGE && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-3 border-t border-zinc-200/80 bg-zinc-50/60 text-xs">
+                    <div className="text-zinc-500">
+                      Menampilkan <strong className="text-zinc-800">{(safeUserPage - 1) * USERS_PER_PAGE + 1}–{Math.min(safeUserPage * USERS_PER_PAGE, filteredUsers.length)}</strong> dari <strong className="text-zinc-800">{filteredUsers.length}</strong> peserta
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={safeUserPage <= 1}
+                        onClick={() => setUserPage(1)}
+                        className="px-2.5 py-1 rounded-lg border border-zinc-300 bg-white text-zinc-700 hover:bg-zinc-100 disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed"
+                      >
+                        Awal
+                      </button>
+                      <button
+                        type="button"
+                        disabled={safeUserPage <= 1}
+                        onClick={() => setUserPage((p) => Math.max(1, p - 1))}
+                        className="px-2.5 py-1 rounded-lg border border-zinc-300 bg-white text-zinc-700 hover:bg-zinc-100 disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed"
+                      >
+                        Sebelumnya
+                      </button>
+                      <span className="px-2.5 py-1 font-mono font-semibold text-zinc-800">
+                        {safeUserPage} / {totalUserPages}
+                      </span>
+                      <button
+                        type="button"
+                        disabled={safeUserPage >= totalUserPages}
+                        onClick={() => setUserPage((p) => Math.min(totalUserPages, p + 1))}
+                        className="px-2.5 py-1 rounded-lg border border-zinc-300 bg-white text-zinc-700 hover:bg-zinc-100 disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed"
+                      >
+                        Berikutnya
+                      </button>
+                      <button
+                        type="button"
+                        disabled={safeUserPage >= totalUserPages}
+                        onClick={() => setUserPage(totalUserPages)}
+                        className="px-2.5 py-1 rounded-lg border border-zinc-300 bg-white text-zinc-700 hover:bg-zinc-100 disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed"
+                      >
+                        Akhir
+                      </button>
+                    </div>
+                  </div>
+                )}
               </div>
             </div>
           )}
@@ -9064,17 +9332,18 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
             />
           )}
 
-          {/* TAB 4: BASIS DATA PESERTA & IMPORT CSV */}
+          {/* TAB 4: BASIS DATA PESERTA & IMPORT CSV/XLSX */}
           {activeTab === 'users' && (
             <div className="space-y-4">
-              <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3">
+              {/* Baris 1: Pencarian + Tombol Aksi Utama */}
+              <div className="flex flex-col lg:flex-row items-stretch lg:items-center justify-between gap-3">
                 <div className="relative flex-1 max-w-sm">
                   <Search className="w-4 h-4 absolute left-3.5 top-1/2 -translate-y-1/2 text-zinc-400" />
                   <input
                     type="text"
                     value={userSearch}
-                    onChange={(e) => setUserSearch(e.target.value)}
-                    placeholder="Cari peserta nama, NISN, atau kelas..."
+                    onChange={(e) => { setUserSearch(e.target.value); setUserPage(1); }}
+                    placeholder="Cari nama, no. ujian, NISN, rombel, ruang, email..."
                     className="w-full pl-9 pr-3 py-2 text-xs border border-zinc-300 rounded-xl bg-white focus:outline-none focus:ring-2 focus:ring-zinc-900"
                   />
                 </div>
@@ -9089,11 +9358,25 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                   </button>
 
                   <button
-                    onClick={() => setShowImportModal(true)}
+                    onClick={() => {
+                      setImportStep('input');
+                      setImportPreviewData(null);
+                      setImportValidationErrors(null);
+                      setShowImportModal(true);
+                    }}
                     className="inline-flex items-center justify-center gap-2 px-3.5 py-2 bg-white hover:bg-zinc-50 border border-zinc-200 text-zinc-700 text-xs font-medium rounded-xl shadow-2xs transition-all cursor-pointer"
                   >
                     <Upload className="w-4 h-4 text-zinc-500" />
-                    <span>Import Peserta (CSV/Excel)</span>
+                    <span>Import Peserta (XLSX/CSV)</span>
+                  </button>
+
+                  <button
+                    onClick={handleExportParticipantsXlsx}
+                    className="inline-flex items-center justify-center gap-2 px-3.5 py-2 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 text-emerald-800 text-xs font-semibold rounded-xl shadow-2xs transition-all cursor-pointer"
+                    title="Unduh daftar peserta dalam format Excel (.xlsx) bertipe teks: no, no ujian, nama, L/P, rombel, tingkat, email"
+                  >
+                    <FileSpreadsheet className="w-4 h-4 text-emerald-600" />
+                    <span>Unduh Peserta ({filteredUsers.length})</span>
                   </button>
 
                   <button
@@ -9108,7 +9391,7 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                     title="Cetak Seluruh Kartu Ujian Peserta Lengkap dengan QR Code Login Instan"
                   >
                     <QrCode className="w-4 h-4 text-indigo-600" />
-                    <span>Cetak Kartu QR Peserta ({filteredUsers.length})</span>
+                    <span>Cetak Kartu QR ({filteredUsers.length})</span>
                   </button>
 
                   <button
@@ -9122,12 +9405,176 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                 </div>
               </div>
 
+              {/* Baris 2: Filter Tingkat, Ruang, dan Status Akun */}
+              <div className="flex flex-wrap items-center gap-2 bg-white border border-zinc-200/80 rounded-xl p-2.5 shadow-2xs">
+                <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-zinc-600 px-1.5">
+                  <Filter className="w-3.5 h-3.5 text-zinc-400" />
+                  <span>Filter:</span>
+                </div>
+
+                <select
+                  value={userGradeFilter}
+                  onChange={(e) => { setUserGradeFilter(e.target.value); setUserPage(1); }}
+                  className="text-xs border border-zinc-300 rounded-lg px-2.5 py-1.5 bg-white text-zinc-800 focus:outline-none focus:ring-2 focus:ring-zinc-900"
+                >
+                  <option value="ALL">Semua Tingkat</option>
+                  {availableUserGrades.map((g) => (
+                    <option key={g} value={g}>{getGradeLabel(g)}</option>
+                  ))}
+                </select>
+
+                <select
+                  value={userRoomFilter}
+                  onChange={(e) => { setUserRoomFilter(e.target.value); setUserPage(1); }}
+                  className="text-xs border border-zinc-300 rounded-lg px-2.5 py-1.5 bg-white text-zinc-800 focus:outline-none focus:ring-2 focus:ring-zinc-900"
+                >
+                  <option value="ALL">Semua Ruang</option>
+                  {availableUserRooms.map((r) => (
+                    <option key={r} value={r}>{r}</option>
+                  ))}
+                </select>
+
+                <select
+                  value={userAccountStatusFilter}
+                  onChange={(e) => { setUserAccountStatusFilter(e.target.value); setUserPage(1); }}
+                  className="text-xs border border-zinc-300 rounded-lg px-2.5 py-1.5 bg-white text-zinc-800 focus:outline-none focus:ring-2 focus:ring-zinc-900"
+                >
+                  <option value="ALL">Semua Status Akun</option>
+                  <option value="ACTIVE">Aktif</option>
+                  <option value="INACTIVE">Nonaktif (Terverifikasi)</option>
+                  <option value="UNVERIFIED">Belum Terverifikasi</option>
+                </select>
+
+                {(userGradeFilter !== 'ALL' || userRoomFilter !== 'ALL' || userAccountStatusFilter !== 'ALL' || userSearch) && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setUserGradeFilter('ALL');
+                      setUserRoomFilter('ALL');
+                      setUserAccountStatusFilter('ALL');
+                      setUserSearch('');
+                      setUserPage(1);
+                    }}
+                    className="text-xs text-zinc-500 hover:text-zinc-900 underline px-2 py-1 cursor-pointer"
+                  >
+                    Reset Filter
+                  </button>
+                )}
+
+                <div className="ml-auto text-[11px] text-zinc-500 px-1.5">
+                  Menampilkan <strong className="text-zinc-900">{filteredUsers.length}</strong> peserta &bull; Halaman <strong className="text-zinc-900">{safeUserPage}/{totalUserPages}</strong> (30/hlm)
+                </div>
+              </div>
+
+              {/* Baris 3: Action Bar Massal saat ada peserta dicentang */}
+              {selectedUserIds.length > 0 && (() => {
+                const pageIds = paginatedUsers.map((u) => u.id);
+                const allPageSelected = pageIds.length > 0 && pageIds.every((id) => selectedUserIds.includes(id));
+                const allFilteredSelected = filteredUsers.length > 0 && filteredUsers.every((u) => selectedUserIds.includes(u.id));
+                return (
+                  <div className="flex flex-wrap items-center justify-between gap-2 bg-zinc-900 text-white rounded-xl px-3.5 py-2.5 shadow-sm">
+                    <div className="flex flex-wrap items-center gap-2 text-xs">
+                      <span className="font-semibold">{selectedUserIds.length} peserta dipilih</span>
+                      {allPageSelected && !allFilteredSelected && filteredUsers.length > paginatedUsers.length && (
+                        <button
+                          type="button"
+                          onClick={() => setSelectedUserIds(filteredUsers.map((u) => u.id))}
+                          className="text-[11px] text-amber-300 hover:text-amber-200 underline cursor-pointer"
+                        >
+                          Pilih seluruh {filteredUsers.length} peserta hasil filter
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => setSelectedUserIds([])}
+                        className="text-[11px] text-zinc-400 hover:text-white underline cursor-pointer"
+                      >
+                        Batal pilih
+                      </button>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={isBulkUserBusy}
+                        onClick={() => handleBulkUserAction('print-cards')}
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-[11px] font-medium cursor-pointer disabled:opacity-50"
+                      >
+                        <QrCode className="w-3.5 h-3.5" />
+                        <span>Cetak Kartu</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isBulkUserBusy}
+                        onClick={() => handleBulkUserAction('activate')}
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-medium cursor-pointer disabled:opacity-50"
+                      >
+                        <CheckCircle2 className="w-3.5 h-3.5" />
+                        <span>Aktifkan</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isBulkUserBusy}
+                        onClick={() => handleBulkUserAction('deactivate')}
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-zinc-700 hover:bg-zinc-600 text-white text-[11px] font-medium cursor-pointer disabled:opacity-50"
+                      >
+                        <XCircle className="w-3.5 h-3.5" />
+                        <span>Nonaktifkan</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isBulkUserBusy}
+                        onClick={() => handleBulkUserAction('reset-password')}
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-500 text-white text-[11px] font-medium cursor-pointer disabled:opacity-50"
+                      >
+                        <KeyRound className="w-3.5 h-3.5" />
+                        <span>Reset Password</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isBulkUserBusy}
+                        onClick={() => handleBulkUserAction('reset-sso')}
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-[11px] font-medium cursor-pointer disabled:opacity-50"
+                      >
+                        <Unlink className="w-3.5 h-3.5" />
+                        <span>Reset SSO</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isBulkUserBusy}
+                        onClick={() => handleBulkUserAction('delete')}
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-[11px] font-medium cursor-pointer disabled:opacity-50"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        <span>Hapus</span>
+                      </button>
+                    </div>
+                  </div>
+                );
+              })()}
+
               {/* Tabel Peserta */}
               <div className="bg-white border border-zinc-200/80 rounded-xl overflow-hidden shadow-2xs">
                 <div className="overflow-x-auto">
                   <table className="w-full text-left text-xs">
                     <thead>
                       <tr className="bg-zinc-50/70 border-b border-zinc-200/80 text-zinc-500 font-medium select-none">
+                        <th className="py-3.5 px-3 text-center w-10">
+                          <input
+                            type="checkbox"
+                            aria-label="Pilih semua peserta pada halaman ini"
+                            checked={paginatedUsers.length > 0 && paginatedUsers.every((u) => selectedUserIds.includes(u.id))}
+                            onChange={(e) => {
+                              const pageIds = paginatedUsers.map((u) => u.id);
+                              if (e.target.checked) {
+                                setSelectedUserIds((prev) => [...new Set([...prev, ...pageIds])]);
+                              } else {
+                                const pageSet = new Set(pageIds);
+                                setSelectedUserIds((prev) => prev.filter((id) => !pageSet.has(id)));
+                              }
+                            }}
+                            className="w-3.5 h-3.5 rounded border-zinc-300 text-zinc-900 focus:ring-zinc-900 cursor-pointer"
+                          />
+                        </th>
                         <th
                           className="py-3.5 px-3 text-center w-12 cursor-pointer group hover:text-zinc-900 transition-colors"
                           onClick={() => handleStudentSort('no')}
@@ -9232,18 +9679,35 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-zinc-100">
-                      {filteredUsers.length === 0 ? (
+                      {paginatedUsers.length === 0 ? (
                         <tr>
-                          <td colSpan="11" className="text-center py-12 text-zinc-400 text-xs">
+                          <td colSpan="12" className="text-center py-12 text-zinc-400 text-xs">
                             Tidak ada peserta yang ditemukan.
                           </td>
                         </tr>
                       ) : (
-                        filteredUsers.map((stu, index) => (
-                          <tr key={stu.id} className="hover:bg-zinc-50/80 transition-colors">
+                        paginatedUsers.map((stu, index) => (
+                          <tr key={stu.id} className={`hover:bg-zinc-50/80 transition-colors ${selectedUserIds.includes(stu.id) ? 'bg-indigo-50/40' : ''}`}>
+                            {/* Checkbox */}
+                            <td className="py-3.5 px-3 text-center">
+                              <input
+                                type="checkbox"
+                                aria-label={`Pilih ${stu.nama}`}
+                                checked={selectedUserIds.includes(stu.id)}
+                                onChange={(e) => {
+                                  if (e.target.checked) {
+                                    setSelectedUserIds((prev) => [...new Set([...prev, stu.id])]);
+                                  } else {
+                                    setSelectedUserIds((prev) => prev.filter((id) => id !== stu.id));
+                                  }
+                                }}
+                                className="w-3.5 h-3.5 rounded border-zinc-300 text-zinc-900 focus:ring-zinc-900 cursor-pointer"
+                              />
+                            </td>
+
                             {/* Kolom 1: No */}
                             <td className="py-3.5 px-3 text-center font-mono text-zinc-500 font-medium">
-                              {index + 1}
+                              {(safeUserPage - 1) * USERS_PER_PAGE + index + 1}
                             </td>
 
                             {/* Kolom 2: No. Ujian */}
@@ -9360,7 +9824,7 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                                   role="switch"
                                   aria-checked={stu.is_active}
                                   disabled={!stu.is_verified}
-                                  onClick={() => {
+                                  onClick={async () => {
                                     if (!stu.is_verified) {
                                       showNotification(
                                         'Peserta belum terverifikasi! Harap verifikasi peserta terlebih dahulu sebelum mengaktifkan akun.',
@@ -9368,14 +9832,14 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                                       );
                                       return;
                                     }
-                                    try {
-                                      storageService.toggleUserActive(stu.id);
+                                    const res = await storageService.toggleUserActive(stu.id);
+                                    if (res.success) {
                                       refreshData();
                                       showNotification(
-                                        `Status akun ${stu.nama} diubah menjadi ${!stu.is_active ? 'Aktif' : 'Non-Aktif'}.`
+                                        `Status akun ${stu.nama} diubah menjadi ${res.user?.is_active ? 'Aktif' : 'Non-Aktif'}.`
                                       );
-                                    } catch (err) {
-                                      showNotification(err.message, 'error');
+                                    } else {
+                                      showNotification(res.message || 'Gagal mengubah status akun di server.', 'error');
                                     }
                                   }}
                                   title={
@@ -9405,10 +9869,14 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                               <div className="flex items-center justify-center">
                                 <button
                                   type="button"
-                                  onClick={() => {
-                                    const updated = storageService.toggleUserVerified(stu.id);
+                                  onClick={async () => {
+                                    const updated = await storageService.toggleUserVerified(stu.id);
+                                    if (!updated.success) {
+                                      showNotification(updated.message || 'Gagal mengubah status verifikasi di server.', 'error');
+                                      return;
+                                    }
                                     refreshData();
-                                    if (updated.is_verified) {
+                                    if (updated.user?.is_verified) {
                                       showNotification(
                                         `Peserta ${stu.nama} berhasil diverifikasi. Akun sekarang dapat diaktifkan.`
                                       );
@@ -9500,6 +9968,52 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                     </tbody>
                   </table>
                 </div>
+
+                {/* Pagination Footer (30 peserta per halaman) */}
+                {filteredUsers.length > USERS_PER_PAGE && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-3 border-t border-zinc-200/80 bg-zinc-50/60 text-xs">
+                    <div className="text-zinc-500">
+                      Menampilkan <strong className="text-zinc-800">{(safeUserPage - 1) * USERS_PER_PAGE + 1}–{Math.min(safeUserPage * USERS_PER_PAGE, filteredUsers.length)}</strong> dari <strong className="text-zinc-800">{filteredUsers.length}</strong> peserta
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={safeUserPage <= 1}
+                        onClick={() => setUserPage(1)}
+                        className="px-2.5 py-1 rounded-lg border border-zinc-300 bg-white text-zinc-700 hover:bg-zinc-100 disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed"
+                      >
+                        Awal
+                      </button>
+                      <button
+                        type="button"
+                        disabled={safeUserPage <= 1}
+                        onClick={() => setUserPage((p) => Math.max(1, p - 1))}
+                        className="px-2.5 py-1 rounded-lg border border-zinc-300 bg-white text-zinc-700 hover:bg-zinc-100 disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed"
+                      >
+                        Sebelumnya
+                      </button>
+                      <span className="px-2.5 py-1 font-mono font-semibold text-zinc-800">
+                        {safeUserPage} / {totalUserPages}
+                      </span>
+                      <button
+                        type="button"
+                        disabled={safeUserPage >= totalUserPages}
+                        onClick={() => setUserPage((p) => Math.min(totalUserPages, p + 1))}
+                        className="px-2.5 py-1 rounded-lg border border-zinc-300 bg-white text-zinc-700 hover:bg-zinc-100 disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed"
+                      >
+                        Berikutnya
+                      </button>
+                      <button
+                        type="button"
+                        disabled={safeUserPage >= totalUserPages}
+                        onClick={() => setUserPage(totalUserPages)}
+                        className="px-2.5 py-1 rounded-lg border border-zinc-300 bg-white text-zinc-700 hover:bg-zinc-100 disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed"
+                      >
+                        Akhir
+                      </button>
+                    </div>
+                  </div>
+                )}
               </div>
             </div>
           )}
@@ -14834,12 +15348,156 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
         </div>
       )}
 
-      {/* MODAL: IMPORT PESERTA CSV DENGAN VALIDASI ANTI-DUPLIKASI */}
+      {/* MODAL: IMPORT PESERTA XLSX/CSV DENGAN PREVIEW & VALIDASI ALL-OR-NOTHING */}
       {showImportModal && (
         <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className={`bg-white rounded-2xl w-full shadow-2xl border border-zinc-200 animate-in zoom-in-95 max-h-[92vh] overflow-y-auto ${importStep === 'error_report' ? 'max-w-3xl p-6' : 'max-w-xl p-6'
+          <div className={`bg-white rounded-2xl w-full shadow-2xl border border-zinc-200 animate-in zoom-in-95 max-h-[92vh] overflow-y-auto ${importStep === 'preview' || importStep === 'error_report' ? 'max-w-4xl p-6' : 'max-w-xl p-6'
             }`}>
-            {importStep === 'error_report' && importValidationErrors ? (
+            {importStep === 'preview' && importPreviewData ? (
+              /* VIEW: PREVIEW VALIDASI SEBELUM COMMIT (ALL-OR-NOTHING) */
+              <div className="space-y-4">
+                <div className="flex items-center justify-between pb-3 border-b border-zinc-100">
+                  <div className="flex items-center gap-2.5">
+                    <div className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 ${importPreviewData.validation?.isValid ? 'bg-emerald-100 text-emerald-700' : 'bg-rose-100 text-rose-600'}`}>
+                      {importPreviewData.validation?.isValid ? <CheckCircle2 className="w-5 h-5" /> : <AlertTriangle className="w-5 h-5" />}
+                    </div>
+                    <div>
+                      <h3 className="font-semibold text-zinc-900 text-sm">
+                        Preview Validasi Import ({importPreviewData.validation?.total ?? importPreviewData.students.length} Baris)
+                      </h3>
+                      <p className="text-[11px] text-zinc-500">
+                        {importPreviewData.validation?.isValid
+                          ? 'Seluruh data lolos validasi server dan siap disimpan dalam satu transaksi.'
+                          : 'Satu akun tidak valid/duplikat membatalkan seluruh batch impor. Perbaiki baris bermasalah lalu validasi ulang.'}
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    onClick={() => {
+                      setShowImportModal(false);
+                      setImportStep('input');
+                      setImportPreviewData(null);
+                      setImportValidationErrors(null);
+                    }}
+                    className="text-zinc-400 hover:text-zinc-600 p-1 text-base cursor-pointer"
+                  >
+                    &times;
+                  </button>
+                </div>
+
+                {/* Ringkasan Statistik Preview */}
+                <div className="grid grid-cols-3 gap-3 text-center">
+                  <div className="p-3 rounded-xl bg-zinc-50 border border-zinc-200">
+                    <div className="text-[11px] text-zinc-500">Total Baris</div>
+                    <div className="text-lg font-bold text-zinc-900 font-mono">{importPreviewData.validation?.total ?? importPreviewData.students.length}</div>
+                  </div>
+                  <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200">
+                    <div className="text-[11px] text-emerald-700">Valid</div>
+                    <div className="text-lg font-bold text-emerald-700 font-mono">{importPreviewData.validation?.validCount ?? 0}</div>
+                  </div>
+                  <div className="p-3 rounded-xl bg-rose-50 border border-rose-200">
+                    <div className="text-[11px] text-rose-700">Tidak Valid / Duplikat</div>
+                    <div className="text-lg font-bold text-rose-700 font-mono">{importPreviewData.validation?.invalidCount ?? (importValidationErrors?.length || 0)}</div>
+                  </div>
+                </div>
+
+                {!importPreviewData.validation?.isValid && importValidationErrors && importValidationErrors.length > 0 ? (
+                  <div className="border border-rose-200 rounded-xl overflow-hidden">
+                    <div className="max-h-[42vh] overflow-y-auto">
+                      <table className="w-full text-left border-collapse text-xs">
+                        <thead className="bg-rose-50 text-rose-800 text-[11px] font-semibold sticky top-0 border-b border-rose-200">
+                          <tr>
+                            <th className="py-2 px-3">Baris</th>
+                            <th className="py-2 px-3">Nama</th>
+                            <th className="py-2 px-3">Kolom</th>
+                            <th className="py-2 px-3">Nilai</th>
+                            <th className="py-2 px-3">Alasan</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-rose-100">
+                          {importValidationErrors.map((err, idx) => (
+                            <tr key={idx} className="hover:bg-rose-50/50">
+                              <td className="py-2 px-3 font-mono font-semibold text-rose-700 whitespace-nowrap">Baris {err.rowNumber}</td>
+                              <td className="py-2 px-3 font-medium text-zinc-900">{err.nama}</td>
+                              <td className="py-2 px-3 font-mono text-[11px]">{err.fieldLabel || err.field}</td>
+                              <td className="py-2 px-3 font-mono text-rose-700">{err.value || '-'}</td>
+                              <td className="py-2 px-3 text-zinc-700 text-[11px]">{err.description}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="border border-zinc-200 rounded-xl overflow-hidden">
+                    <div className="max-h-[42vh] overflow-y-auto">
+                      <table className="w-full text-left border-collapse text-xs">
+                        <thead className="bg-zinc-50 text-zinc-600 text-[11px] font-semibold sticky top-0 border-b border-zinc-200">
+                          <tr>
+                            <th className="py-2 px-3">No</th>
+                            <th className="py-2 px-3">Username / No. Ujian</th>
+                            <th className="py-2 px-3">Nama</th>
+                            <th className="py-2 px-3">NISN</th>
+                            <th className="py-2 px-3">NIS (Pass)</th>
+                            <th className="py-2 px-3">Rombel / Ruang</th>
+                            <th className="py-2 px-3">Email</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-zinc-100">
+                          {(importPreviewData.validation?.validStudents || []).slice(0, 50).map((s, idx) => (
+                            <tr key={idx} className="hover:bg-zinc-50">
+                              <td className="py-2 px-3 font-mono text-zinc-500">{idx + 1}</td>
+                              <td className="py-2 px-3 font-mono font-semibold text-zinc-800">{s.username || s.nomor_ujian}</td>
+                              <td className="py-2 px-3 text-zinc-900">{s.nama}</td>
+                              <td className="py-2 px-3 font-mono">{s.nisn}</td>
+                              <td className="py-2 px-3 font-mono">{s.nis}</td>
+                              <td className="py-2 px-3">{s.kelas || '-'} ({s.ruang || '-'})</td>
+                              <td className="py-2 px-3 font-mono text-[11px] text-zinc-600">{s.email || '-'}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                    {(importPreviewData.validation?.validStudents?.length || 0) > 50 && (
+                      <div className="px-3 py-2 bg-zinc-50 border-t border-zinc-200 text-[11px] text-zinc-500">
+                        Menampilkan 50 dari {importPreviewData.validation.validStudents.length} peserta valid.
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-zinc-100">
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setImportStep('input')}
+                      className="py-2 px-3.5 rounded-xl border border-zinc-300 text-xs font-medium text-zinc-700 hover:bg-zinc-50 cursor-pointer"
+                    >
+                      Kembali ke Editor
+                    </button>
+                    {importValidationErrors && importValidationErrors.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={copyImportErrorsText}
+                        className="py-2 px-3 rounded-xl border border-rose-300 text-xs font-medium text-rose-700 hover:bg-rose-50 flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <Copy className="w-3.5 h-3.5" />
+                        <span>{copiedErrorText ? 'Laporan Tersalin!' : 'Salin Laporan Error'}</span>
+                      </button>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    disabled={isImporting || !importPreviewData.validation?.isValid || (importPreviewData.validation?.validCount || 0) === 0}
+                    onClick={handleConfirmImportCommit}
+                    className="py-2 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:bg-zinc-300 disabled:text-zinc-500 text-white text-xs font-semibold shadow-xs flex items-center gap-1.5 cursor-pointer disabled:cursor-not-allowed"
+                  >
+                    <Upload className="w-3.5 h-3.5" />
+                    <span>{isImporting ? 'Menyimpan ke Server...' : `Simpan & Impor ${importPreviewData.validation?.validCount || 0} Peserta`}</span>
+                  </button>
+                </div>
+              </div>
+            ) : importStep === 'error_report' && importValidationErrors ? (
               /* VIEW: LAPORAN ERROR & DUPLIKASI DATA IMPORT */
               <div>
                 <div className="flex items-center justify-between pb-3 border-b border-zinc-100 mb-4">
@@ -15021,13 +15679,13 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                 </div>
 
                 <div className="mb-2.5 flex flex-wrap justify-between items-center gap-2">
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
                     <label className="cursor-pointer text-[11px] text-zinc-700 bg-zinc-100 hover:bg-zinc-200 px-2.5 py-1.5 rounded-lg border border-zinc-300 flex items-center gap-1.5 font-medium transition-colors">
                       <Upload className="w-3.5 h-3.5 text-zinc-600" />
-                      <span>Upload File CSV (.csv / .txt)</span>
+                      <span>Upload Excel (.xlsx) / CSV</span>
                       <input
                         type="file"
-                        accept=".csv,.txt"
+                        accept=".xlsx,.csv,.txt"
                         onChange={handleImportFileUpload}
                         className="hidden"
                       />
@@ -15035,11 +15693,20 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
 
                     <button
                       type="button"
-                      onClick={handleDownloadCsvTemplate}
+                      onClick={handleDownloadXlsxTemplate}
                       className="cursor-pointer text-[11px] text-emerald-700 bg-emerald-50 hover:bg-emerald-100 px-2.5 py-1.5 rounded-lg border border-emerald-300 flex items-center gap-1.5 font-medium transition-colors"
                     >
-                      <Download className="w-3.5 h-3.5 text-emerald-600" />
-                      <span>Unduh Template CSV</span>
+                      <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-600" />
+                      <span>Template XLSX (Teks)</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={handleDownloadCsvTemplate}
+                      className="cursor-pointer text-[11px] text-zinc-700 bg-white hover:bg-zinc-50 px-2.5 py-1.5 rounded-lg border border-zinc-300 flex items-center gap-1.5 font-medium transition-colors"
+                    >
+                      <Download className="w-3.5 h-3.5 text-zinc-600" />
+                      <span>Template CSV</span>
                     </button>
                   </div>
 
@@ -15936,9 +16603,12 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
       />
 
       <StudentQrCardModal
-        isOpen={showPrintAllCardsModal}
-        onClose={() => setShowPrintAllCardsModal(false)}
-        allStudents={filteredUsers}
+        isOpen={showPrintAllCardsModal || Boolean(printSelectedCardsList)}
+        onClose={() => {
+          setShowPrintAllCardsModal(false);
+          setPrintSelectedCardsList(null);
+        }}
+        allStudents={printSelectedCardsList || filteredUsers}
         institution={institution}
       />
 

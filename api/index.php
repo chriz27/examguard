@@ -30,30 +30,35 @@ if ($_SERVER['REQUEST_METHOD'] === 'OPTIONS') {
     exit;
 }
 
-// 3. Resolusi Path Database SQLite
-$dbPaths = [
-    __DIR__ . '/../../examguard.db',
-    __DIR__ . '/../examguard.db',
-    __DIR__ . '/examguard.db',
-    dirname($_SERVER['DOCUMENT_ROOT']) . '/examguard.db',
-    $_SERVER['DOCUMENT_ROOT'] . '/examguard.db'
-];
+// 3. Resolusi Path Database SQLite (mendukung EXAMGUARD_DB_PATH untuk pengujian terisolasi)
+$envDbPath = getenv('EXAMGUARD_DB_PATH');
+if ($envDbPath !== false && trim($envDbPath) !== '') {
+    $dbPath = trim($envDbPath);
+} else {
+    $dbPaths = [
+        __DIR__ . '/../../examguard.db',
+        __DIR__ . '/../examguard.db',
+        __DIR__ . '/examguard.db',
+        dirname($_SERVER['DOCUMENT_ROOT']) . '/examguard.db',
+        $_SERVER['DOCUMENT_ROOT'] . '/examguard.db'
+    ];
 
-$dbPath = null;
-foreach ($dbPaths as $path) {
-    if (file_exists($path)) {
-        $dbPath = realpath($path);
-        break;
+    $dbPath = null;
+    foreach ($dbPaths as $path) {
+        if (file_exists($path)) {
+            $dbPath = realpath($path);
+            break;
+        }
     }
-}
 
-if (!$dbPath) {
-    // Jika belum ada, gunakan lokasi default di folder induk atau direktori saat ini
-    $defaultCandidate = dirname(__DIR__) . '/examguard.db';
-    if (!is_writable(dirname($defaultCandidate))) {
-        $defaultCandidate = __DIR__ . '/examguard.db';
+    if (!$dbPath) {
+        // Jika belum ada, gunakan lokasi default di folder induk atau direktori saat ini
+        $defaultCandidate = dirname(__DIR__) . '/examguard.db';
+        if (!is_writable(dirname($defaultCandidate))) {
+            $defaultCandidate = __DIR__ . '/examguard.db';
+        }
+        $dbPath = $defaultCandidate;
     }
-    $dbPath = $defaultCandidate;
 }
 
 try {
@@ -325,6 +330,17 @@ function initDatabaseSchema(PDO $pdo) {
         $pdo->exec("ALTER TABLE exam_sessions ADD COLUMN score_status TEXT NOT NULL DEFAULT 'draft'");
     } catch (Exception $e) {}
 
+    // Migration Stage 2: attempt_revision & riwayat penyelesaian
+    try {
+        $pdo->exec("ALTER TABLE student_attempts ADD COLUMN attempt_revision INTEGER NOT NULL DEFAULT 1");
+    } catch (Exception $e) {}
+    try {
+        $pdo->exec("ALTER TABLE student_attempts ADD COLUMN completion_count INTEGER NOT NULL DEFAULT 0");
+    } catch (Exception $e) {}
+    try {
+        $pdo->exec("ALTER TABLE student_attempts ADD COLUMN last_completed_at TEXT");
+    } catch (Exception $e) {}
+
     // Default admin jika tabel user kosong
     $userCount = $pdo->query("SELECT count(*) as cnt FROM users")->fetch()['cnt'];
     if ($userCount == 0) {
@@ -493,7 +509,176 @@ function rowToAttempt($r) {
         'unlocked_at' => $r['unlocked_at'],
         'updated_at' => $r['updated_at'],
         'is_proctor_action' => intToBool($r['is_proctor_action'] ?? 0),
-        'is_reset_violations' => intToBool($r['is_reset_violations'] ?? 0)
+        'is_reset_violations' => intToBool($r['is_reset_violations'] ?? 0),
+        'attempt_revision' => (int)($r['attempt_revision'] ?? 1),
+        'completion_count' => (int)($r['completion_count'] ?? 0),
+        'last_completed_at' => $r['last_completed_at'] ?? null
+    ];
+}
+
+function generateStudentLoginTokenPhp($seed = '') {
+    $clean = preg_replace('/[^a-zA-Z0-9]/', '', (string)$seed);
+    $s = strtoupper(substr($clean !== '' ? $clean : 'STD', -6));
+    $r1 = strtoupper(bin2hex(random_bytes(4)));
+    $r2 = strtoupper(bin2hex(random_bytes(4)));
+    return "EGTOK-{$s}-{$r1}-{$r2}";
+}
+
+// Validasi peserta paritas 1:1 dengan server/participant-validation.cjs
+function validateParticipantsPhp($list, $existing = []) {
+    $fieldLabels = [
+        'nama' => 'Nama Lengkap',
+        'nisn' => 'NISN',
+        'nis' => 'NIS',
+        'nomor_ujian' => 'No. Ujian',
+        'username' => 'Username',
+        'email' => 'Email',
+        'jenis_kelamin' => 'Jenis Kelamin',
+    ];
+    $errors = [];
+    $validStudents = [];
+    $invalidRows = [];
+    $seen = [];
+    $fields = ['nisn', 'nis', 'nomor_ujian', 'username'];
+    $occupied = ['nisn' => [], 'nis' => [], 'nomor_ujian' => [], 'username' => []];
+    $aliases = [];
+
+    foreach ($existing as $user) {
+        foreach ($fields as $f) {
+            $k = strtolower(trim((string)($user[$f] ?? '')));
+            if ($k !== '') $occupied[$f][$k] = $user;
+        }
+        foreach (['username', 'nisn', 'nomor_ujian'] as $f) {
+            $k = strtolower(trim((string)($user[$f] ?? '')));
+            if ($k !== '') $aliases[$k] = $user;
+        }
+    }
+
+    if (!is_array($list) || count($list) === 0) {
+        return [
+            'isValid' => false,
+            'errors' => [['rowNumber' => 0, 'field' => 'students', 'fieldLabel' => 'Daftar Peserta', 'description' => 'Daftar peserta kosong.']],
+            'validStudents' => [],
+            'total' => 0,
+            'validCount' => 0,
+            'invalidCount' => 0,
+        ];
+    }
+
+    foreach (array_values($list) as $index => $input) {
+        $row = is_array($input) ? $input : [];
+        $rowNumber = (isset($row['rowNumber']) && is_int($row['rowNumber']) && $row['rowNumber'] > 0) ? $row['rowNumber'] : ($index + 1);
+
+        $rawGender = strtoupper(trim((string)($row['jenis_kelamin'] ?? '')));
+        $resolvedGender = $rawGender === '' ? 'L' : $rawGender;
+
+        $nisn = trim((string)($row['nisn'] ?? ''));
+        $nis = trim((string)($row['nis'] ?? ''));
+        $rawNoUjian = trim((string)($row['nomor_ujian'] ?? ''));
+        $nomorUjian = $rawNoUjian !== '' ? $rawNoUjian : $nisn;
+
+        $normalized = array_merge($row, [
+            'nama' => trim((string)($row['nama'] ?? '')),
+            'nisn' => $nisn,
+            'nis' => $nis,
+            'nomor_ujian' => $nomorUjian,
+            'username' => $nomorUjian,
+            'email' => strtolower(trim((string)($row['email'] ?? ''))),
+            'jenis_kelamin' => $resolvedGender,
+            'agama' => trim((string)($row['agama'] ?? '')) !== '' ? trim((string)$row['agama']) : 'Islam',
+            'kelas' => trim((string)($row['kelas'] ?? '')),
+            'ruang' => trim((string)($row['ruang'] ?? '')) !== '' ? trim((string)$row['ruang']) : 'Ruang 01',
+            'tingkat' => (isset($row['tingkat']) && trim((string)$row['tingkat']) !== '' && is_numeric($row['tingkat'])) ? (int)$row['tingkat'] : 0,
+        ]);
+
+        $before = count($errors);
+        $fail = function ($field, $description, $conflictWith = '') use (&$errors, &$invalidRows, $index, $rowNumber, $normalized, $fieldLabels) {
+            $invalidRows[$index] = true;
+            $errors[] = [
+                'rowNumber' => $rowNumber,
+                'nama' => $normalized['nama'] !== '' ? $normalized['nama'] : '(Tanpa Nama)',
+                'field' => $field,
+                'fieldLabel' => $fieldLabels[$field] ?? $field,
+                'value' => $normalized[$field] ?? '',
+                'conflictWith' => $conflictWith,
+                'description' => $description,
+            ];
+        };
+
+        foreach (['nisn', 'nis', 'nomor_ujian'] as $f) {
+            if (array_key_exists($f, $row) && $row[$f] !== null && !is_string($row[$f])) {
+                $fail($f, ($fieldLabels[$f] ?? $f) . ' wajib berupa teks (string) agar angka berawalan nol tidak hilang.');
+            }
+        }
+
+        foreach (['nama', 'nisn', 'nis'] as $f) {
+            if ($normalized[$f] === '' || $normalized[$f] === '-') {
+                $fail($f, ($fieldLabels[$f] ?? $f) . ' wajib diisi.', 'Kolom Kosong');
+            }
+        }
+
+        if ($normalized['username'] === '') {
+            $fail('username', 'Username login kosong (No. Ujian dan NISN tidak boleh sama-sama kosong).', 'Kolom Kosong');
+        }
+
+        if ($normalized['nomor_ujian'] !== '' && !preg_match('/^[A-Za-z0-9@.\/-]+$/', $normalized['nomor_ujian'])) {
+            $fail('nomor_ujian', 'No. Ujian hanya boleh berisi huruf, angka, dan simbol - . / @ tanpa spasi.');
+        }
+
+        if ($normalized['email'] !== '' && !filter_var($normalized['email'], FILTER_VALIDATE_EMAIL)) {
+            $fail('email', 'Format alamat email tidak valid.');
+        }
+
+        if ($rawGender !== '' && !in_array($rawGender, ['L', 'P'], true)) {
+            $fail('jenis_kelamin', 'Jenis kelamin harus L atau P.');
+        }
+
+        foreach ($fields as $f) {
+            $valKey = strtolower(trim((string)($normalized[$f] ?? '')));
+            if ($valKey === '') continue;
+            $identity = $f . ':' . $valKey;
+            if (isset($seen[$identity])) {
+                if ($seen[$identity]['index'] !== $index) {
+                    $fail($f, ($fieldLabels[$f] ?? $f) . ' duplikat dengan baris ' . $seen[$identity]['rowNumber'] . '.', 'Baris ' . $seen[$identity]['rowNumber'] . ' dalam file');
+                }
+            } else {
+                $seen[$identity] = ['index' => $index, 'rowNumber' => $rowNumber];
+            }
+            $conflict = ($f === 'nis') ? ($occupied[$f][$valKey] ?? null) : ($aliases[$valKey] ?? null);
+            if ($conflict) {
+                $ownerLabel = (!empty($conflict['role']) && $conflict['role'] !== 'student')
+                    ? 'Akun staf "' . ($conflict['nama'] ?: $conflict['username']) . '" (' . $conflict['role'] . ')'
+                    : 'Peserta "' . ($conflict['nama'] ?: ($conflict['username'] ?: 'akun lain')) . '"';
+                $fail($f, ($fieldLabels[$f] ?? $f) . ' "' . $normalized[$f] . '" sudah digunakan oleh ' . $ownerLabel . '.', $ownerLabel);
+            }
+        }
+
+        $loginKeys = array_unique(array_filter([
+            strtolower($normalized['nisn']),
+            strtolower($normalized['nomor_ujian']),
+            strtolower($normalized['username']),
+        ], fn($v) => $v !== ''));
+        foreach ($loginKeys as $lk) {
+            $identity = 'login:' . $lk;
+            if (isset($seen[$identity]) && $seen[$identity]['index'] !== $index) {
+                $fail('nomor_ujian', 'Identitas login bertabrakan dengan baris ' . $seen[$identity]['rowNumber'] . '.', 'Baris ' . $seen[$identity]['rowNumber'] . ' dalam file');
+            } else {
+                $seen[$identity] = ['index' => $index, 'rowNumber' => $rowNumber];
+            }
+        }
+
+        if (count($errors) === $before) {
+            $validStudents[] = $normalized;
+        }
+    }
+
+    return [
+        'isValid' => count($errors) === 0,
+        'errors' => $errors,
+        'validStudents' => $validStudents,
+        'total' => count($list),
+        'validCount' => count($validStudents),
+        'invalidCount' => count($invalidRows),
     ];
 }
 
@@ -611,6 +796,7 @@ try {
         $allowed = ($isGet && $endpoint !== 'backup')
             || in_array($s0, ['attempts', 'attendance', 'berita-acara', 'broadcast', 'bypass-pin'], true)
             || ($endpoint === 'logs' && $method === 'POST')
+            || ($endpoint === 'users/bulk' && $method === 'POST' && ($body['action'] ?? '') !== 'delete')
             || ($s0 === 'users' && in_array($s2, ['toggle-active', 'toggle-verified', 'reset-device', 'reset-password', 'reset-sso', 'reset-token'], true));
     }
 
@@ -621,16 +807,27 @@ try {
                 || (($s0 === 'users' || $s0 === 'attempts') && $self)
                 || ($s0 === 'scores' && $s1 === 'student' && $s2 === $callerId)
                 || ($s0 === 'exam-sessions' && $s2 === 'finish-token');
+        } elseif ($method === 'POST' && $s0 === 'attempts' && $self && in_array($sub, ['start', 'finish'], true)) {
+            $allowed = true;
         } elseif ($method === 'POST' && ($endpoint === 'attempts' || $endpoint === 'attendance')) {
             $allowed = ($body['student_id'] ?? '') === $callerId;
             if ($allowed && $endpoint === 'attempts') {
-                // Siswa tidak boleh membuka kunci sendiri, mengurangi pelanggaran, atau mengatur waktu mulai
-                $st = $pdo->prepare("SELECT status, violation_count FROM student_attempts WHERE student_id = ? AND exam_session_id = ?");
+                // Siswa tidak boleh membuka kunci sendiri, mengurangi pelanggaran, atau menimpa sesi selesai/reset
+                $st = $pdo->prepare("SELECT status, violation_count, attempt_revision FROM student_attempts WHERE student_id = ? AND exam_session_id = ?");
                 $st->execute([$callerId, $body['exam_session_id'] ?? '']);
                 $old = $st->fetch();
-                if ($old && $old['status'] === 'LOCKED') $body['status'] = 'LOCKED';
-                elseif (($body['status'] ?? '') === 'UNLOCKED') $body['status'] = $old['status'] ?? 'IN_PROGRESS';
-                if ($old) $body['violation_count'] = max((int)$old['violation_count'], (int)($body['violation_count'] ?? 0));
+                if ($old) {
+                    $expectedRev = (int)($old['attempt_revision'] ?? 1);
+                    $clientRev = isset($body['attempt_revision']) ? (int)$body['attempt_revision'] : (isset($body['attemptRevision']) ? (int)$body['attemptRevision'] : null);
+                    if (($clientRev !== null && $clientRev !== $expectedRev) || in_array($old['status'], ['COMPLETED', 'RESET_BY_PROCTOR'], true)) {
+                        $fullOld = $pdo->prepare("SELECT * FROM student_attempts WHERE student_id = ? AND exam_session_id = ?");
+                        $fullOld->execute([$callerId, $body['exam_session_id'] ?? '']);
+                        sendJson(['success' => false, 'stale' => true, 'attempt' => rowToAttempt($fullOld->fetch()), 'error' => 'Sesi ujian telah selesai atau direset oleh pengawas.', 'message' => 'Sesi ujian telah selesai atau direset oleh pengawas.'], 409);
+                    }
+                    if ($old['status'] === 'LOCKED') $body['status'] = 'LOCKED';
+                    elseif (($body['status'] ?? '') === 'UNLOCKED') $body['status'] = $old['status'] ?? 'IN_PROGRESS';
+                    $body['violation_count'] = max((int)$old['violation_count'], (int)($body['violation_count'] ?? 0));
+                }
                 unset($body['started_at'], $body['id']);
             }
         } elseif ($method === 'PUT' && $s0 === 'attempts') {
@@ -813,6 +1010,49 @@ try {
     }
 
     if ($endpoint === 'users' && $method === 'POST') {
+        $role = $body['role'] ?? 'student';
+        if ($role === 'student') {
+            $existingUsers = $pdo->query("SELECT * FROM users")->fetchAll();
+            $val = validateParticipantsPhp([$body], $existingUsers);
+            if (!$val['isValid']) {
+                sendJson(array_merge(['success' => false, 'message' => $val['errors'][0]['description'] ?? 'Data peserta tidak valid.', 'field' => $val['errors'][0]['field'] ?? null], $val), 422);
+            }
+            $s = $val['validStudents'][0];
+            $id = !empty($body['id']) ? (string)$body['id'] : ('std-' . bin2hex(random_bytes(8)));
+            $isVerified = isset($body['is_verified']) ? ($body['is_verified'] ? 1 : 0) : 1;
+            $isActive = $isVerified ? (isset($body['is_active']) ? ($body['is_active'] ? 1 : 0) : 1) : 0;
+            $loginToken = !empty($body['login_token']) ? (string)$body['login_token'] : generateStudentLoginTokenPhp($s['nomor_ujian'] ?: $s['nisn']);
+
+            $stmt = $pdo->prepare("INSERT INTO users (
+                id, username, password, nama, email, role, nisn, nis, nomor_ujian, jenis_kelamin,
+                agama, kelas, tingkat, ruang, is_active, is_verified, active_device_id, login_token
+            ) VALUES (
+                :id, :username, :password, :nama, :email, 'student', :nisn, :nis, :nomor_ujian, :jenis_kelamin,
+                :agama, :kelas, :tingkat, :ruang, :is_active, :is_verified, :active_device_id, :login_token
+            )");
+            $stmt->execute([
+                ':id' => $id,
+                ':username' => $s['username'],
+                ':password' => $s['nis'],
+                ':nama' => $s['nama'],
+                ':email' => $s['email'],
+                ':nisn' => $s['nisn'],
+                ':nis' => $s['nis'],
+                ':nomor_ujian' => $s['nomor_ujian'],
+                ':jenis_kelamin' => $s['jenis_kelamin'],
+                ':agama' => $s['agama'],
+                ':kelas' => $s['kelas'],
+                ':tingkat' => (int)$s['tingkat'],
+                ':ruang' => $s['ruang'],
+                ':is_active' => $isActive,
+                ':is_verified' => $isVerified,
+                ':active_device_id' => $body['active_device_id'] ?? null,
+                ':login_token' => $loginToken,
+            ]);
+            $saved = $pdo->query("SELECT * FROM users WHERE id = " . $pdo->quote($id))->fetch();
+            sendJson(['success' => true, 'user' => rowToUser($saved)]);
+        }
+
         $id = $body['id'] ?? ('usr-' . bin2hex(random_bytes(6)));
         $stmt = $pdo->prepare("INSERT INTO users (
             id, username, password, nama, email, role, nisn, nis, nomor_ujian, jenis_kelamin,
@@ -824,11 +1064,11 @@ try {
         
         $stmt->execute([
             ':id' => $id,
-            ':username' => trim($body['username']),
-            ':password' => $body['password'] ?? '123456',
-            ':nama' => $body['nama'] ?? 'Peserta Baru',
+            ':username' => trim((string)($body['username'] ?? '')),
+            ':password' => $body['password'] ?? '',
+            ':nama' => $body['nama'] ?? 'Pengguna Baru',
             ':email' => $body['email'] ?? '',
-            ':role' => $body['role'] ?? 'student',
+            ':role' => $role,
             ':nisn' => $body['nisn'] ?? '',
             ':nis' => $body['nis'] ?? '',
             ':nomor_ujian' => $body['nomor_ujian'] ?? '',
@@ -856,6 +1096,67 @@ try {
         sendJson(['success' => true]);
     }
 
+    // /users/bulk (Aksi massal peserta Tahap 1)
+    if ($endpoint === 'users/bulk' && $method === 'POST') {
+        $action = (string)($body['action'] ?? '');
+        $validActions = ['delete', 'activate', 'deactivate', 'reset-password', 'reset-sso'];
+        if (!in_array($action, $validActions, true)) {
+            sendJson(['success' => false, 'message' => "Aksi massal tidak dikenal: {$action}"], 400);
+        }
+        if ($action === 'delete' && $callerRole !== 'admin') {
+            sendJson(['error' => 'Akses Ditolak: Hanya Super Admin yang dapat menghapus peserta secara massal.'], 403);
+        }
+        $rawIds = $body['userIds'] ?? ($body['studentIds'] ?? []);
+        $uniqueIds = array_values(array_unique(array_filter(array_map(fn($x) => trim((string)$x), is_array($rawIds) ? $rawIds : []))));
+        if (count($uniqueIds) === 0) {
+            sendJson(['success' => false, 'message' => 'Tidak ada peserta yang dipilih.'], 400);
+        }
+
+        $pdo->beginTransaction();
+        $affected = [];
+        $skipped = [];
+        $stFind = $pdo->prepare("SELECT * FROM users WHERE id = ?");
+        foreach ($uniqueIds as $uid) {
+            $stFind->execute([$uid]);
+            $u = $stFind->fetch();
+            if (!$u || $u['role'] !== 'student') {
+                $skipped[] = ['id' => $uid, 'reason' => 'Bukan akun peserta atau tidak ditemukan.'];
+                continue;
+            }
+            if ($action === 'delete') {
+                $pdo->prepare("DELETE FROM users WHERE id = ?")->execute([$uid]);
+                $affected[] = $uid;
+            } elseif ($action === 'activate') {
+                if (!intToBool($u['is_verified'])) {
+                    $skipped[] = ['id' => $uid, 'nama' => $u['nama'], 'reason' => 'Peserta belum terverifikasi.'];
+                    continue;
+                }
+                $pdo->prepare("UPDATE users SET is_active = 1, updated_at = datetime('now') WHERE id = ?")->execute([$uid]);
+                $affected[] = $uid;
+            } elseif ($action === 'deactivate') {
+                $pdo->prepare("UPDATE users SET is_active = 0, updated_at = datetime('now') WHERE id = ?")->execute([$uid]);
+                $affected[] = $uid;
+            } elseif ($action === 'reset-password') {
+                $defPw = trim((string)($u['nis'] ?: $u['nisn']));
+                $pdo->prepare("UPDATE users SET password = ?, updated_at = datetime('now') WHERE id = ?")->execute([$defPw, $uid]);
+                $affected[] = $uid;
+            } elseif ($action === 'reset-sso') {
+                $pdo->prepare("UPDATE users SET google_linked = 0, google_id = NULL, google_email = NULL, google_linked_at = NULL, updated_at = datetime('now') WHERE id = ?")->execute([$uid]);
+                $affected[] = $uid;
+            }
+        }
+        $pdo->commit();
+        $allUsers = array_map('rowToUser', $pdo->query("SELECT * FROM users ORDER BY nama ASC")->fetchAll());
+        sendJson([
+            'success' => true,
+            'action' => $action,
+            'count' => count($affected),
+            'affectedIds' => $affected,
+            'skipped' => $skipped,
+            'users' => $allUsers,
+        ]);
+    }
+
     // /users/by-email/:email
     if (count($segments) === 3 && $segments[0] === 'users' && $segments[1] === 'by-email' && $method === 'GET') {
         $email = urldecode($segments[2]);
@@ -868,56 +1169,58 @@ try {
         sendJson(rowToUser($u));
     }
 
-    // /users/import
+    // /users/import (Validasi ketat + Transaksi All-or-Nothing tanpa upsert diam-diam)
     if ($endpoint === 'users/import' && $method === 'POST') {
-        $students = $body['students'] ?? [];
+        $students = is_array($body['students'] ?? null) ? $body['students'] : [];
         $validateOnly = !empty($body['validate_only']);
-        
+        $existingUsers = $pdo->query("SELECT * FROM users")->fetchAll();
+
         if ($validateOnly) {
-            // Validasi data
-            sendJson(['valid' => true, 'total' => count($students), 'errors' => []]);
+            sendJson(validateParticipantsPhp($students, $existingUsers));
         }
 
         $pdo->beginTransaction();
-        $imported = [];
+        $existingInTx = $pdo->query("SELECT * FROM users")->fetchAll();
+        $validation = validateParticipantsPhp($students, $existingInTx);
+        if (!$validation['isValid']) {
+            $pdo->rollBack();
+            sendJson(array_merge([
+                'success' => false,
+                'message' => 'Impor dibatalkan: terdapat data tidak valid atau duplikat.',
+            ], $validation), 422);
+        }
+
+        $importedUsers = [];
         $stmt = $pdo->prepare("INSERT INTO users (
             id, username, password, nama, email, role, nisn, nis, nomor_ujian, jenis_kelamin,
-            agama, kelas, tingkat, ruang, is_active, is_verified
-        ) VALUES (?, ?, ?, ?, ?, 'student', ?, ?, ?, ?, ?, ?, ?, ?, 1, 1)
-        ON CONFLICT(username) DO UPDATE SET
-            nama = excluded.nama,
-            password = excluded.password,
-            nisn = excluded.nisn,
-            nis = excluded.nis,
-            nomor_ujian = excluded.nomor_ujian,
-            kelas = excluded.kelas,
-            tingkat = excluded.tingkat,
-            ruang = excluded.ruang,
-            updated_at = datetime('now')
-        ");
+            agama, kelas, tingkat, ruang, is_active, is_verified, login_token
+        ) VALUES (?, ?, ?, ?, ?, 'student', ?, ?, ?, ?, ?, ?, ?, ?, 1, 1, ?)");
 
-        foreach ($students as $s) {
-            $uid = $s['id'] ?? ('std-' . bin2hex(random_bytes(6)));
+        foreach ($validation['validStudents'] as $s) {
+            $uid = 'std-' . bin2hex(random_bytes(8));
+            $loginToken = generateStudentLoginTokenPhp($s['nomor_ujian'] ?: $s['nisn']);
             $stmt->execute([
                 $uid,
-                trim($s['username']),
-                $s['password'] ?? '123456',
-                $s['nama'] ?? 'Peserta',
-                $s['email'] ?? '',
-                $s['nisn'] ?? '',
-                $s['nis'] ?? '',
-                $s['nomor_ujian'] ?? '',
-                $s['jenis_kelamin'] ?? 'L',
-                $s['agama'] ?? 'Islam',
-                $s['kelas'] ?? '',
-                (int)($s['tingkat'] ?? 0),
-                $s['ruang'] ?? 'Ruang 01'
+                $s['username'],
+                $s['nis'],
+                $s['nama'],
+                $s['email'],
+                $s['nisn'],
+                $s['nis'],
+                $s['nomor_ujian'],
+                $s['jenis_kelamin'],
+                $s['agama'],
+                $s['kelas'],
+                (int)$s['tingkat'],
+                $s['ruang'],
+                $loginToken,
             ]);
-            $imported[] = $uid;
+            $savedRow = $pdo->query("SELECT * FROM users WHERE id = " . $pdo->quote($uid))->fetch();
+            $importedUsers[] = rowToUser($savedRow);
         }
         $pdo->commit();
 
-        sendJson(['success' => true, 'count' => count($imported)]);
+        sendJson(['success' => true, 'count' => count($importedUsers), 'users' => $importedUsers]);
     }
 
     // /users/:id and subactions
@@ -969,7 +1272,8 @@ try {
             }
 
             if ($sub === 'reset-sso') {
-                $stmt = $pdo->prepare("UPDATE users SET google_linked = 0, google_id = NULL, google_email = NULL, google_linked_at = NULL, email = '', updated_at = datetime('now') WHERE id = ?");
+                // Pertahankan email profil peserta; hanya putus tautan Google SSO
+                $stmt = $pdo->prepare("UPDATE users SET google_linked = 0, google_id = NULL, google_email = NULL, google_linked_at = NULL, updated_at = datetime('now') WHERE id = ?");
                 $stmt->execute([$userId]);
                 $u = $pdo->query("SELECT * FROM users WHERE id = " . $pdo->quote($userId))->fetch();
                 sendJson(['success' => true, 'user' => rowToUser($u)]);
@@ -1026,11 +1330,44 @@ try {
 
             // General student update
             if (empty($sub)) {
+                $curStmt = $pdo->prepare("SELECT * FROM users WHERE id = ?");
+                $curStmt->execute([$userId]);
+                $curUser = $curStmt->fetch();
+                if (!$curUser) {
+                    sendJson(['success' => false, 'message' => 'Peserta tidak ditemukan.'], 404);
+                }
+
+                // Validasi penuh jika admin mengedit profil peserta (bukan sekadar update perangkat mandiri siswa)
+                if ($callerRole === 'admin' && $curUser['role'] === 'student') {
+                    $merged = array_merge($curUser, $body);
+                    $others = $pdo->prepare("SELECT * FROM users WHERE id != ?");
+                    $others->execute([$userId]);
+                    $val = validateParticipantsPhp([$merged], $others->fetchAll());
+                    if (!$val['isValid']) {
+                        sendJson(array_merge(['success' => false, 'message' => $val['errors'][0]['description'] ?? 'Data peserta tidak valid.', 'field' => $val['errors'][0]['field'] ?? null], $val), 422);
+                    }
+                    $v = $val['validStudents'][0];
+                    $body['nama'] = $v['nama'];
+                    $body['nisn'] = $v['nisn'];
+                    $body['nis'] = $v['nis'];
+                    $body['nomor_ujian'] = $v['nomor_ujian'];
+                    $body['username'] = $v['username'];
+                    $body['email'] = $v['email'];
+                    $body['jenis_kelamin'] = $v['jenis_kelamin'];
+                    $body['agama'] = $v['agama'];
+                    $body['kelas'] = $v['kelas'];
+                    $body['tingkat'] = $v['tingkat'];
+                    $body['ruang'] = $v['ruang'];
+                }
+
+                $newEmail = array_key_exists('email', $body) ? strtolower(trim((string)$body['email'])) : ($curUser['email'] ?? '');
+                $emailChanged = $newEmail !== strtolower(trim((string)($curUser['email'] ?? '')));
+
                 $stmt = $pdo->prepare("UPDATE users SET 
                     nama = COALESCE(:nama, nama),
                     username = COALESCE(:username, username),
                     password = COALESCE(:password, password),
-                    email = COALESCE(:email, email),
+                    email = :email,
                     nisn = COALESCE(:nisn, nisn),
                     nis = COALESCE(:nis, nis),
                     nomor_ujian = COALESCE(:nomor_ujian, nomor_ujian),
@@ -1041,10 +1378,10 @@ try {
                     agama = COALESCE(:agama, agama),
                     active_device_id = :active_device_id,
                     login_token = COALESCE(:login_token, login_token),
-                    google_linked = COALESCE(:google_linked, google_linked),
-                    google_id = COALESCE(:google_id, google_id),
-                    google_email = COALESCE(:google_email, google_email),
-                    google_linked_at = COALESCE(:google_linked_at, google_linked_at),
+                    google_linked = :google_linked,
+                    google_id = :google_id,
+                    google_email = :google_email,
+                    google_linked_at = :google_linked_at,
                     updated_at = datetime('now')
                 WHERE id = :id");
 
@@ -1052,8 +1389,8 @@ try {
                     ':id' => $userId,
                     ':nama' => $body['nama'] ?? null,
                     ':username' => $body['username'] ?? null,
-                    ':password' => $body['password'] ?? null,
-                    ':email' => $body['email'] ?? null,
+                    ':password' => (isset($body['password']) && trim((string)$body['password']) !== '') ? trim((string)$body['password']) : null,
+                    ':email' => $newEmail,
                     ':nisn' => $body['nisn'] ?? null,
                     ':nis' => $body['nis'] ?? null,
                     ':nomor_ujian' => $body['nomor_ujian'] ?? null,
@@ -1062,16 +1399,16 @@ try {
                     ':ruang' => $body['ruang'] ?? null,
                     ':jenis_kelamin' => $body['jenis_kelamin'] ?? null,
                     ':agama' => $body['agama'] ?? null,
-                    ':active_device_id' => array_key_exists('active_device_id', $body) ? $body['active_device_id'] : null,
+                    ':active_device_id' => array_key_exists('active_device_id', $body) ? $body['active_device_id'] : $curUser['active_device_id'],
                     ':login_token' => $body['login_token'] ?? null,
-                    ':google_linked' => isset($body['google_linked']) ? ($body['google_linked'] ? 1 : 0) : null,
-                    ':google_id' => $body['google_id'] ?? null,
-                    ':google_email' => $body['google_email'] ?? null,
-                    ':google_linked_at' => $body['google_linked_at'] ?? null,
+                    ':google_linked' => $emailChanged ? 0 : (isset($body['google_linked']) ? ($body['google_linked'] ? 1 : 0) : (int)$curUser['google_linked']),
+                    ':google_id' => $emailChanged ? null : (array_key_exists('google_id', $body) ? $body['google_id'] : $curUser['google_id']),
+                    ':google_email' => $emailChanged ? null : (array_key_exists('google_email', $body) ? $body['google_email'] : $curUser['google_email']),
+                    ':google_linked_at' => $emailChanged ? null : (array_key_exists('google_linked_at', $body) ? $body['google_linked_at'] : $curUser['google_linked_at']),
                 ]);
 
                 $u = $pdo->query("SELECT * FROM users WHERE id = " . $pdo->quote($userId))->fetch();
-                sendJson(['success' => true, 'user' => rowToUser($u)]);
+                sendJson(['success' => true, 'user' => rowToUser($u), 'emailChanged' => $emailChanged]);
             }
         }
     }
@@ -1300,17 +1637,34 @@ try {
         if (!empty($sIds) && !empty($eId)) {
             $inClause = implode(',', array_map([$pdo, 'quote'], $sIds));
             if ($action === 'reset') {
-                $stmt = $pdo->prepare("UPDATE student_attempts SET status = 'RESET_BY_PROCTOR', reset_at = datetime('now'), is_proctor_action = 1, updated_at = datetime('now') WHERE exam_session_id = ? AND student_id IN ($inClause)");
+                $pdo->beginTransaction();
+                $stmt = $pdo->prepare("UPDATE student_attempts SET
+                    status = 'RESET_BY_PROCTOR',
+                    violation_count = 0,
+                    time_spent_seconds = 0,
+                    last_violation_reason = '',
+                    completed_at = NULL,
+                    last_completed_at = COALESCE(last_completed_at, completed_at),
+                    attempt_revision = COALESCE(attempt_revision, 1) + 1,
+                    reset_at = datetime('now'),
+                    is_proctor_action = 1,
+                    is_reset_violations = 1,
+                    updated_at = datetime('now')
+                    WHERE exam_session_id = ? AND student_id IN ($inClause)");
                 $stmt->execute([$eId]);
                 $count = $stmt->rowCount();
+                // Kosongkan presensi HADIR otomatis untuk siklus baru; pertahankan SAKIT/IZIN/ALPHA/DISPENSASI
+                $pdo->prepare("DELETE FROM exam_attendance WHERE exam_session_id = ? AND status = 'HADIR' AND student_id IN ($inClause)")->execute([$eId]);
+                $pdo->commit();
             } elseif ($action === 'complete') {
-                $stmt = $pdo->prepare("UPDATE student_attempts SET status = 'COMPLETED', completed_at = datetime('now'), is_proctor_action = 1, updated_at = datetime('now') WHERE exam_session_id = ? AND student_id IN ($inClause)");
+                $stmt = $pdo->prepare("UPDATE student_attempts SET status = 'COMPLETED', completed_at = datetime('now'), completion_count = COALESCE(completion_count, 0) + 1, last_completed_at = datetime('now'), is_proctor_action = 1, updated_at = datetime('now') WHERE exam_session_id = ? AND student_id IN ($inClause)");
                 $stmt->execute([$eId]);
                 $count = $stmt->rowCount();
             } elseif ($action === 'not-started') {
                 $stmt = $pdo->prepare("DELETE FROM student_attempts WHERE exam_session_id = ? AND student_id IN ($inClause)");
                 $stmt->execute([$eId]);
                 $count = $stmt->rowCount();
+                $pdo->prepare("DELETE FROM exam_attendance WHERE exam_session_id = ? AND student_id IN ($inClause)")->execute([$eId]);
             }
         }
         sendJson(['success' => true, 'count' => $count]);
@@ -1329,31 +1683,242 @@ try {
             sendJson($a ? rowToAttempt($a) : null);
         }
 
+        if ($method === 'POST' && $sub === 'start') {
+            $stU = $pdo->prepare("SELECT * FROM users WHERE id = ?");
+            $stU->execute([$studentId]);
+            $student = $stU->fetch();
+            if (!$student || $student['role'] !== 'student') {
+                sendJson(['success' => false, 'message' => 'Akun peserta tidak ditemukan.'], 404);
+            }
+            if (!intToBool($student['is_active'])) {
+                sendJson(['success' => false, 'message' => 'Akun peserta dinonaktifkan.'], 403);
+            }
+            if (!intToBool($student['is_verified'])) {
+                sendJson(['success' => false, 'message' => 'Akun peserta belum diverifikasi panitia.'], 403);
+            }
+
+            $stE = $pdo->prepare("SELECT * FROM exam_sessions WHERE id = ?");
+            $stE->execute([$examId]);
+            $exam = $stE->fetch();
+            if (!$exam) {
+                sendJson(['success' => false, 'message' => 'Sesi ujian tidak ditemukan.'], 404);
+            }
+            if (!intToBool($exam['is_active']) || intToBool($exam['is_archived'])) {
+                sendJson(['success' => false, 'message' => 'Sesi ujian tidak aktif atau sudah diarsipkan.'], 403);
+            }
+            if ((int)$exam['grade_level'] > 0 && (int)$student['tingkat'] > 0 && (int)$exam['grade_level'] !== (int)$student['tingkat']) {
+                sendJson(['success' => false, 'message' => 'Sesi ujian ini bukan untuk tingkat kelas Anda.'], 403);
+            }
+
+            if (empty($body['bypassSchedule'])) {
+                $nowTs = time();
+                if (!empty($exam['start_time'])) {
+                    $startTs = strtotime($exam['start_time']);
+                    if ($startTs !== false && $nowTs < $startTs) {
+                        sendJson(['success' => false, 'message' => 'Ujian belum dimulai sesuai jadwal server.'], 403);
+                    }
+                }
+                if (!empty($exam['end_time'])) {
+                    $endTs = strtotime($exam['end_time']);
+                    if ($endTs !== false && $nowTs > $endTs) {
+                        sendJson(['success' => false, 'message' => 'Waktu pelaksanaan ujian telah berakhir.'], 403);
+                    }
+                }
+            }
+
+            $reqToken = trim((string)($body['examToken'] ?? ($body['exam_token'] ?? '')));
+            if ($reqToken !== '' && !empty($exam['exam_token']) && strtoupper($reqToken) !== strtoupper(trim((string)$exam['exam_token']))) {
+                sendJson(['success' => false, 'message' => 'Token mulai ujian tidak sesuai.'], 403);
+            }
+
+            $nowIso = gmdate('Y-m-d\TH:i:s.000\Z');
+            $stA = $pdo->prepare("SELECT * FROM student_attempts WHERE student_id = ? AND exam_session_id = ?");
+            $stA->execute([$studentId, $examId]);
+            $existing = $stA->fetch();
+
+            if ($existing) {
+                if ($existing['status'] === 'COMPLETED') {
+                    sendJson(['success' => false, 'attempt' => rowToAttempt($existing), 'message' => 'Ujian sudah selesai dikerjakan. Hubungi pengawas untuk reset jika perlu mengerjakan ulang.'], 409);
+                }
+                if ($existing['status'] === 'LOCKED') {
+                    sendJson(['success' => false, 'attempt' => rowToAttempt($existing), 'message' => 'Sesi ujian sedang terkunci akibat pelanggaran. Hubungi pengawas untuk membuka kunci.'], 409);
+                }
+                if ($existing['status'] === 'RESET_BY_PROCTOR') {
+                    $pdo->prepare("UPDATE student_attempts SET
+                        status = 'IN_PROGRESS',
+                        violation_count = 0,
+                        time_spent_seconds = 0,
+                        last_violation_reason = '',
+                        started_at = ?,
+                        completed_at = NULL,
+                        updated_at = ?,
+                        is_proctor_action = 0,
+                        is_reset_violations = 0,
+                        student_name = ?,
+                        student_nisn = ?,
+                        student_kelas = ?,
+                        student_tingkat = ?,
+                        exam_title = ?
+                        WHERE id = ?")->execute([
+                        $nowIso, $nowIso, $student['nama'], $student['nisn'], $student['kelas'],
+                        (int)$student['tingkat'], $exam['title'], $existing['id']
+                    ]);
+                    $stA->execute([$studentId, $examId]);
+                    sendJson(['success' => true, 'resumed' => false, 'attempt' => rowToAttempt($stA->fetch())]);
+                }
+                $pdo->prepare("UPDATE student_attempts SET status = 'IN_PROGRESS', updated_at = ? WHERE id = ?")->execute([$nowIso, $existing['id']]);
+                $stA->execute([$studentId, $examId]);
+                sendJson(['success' => true, 'resumed' => true, 'attempt' => rowToAttempt($stA->fetch())]);
+            }
+
+            $newId = 'att-' . bin2hex(random_bytes(8));
+            $pdo->prepare("INSERT INTO student_attempts (
+                id, student_id, student_name, student_nisn, student_kelas, student_tingkat,
+                exam_session_id, exam_title, status, violation_count, time_spent_seconds,
+                last_violation_reason, started_at, completed_at, updated_at,
+                is_proctor_action, is_reset_violations, attempt_revision, completion_count, last_completed_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'IN_PROGRESS', 0, 0, '', ?, NULL, ?, 0, 0, 1, 0, NULL)")->execute([
+                $newId, $studentId, $student['nama'], $student['nisn'], $student['kelas'],
+                (int)$student['tingkat'], $examId, $exam['title'], $nowIso, $nowIso
+            ]);
+            $stA->execute([$studentId, $examId]);
+            sendJson(['success' => true, 'resumed' => false, 'attempt' => rowToAttempt($stA->fetch())]);
+        }
+
+        if ($method === 'POST' && $sub === 'finish') {
+            $pdo->beginTransaction();
+            $stA = $pdo->prepare("SELECT * FROM student_attempts WHERE student_id = ? AND exam_session_id = ?");
+            $stA->execute([$studentId, $examId]);
+            $existing = $stA->fetch();
+            if (!$existing) {
+                $pdo->rollBack();
+                sendJson(['success' => false, 'message' => 'Data pengerjaan ujian tidak ditemukan.'], 404);
+            }
+
+            $expectedRev = (int)($existing['attempt_revision'] ?? 1);
+            $clientRev = isset($body['attemptRevision']) ? (int)$body['attemptRevision'] : (isset($body['attempt_revision']) ? (int)$body['attempt_revision'] : null);
+            if ($clientRev !== null && $clientRev !== $expectedRev) {
+                $pdo->rollBack();
+                sendJson(['success' => false, 'stale' => true, 'attempt' => rowToAttempt($existing), 'message' => 'Sesi ujian sudah direset oleh pengawas. Penyelesaian dari sesi lama ditolak.'], 409);
+            }
+            if ($existing['status'] === 'RESET_BY_PROCTOR') {
+                $pdo->rollBack();
+                sendJson(['success' => false, 'stale' => true, 'attempt' => rowToAttempt($existing), 'message' => 'Pekerjaan telah direset pengawas sebelum selesai disimpan.'], 409);
+            }
+
+            $stAtt = $pdo->prepare("SELECT * FROM exam_attendance WHERE exam_session_id = ? AND student_id = ?");
+            if ($existing['status'] === 'COMPLETED') {
+                $stAtt->execute([$examId, $studentId]);
+                $attRow = $stAtt->fetch();
+                if (!$attRow) {
+                    $attId = 'attd-' . bin2hex(random_bytes(8));
+                    $pdo->prepare("INSERT INTO exam_attendance (id, exam_session_id, student_id, status, keterangan, updated_by, updated_at)
+                        VALUES (?, ?, ?, 'HADIR', 'Selesai Ujian', 'Sistem Peserta', datetime('now'))
+                        ON CONFLICT(exam_session_id, student_id) DO UPDATE SET status='HADIR', keterangan='Selesai Ujian', updated_by='Sistem Peserta', updated_at=datetime('now')")->execute([$attId, $examId, $studentId]);
+                    $stAtt->execute([$examId, $studentId]);
+                    $attRow = $stAtt->fetch();
+                }
+                $pdo->commit();
+                sendJson(['success' => true, 'idempotent' => true, 'attempt' => rowToAttempt($existing), 'attendance' => rowToAttendance($attRow)]);
+            }
+
+            $nowIso = gmdate('Y-m-d\TH:i:s.000\Z');
+            $reqTime = isset($body['timeSpentSeconds']) ? (int)$body['timeSpentSeconds'] : (isset($body['time_spent_seconds']) ? (int)$body['time_spent_seconds'] : (int)$existing['time_spent_seconds']);
+            $finalTime = max((int)$existing['time_spent_seconds'], $reqTime);
+
+            $pdo->prepare("UPDATE student_attempts SET
+                status = 'COMPLETED',
+                time_spent_seconds = ?,
+                completed_at = ?,
+                completion_count = COALESCE(completion_count, 0) + 1,
+                last_completed_at = ?,
+                updated_at = ?,
+                is_proctor_action = 0
+                WHERE id = ?")->execute([$finalTime, $nowIso, $nowIso, $nowIso, $existing['id']]);
+
+            $attId = 'attd-' . bin2hex(random_bytes(8));
+            $pdo->prepare("INSERT INTO exam_attendance (id, exam_session_id, student_id, status, keterangan, updated_by, updated_at)
+                VALUES (?, ?, ?, 'HADIR', 'Selesai Ujian', 'Sistem Peserta', ?)
+                ON CONFLICT(exam_session_id, student_id) DO UPDATE SET
+                    status = 'HADIR',
+                    keterangan = 'Selesai Ujian',
+                    updated_by = 'Sistem Peserta',
+                    updated_at = excluded.updated_at")->execute([$attId, $examId, $studentId, $nowIso]);
+
+            $stA->execute([$studentId, $examId]);
+            $savedAttempt = $stA->fetch();
+            $stAtt->execute([$examId, $studentId]);
+            $savedAtt = $stAtt->fetch();
+            $pdo->commit();
+
+            sendJson(['success' => true, 'idempotent' => false, 'attempt' => rowToAttempt($savedAttempt), 'attendance' => rowToAttendance($savedAtt)]);
+        }
+
         if ($method === 'DELETE' && empty($sub)) {
             $stmt = $pdo->prepare("DELETE FROM student_attempts WHERE student_id = ? AND exam_session_id = ?");
             $stmt->execute([$studentId, $examId]);
+            $pdo->prepare("DELETE FROM exam_attendance WHERE student_id = ? AND exam_session_id = ?")->execute([$studentId, $examId]);
             sendJson(['success' => true]);
         }
 
         if ($method === 'PUT') {
             if ($sub === 'unlock') {
-                $stmt = $pdo->prepare("UPDATE student_attempts SET status = 'UNLOCKED', unlocked_at = datetime('now'), is_proctor_action = 1, updated_at = datetime('now') WHERE student_id = ? AND exam_session_id = ?");
+                $stmt = $pdo->prepare("UPDATE student_attempts SET status = 'IN_PROGRESS', violation_count = 0, last_violation_reason = '', unlocked_at = datetime('now'), is_proctor_action = 1, is_reset_violations = 1, updated_at = datetime('now') WHERE student_id = ? AND exam_session_id = ?");
                 $stmt->execute([$studentId, $examId]);
             } elseif ($sub === 'reset-violations') {
-                $stmt = $pdo->prepare("UPDATE student_attempts SET violation_count = 0, last_violation_reason = '', is_reset_violations = 1, updated_at = datetime('now') WHERE student_id = ? AND exam_session_id = ?");
+                $stmt = $pdo->prepare("UPDATE student_attempts SET violation_count = 0, last_violation_reason = '', is_reset_violations = 1, status = CASE WHEN status = 'LOCKED' THEN 'IN_PROGRESS' ELSE status END, updated_at = datetime('now') WHERE student_id = ? AND exam_session_id = ?");
                 $stmt->execute([$studentId, $examId]);
             } elseif ($sub === 'reset-work') {
-                $stmt = $pdo->prepare("UPDATE student_attempts SET status = 'RESET_BY_PROCTOR', reset_at = datetime('now'), is_proctor_action = 1, updated_at = datetime('now') WHERE student_id = ? AND exam_session_id = ?");
-                $stmt->execute([$studentId, $examId]);
+                $pdo->beginTransaction();
+                $stCheck = $pdo->prepare("SELECT * FROM student_attempts WHERE student_id = ? AND exam_session_id = ?");
+                $stCheck->execute([$studentId, $examId]);
+                $ex = $stCheck->fetch();
+                if ($ex) {
+                    $stmt = $pdo->prepare("UPDATE student_attempts SET
+                        status = 'RESET_BY_PROCTOR',
+                        violation_count = 0,
+                        time_spent_seconds = 0,
+                        last_violation_reason = '',
+                        completed_at = NULL,
+                        last_completed_at = COALESCE(last_completed_at, completed_at),
+                        attempt_revision = COALESCE(attempt_revision, 1) + 1,
+                        reset_at = datetime('now'),
+                        is_proctor_action = 1,
+                        is_reset_violations = 1,
+                        updated_at = datetime('now')
+                        WHERE student_id = ? AND exam_session_id = ?");
+                    $stmt->execute([$studentId, $examId]);
+                }
+                // Kosongkan presensi HADIR otomatis untuk siklus baru; pertahankan SAKIT/IZIN/ALPHA/DISPENSASI
+                $pdo->prepare("DELETE FROM exam_attendance WHERE exam_session_id = ? AND student_id = ? AND status = 'HADIR'")->execute([$examId, $studentId]);
+                $pdo->commit();
             } elseif ($sub === 'complete') {
-                $stmt = $pdo->prepare("UPDATE student_attempts SET status = 'COMPLETED', completed_at = datetime('now'), is_proctor_action = 1, updated_at = datetime('now') WHERE student_id = ? AND exam_session_id = ?");
+                $pdo->beginTransaction();
+                $stmt = $pdo->prepare("UPDATE student_attempts SET status = 'COMPLETED', completed_at = datetime('now'), completion_count = COALESCE(completion_count, 0) + 1, last_completed_at = datetime('now'), is_proctor_action = 1, updated_at = datetime('now') WHERE student_id = ? AND exam_session_id = ?");
                 $stmt->execute([$studentId, $examId]);
-            } elseif ($sub === 'update-time') {
-                $stmt = $pdo->prepare("UPDATE student_attempts SET time_spent_seconds = ?, updated_at = datetime('now') WHERE student_id = ? AND exam_session_id = ?");
-                $stmt->execute([(int)($body['time_spent_seconds'] ?? 0), $studentId, $examId]);
-            } elseif ($sub === 'heartbeat') {
-                $stmt = $pdo->prepare("UPDATE student_attempts SET time_spent_seconds = ?, ping_latency_ms = ?, last_ping_at = datetime('now'), updated_at = datetime('now') WHERE student_id = ? AND exam_session_id = ?");
-                $stmt->execute([(int)($body['time_spent_seconds'] ?? 0), (int)($body['latencyMs'] ?? 0), $studentId, $examId]);
+                $attId = 'attd-' . bin2hex(random_bytes(8));
+                $pdo->prepare("INSERT INTO exam_attendance (id, exam_session_id, student_id, status, keterangan, updated_by, updated_at)
+                    VALUES (?, ?, ?, 'HADIR', 'Selesai (Diatur Pengawas)', 'Pengawas', datetime('now'))
+                    ON CONFLICT(exam_session_id, student_id) DO UPDATE SET status='HADIR', keterangan='Selesai (Diatur Pengawas)', updated_by='Pengawas', updated_at=datetime('now')")->execute([$attId, $examId, $studentId]);
+                $pdo->commit();
+            } elseif ($sub === 'update-time' || $sub === 'heartbeat') {
+                $stCur = $pdo->prepare("SELECT * FROM student_attempts WHERE student_id = ? AND exam_session_id = ?");
+                $stCur->execute([$studentId, $examId]);
+                $curA = $stCur->fetch();
+                if ($curA) {
+                    $expectedRev = (int)($curA['attempt_revision'] ?? 1);
+                    $clientRev = isset($body['attemptRevision']) ? (int)$body['attemptRevision'] : (isset($body['attempt_revision']) ? (int)$body['attempt_revision'] : null);
+                    if (($clientRev !== null && $clientRev !== $expectedRev) || in_array($curA['status'], ['COMPLETED', 'RESET_BY_PROCTOR'], true)) {
+                        sendJson(['success' => false, 'stale' => true, 'attempt' => rowToAttempt($curA), 'message' => 'Heartbeat ditolak karena sesi ujian telah selesai atau direset oleh pengawas.'], 409);
+                    }
+                    $timeVal = isset($body['timeSpentSeconds']) ? (int)$body['timeSpentSeconds'] : (isset($body['time_spent_seconds']) ? (int)$body['time_spent_seconds'] : (int)$curA['time_spent_seconds']);
+                    if ($sub === 'update-time') {
+                        $pdo->prepare("UPDATE student_attempts SET time_spent_seconds = ?, updated_at = datetime('now') WHERE id = ?")->execute([$timeVal, $curA['id']]);
+                    } else {
+                        $latVal = isset($body['latencyMs']) ? (int)$body['latencyMs'] : (isset($body['ping_latency_ms']) ? (int)$body['ping_latency_ms'] : ($curA['ping_latency_ms'] !== null ? (int)$curA['ping_latency_ms'] : null));
+                        $pdo->prepare("UPDATE student_attempts SET time_spent_seconds = ?, ping_latency_ms = ?, last_ping_at = datetime('now'), updated_at = datetime('now') WHERE id = ?")->execute([$timeVal, $latVal, $curA['id']]);
+                    }
+                }
             }
 
             $stmt2 = $pdo->prepare("SELECT * FROM student_attempts WHERE student_id = ? AND exam_session_id = ?");

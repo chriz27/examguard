@@ -212,6 +212,9 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
   }, [propCurrentUser]);
 
   const [institution, setInstitution] = useState(storageService.getInstitution());
+  const [attendance, setAttendance] = useState(() => storageService.getAttendance());
+  const [isStartingExam, setIsStartingExam] = useState(false);
+  const [isFinishingExam, setIsFinishingExam] = useState(false);
 
   // Modal Ganti Kata Sandi Mandiri oleh Peserta
   const [showChangePasswordModal, setShowChangePasswordModal] = useState(false);
@@ -1156,12 +1159,14 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
     };
   }, [institution, onLogout]);
 
-  // 3. Load Exams & Attempts for this Student (Sinkron dari Cache Memori & Server)
+  // 3. Load Exams, Attempts & Attendance for this Student (Sinkron dari Cache Memori & Server)
   const reloadData = (freshData = null) => {
     const allExams = freshData?.examSessions || freshData?.exam_sessions || storageService.getExamSessions();
     const allAttempts = freshData?.attempts || freshData?.student_attempts || storageService.getAttempts();
+    const allAttendance = freshData?.attendance || freshData?.exam_attendance || storageService.getAttendance();
     setExams([...allExams]);
     setAttempts([...allAttempts]);
+    setAttendance([...allAttendance]);
     if (freshData?.institution) setInstitution(freshData.institution);
     else setInstitution(storageService.getInstitution());
     if (freshData?.appModeConfig || freshData?.app_mode_config) setAppModeConfig(freshData.appModeConfig || freshData.app_mode_config);
@@ -2648,7 +2653,7 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
   };
 
   const handleConfirmStartExam = async () => {
-    if (!agreedToRules) return;
+    if (!agreedToRules || !selectedExam || isStartingExam) return;
 
     // 1. UTAMAKAN LANGSUNG MASUK FULLSCREEN SECARA SINKRON PADA USER GESTURE (PERTAMA KALI)
     // Tidak boleh didahului await async lain agar token user activation peramban tidak kedaluwarsa
@@ -2696,47 +2701,44 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
       console.warn('AudioContext user gesture unlock:', e);
     }
 
-    // 3. PENTING: DILARANG MEMANGGIL navigator.clipboard.writeText('') KARENA MEMICU POPUP IZIN PERAMBAN!
-    // Proteksi copy/paste/cut ditangani penuh oleh event blocker native (onCopy, onCut, onPaste, onContextMenu).
+    // 3. Validasi & mulai ujian melalui aksi server khusus (Tahap 2: cek jadwal/status/waktu mulai dari server)
+    setIsStartingExam(true);
+    try {
+      const startRes = await storageService.startExamAttempt(currentUser.id, selectedExam.id, {
+        bypassSchedule: appModeConfig?.app_mode === 'simulation',
+      });
+      if (!startRes || !startRes.success || !startRes.attempt) {
+        reloadData();
+        setShowWarningModal(false);
+        showNotification(
+          startRes?.message || 'Tidak dapat memulai ujian. Periksa status sesi atau hubungi pengawas.',
+          'error'
+        );
+        return;
+      }
 
-    // Dapatkan atau buat attempt
-    const existingAttempt = storageService.getAttempt(currentUser.id, selectedExam.id);
-    const isResetAttempt = existingAttempt?.status === 'RESET_BY_PROCTOR';
-    // Jika attempt sebelumnya direset pengawas, jatah waktu mulai dari 0 dan waktu mulai diperbarui
-    const initialTimeSpent = (existingAttempt && !isResetAttempt) ? (existingAttempt.time_spent_seconds || 0) : 0;
-    const remaining = Math.max(0, selectedExam.duration_minutes * 60 - initialTimeSpent);
-    const freshStartTime = (!existingAttempt || isResetAttempt || !existingAttempt.started_at) ? new Date().toISOString() : existingAttempt.started_at;
+      const updatedAttempt = startRes.attempt;
+      const initialTimeSpent = updatedAttempt.time_spent_seconds || 0;
+      const remaining = Math.max(0, (selectedExam.duration_minutes || 60) * 60 - initialTimeSpent);
 
-    const updatedAttempt = storageService.saveAttempt({
-      id: existingAttempt?.id,
-      exam_session_id: selectedExam.id,
-      student_id: currentUser.id,
-      student_name: currentUser.nama,
-      student_nisn: currentUser.nisn,
-      student_kelas: currentUser.kelas,
-      student_tingkat: currentUser.tingkat || selectedExam.grade_level || 0,
-      exam_title: selectedExam.title,
-      status: (existingAttempt?.status === 'LOCKED') ? 'LOCKED' : 'IN_PROGRESS',
-      violation_count: (existingAttempt && !isResetAttempt) ? (existingAttempt.violation_count || 0) : 0,
-      last_violation_reason: (existingAttempt && !isResetAttempt) ? (existingAttempt.last_violation_reason || '') : '',
-      time_spent_seconds: initialTimeSpent,
-      started_at: freshStartTime,
-    });
-
-    setActiveExam(selectedExam);
-    setActiveAttempt(updatedAttempt);
-    setRemainingSeconds(remaining);
-    setIsLocked(existingAttempt?.status === 'LOCKED');
-    setLockReason(existingAttempt?.status === 'LOCKED' ? (existingAttempt?.last_violation_reason || '') : '');
-    setShowWarningModal(false);
-    setShowViolationWarningModal(false);
-    setShowTokenPopup(false);
-    setHasOpenedStartTokenHint(false);
-    setHasOpenedFinishTokenHint(false);
-    setIsGformLoading(true);
-    examEnterTimestampRef.current = Date.now();
-    setCurrentStage('exam');
-    // Catatan: Sesuai aturan presensi, peserta yang baru mulai/sedang mengerjakan status kehadirannya masih "-" (belum diset HADIR hingga selesai ujian).
+      setActiveExam(selectedExam);
+      setActiveAttempt(updatedAttempt);
+      setRemainingSeconds(remaining);
+      setIsTimeExpired(remaining <= 0);
+      setIsLocked(updatedAttempt.status === 'LOCKED');
+      setLockReason(updatedAttempt.status === 'LOCKED' ? (updatedAttempt.last_violation_reason || '') : '');
+      setShowWarningModal(false);
+      setShowViolationWarningModal(false);
+      setShowTokenPopup(false);
+      setHasOpenedStartTokenHint(false);
+      setHasOpenedFinishTokenHint(false);
+      setIsGformLoading(true);
+      examEnterTimestampRef.current = Date.now();
+      setCurrentStage('exam');
+      reloadData();
+    } finally {
+      setIsStartingExam(false);
+    }
   };
 
   // Handler Refresh Lembar Soal Google Form
@@ -3199,28 +3201,39 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
         isCheckingServer = true;
         const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
         try {
-          const serverAttempt = await dbService.getAttempt(currentUser.id, activeExam.id);
+          const serverAttempt = await dbService.getAttemptFresh(currentUser.id, activeExam.id);
           const latency = (typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0;
           // Adaptive load control: perpanjang interval menjadi 5 menit jika server lambat (>1500ms)
           currentBackoffMs = latency > 1500 ? 300000 : 180000;
 
-          if (serverAttempt) {
-            if (serverAttempt.status === 'LOCKED' && !isLocked) {
-              setIsLocked(true);
-              setLockReason(serverAttempt.last_violation_reason || 'Terkunci oleh server pengawas.');
-              playLockedAlarmFor3Seconds();
-            } else if ((serverAttempt.status === 'IN_PROGRESS' || serverAttempt.status === 'UNLOCKED') && isLocked) {
-              setIsLocked(false);
-              setLockReason('');
-            }
-            setActiveAttempt(prev => {
-              if (!prev) return serverAttempt;
-              if (prev.violation_count === serverAttempt.violation_count && prev.status === serverAttempt.status) {
-                return prev;
-              }
-              return { ...prev, ...serverAttempt };
-            });
+          if (!serverAttempt || serverAttempt.status === 'RESET_BY_PROCTOR' || (activeAttempt?.attempt_revision && serverAttempt.attempt_revision > activeAttempt.attempt_revision)) {
+            handleRemoteExamReset('Pekerjaan ujian Anda telah direset oleh Pengawas. Silakan mulai ulang dari beranda.');
+            return;
           }
+          if (serverAttempt.status === 'COMPLETED') {
+            handleRemoteExamReset('Sesi ujian Anda telah ditandai selesai oleh Pengawas.');
+            return;
+          }
+
+          if (serverAttempt.status === 'LOCKED' && !isLocked) {
+            setIsLocked(true);
+            setLockReason(serverAttempt.last_violation_reason || 'Terkunci oleh server pengawas.');
+            playLockedAlarmFor3Seconds();
+          } else if ((serverAttempt.status === 'IN_PROGRESS' || serverAttempt.status === 'UNLOCKED') && isLocked) {
+            setIsLocked(false);
+            setLockReason('');
+          }
+          setActiveAttempt(prev => {
+            if (!prev) return serverAttempt;
+            if (
+              prev.violation_count === serverAttempt.violation_count &&
+              prev.status === serverAttempt.status &&
+              prev.attempt_revision === serverAttempt.attempt_revision
+            ) {
+              return prev;
+            }
+            return { ...prev, ...serverAttempt };
+          });
         } catch {
           currentBackoffMs = 300000; // Backoff ke 5 menit jika error/sibuk
         } finally {
@@ -3288,17 +3301,83 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
     };
   }, [currentStage, activeExam, isLocked, currentUser, showViolationWarningModal]);
 
+  // Helper Tahap 2: Keluar aman ke beranda saat pengawas mereset/menyelesaikan sesi secara realtime
+  const handleRemoteExamReset = (noticeMsg) => {
+    setShowFinishConfirmModal(false);
+    setShowTokenPopup(false);
+    setShowViolationWarningModal(false);
+    setIsLocked(false);
+    setLockReason('');
+    stopContinuousWarningAlarm();
+    setActiveExam(null);
+    setActiveAttempt(null);
+    setCurrentStage('home');
+    storageService.syncWithServer().then((fresh) => reloadData(fresh || null)).catch(() => reloadData());
+    if (noticeMsg) {
+      showNotification(noticeMsg, 'warning');
+    }
+  };
+
+  // Listener Realtime Reset / Perubahan Revisi Attempt saat peserta sedang di layar soal (WS & HTTP Polling)
+  useEffect(() => {
+    if (currentStage !== 'exam' || !activeExam || !currentUser?.id) return;
+
+    const currentRevision = activeAttempt?.attempt_revision || 1;
+    const inspectAttempt = (candidate) => {
+      if (!candidate) return;
+      if (candidate.student_id !== currentUser.id || candidate.exam_session_id !== activeExam.id) return;
+      if (candidate.status === 'RESET_BY_PROCTOR' || (candidate.attempt_revision && candidate.attempt_revision > currentRevision)) {
+        handleRemoteExamReset('Pekerjaan ujian Anda telah direset oleh Pengawas. Silakan mulai ulang dari beranda.');
+      } else if (candidate.status === 'COMPLETED') {
+        handleRemoteExamReset('Sesi ujian Anda telah ditandai selesai oleh Pengawas.');
+      }
+    };
+
+    const unsubscribe = subscribeSync((event, data) => {
+      if (event === 'work_reset' || event === 'attempt_updated' || event === 'attempt_completed') {
+        if (Array.isArray(data?.attempts)) {
+          const found = data.attempts.find((a) => a.student_id === currentUser.id && a.exam_session_id === activeExam.id);
+          if (!found) {
+            handleRemoteExamReset('Sesi pengerjaan Anda telah direset oleh Pengawas.');
+          } else {
+            inspectAttempt(found);
+          }
+        } else if (data?.attempt) {
+          inspectAttempt(data.attempt);
+        }
+      } else if (event === 'attempt_removed') {
+        if (data?.studentId === currentUser.id && data?.examSessionId === activeExam.id) {
+          handleRemoteExamReset('Sesi pengerjaan Anda telah direset ke Belum Masuk oleh Pengawas.');
+        }
+      } else if (event === 'bulk_attempt_updated') {
+        dbService.getAttemptFresh(currentUser.id, activeExam.id).then((freshAtt) => {
+          if (!freshAtt) handleRemoteExamReset('Sesi pengerjaan Anda telah direset oleh Pengawas.');
+          else inspectAttempt(freshAtt);
+        }).catch(() => { });
+      }
+    });
+
+    return () => unsubscribe();
+  }, [currentStage, activeExam, activeAttempt?.attempt_revision, currentUser?.id]);
+
   // 7. Exam Timer Countdown, Time Spent Tracker & Heartbeat Sinyal Peserta Aktif
   useEffect(() => {
     if (currentStage !== 'exam' || !activeExam || isLocked) return;
+
+    const sessionRevision = activeAttempt?.attempt_revision || 1;
 
     // Sinyal heartbeat langsung saat pertama masuk pengerjaan
     storageService.sendExamHeartbeat(
       currentUser.id,
       activeExam.id,
       activeAttempt?.time_spent_seconds || 0,
-      pingMs
-    );
+      pingMs,
+      sessionRevision
+    ).then((resp) => {
+      if (resp && resp.stale) {
+        handleRemoteExamReset(resp.message || 'Sesi ujian telah direset oleh Pengawas.');
+      }
+    }).catch(() => { });
 
     let secondsPassed = 0;
     const timer = setInterval(() => {
@@ -3313,12 +3392,22 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
         return prev - 1;
       });
 
-      // Update time spent lokal & kirim heartbeat sinyal setiap 3 detik
+      // Update time spent lokal & kirim heartbeat sinyal setiap 3 detik dengan attempt_revision
       setActiveAttempt((prevAtt) => {
         if (!prevAtt) return prevAtt;
         const newTimeSpent = (prevAtt.time_spent_seconds || 0) + 1;
         if (secondsPassed % 3 === 0) {
-          storageService.sendExamHeartbeat(currentUser.id, activeExam.id, newTimeSpent, pingMs);
+          storageService.sendExamHeartbeat(
+            currentUser.id,
+            activeExam.id,
+            newTimeSpent,
+            pingMs,
+            prevAtt.attempt_revision || sessionRevision
+          ).then((resp) => {
+            if (resp && resp.stale) {
+              handleRemoteExamReset(resp.message || 'Sesi ujian telah direset oleh Pengawas.');
+            }
+          }).catch(() => { });
         }
         return { ...prevAtt, time_spent_seconds: newTimeSpent };
       });
@@ -3392,67 +3481,69 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
     };
   }, [currentStage, isLocked, activeExam, currentUser]);
 
-  // 9. Tombol Selesaikan Ujian (Otomatis Kembali ke Beranda Tanpa Keluar Fullscreen & Auto Cek)
+  // 9. Tombol Selesaikan Ujian (Transaksi Atomik COMPLETED + HADIR di Server, Idempotent, Tunggu Konfirmasi Sebelum Tutup)
   const handleFinishExam = async (isAutoTimeOut = false) => {
-    if (!activeExam) return;
+    if (!activeExam || isFinishingExam) return;
 
-    // Simpan status COMPLETED ke database lokal & antrean sinkronisasi
-    storageService.saveAttempt({
-      exam_session_id: activeExam.id,
-      student_id: currentUser.id,
-      student_name: currentUser.nama,
-      student_nisn: currentUser.nisn,
-      student_kelas: currentUser.kelas,
-      exam_title: activeExam.title,
-      status: 'COMPLETED',
-      completed_at: new Date().toISOString(),
-    });
-
-    // Catat kehadiran otomatis ke sistem presensi (Peserta yang menyelesaikan ujian dinyatakan HADIR)
+    setIsFinishingExam(true);
     try {
-      storageService.updateStudentAttendance(
-        activeExam.id,
-        currentUser.id,
-        { status: 'HADIR' },
-        'Sistem Peserta'
-      );
-    } catch { }
+      const res = await storageService.finishExamAttempt(currentUser.id, activeExam.id, {
+        attemptRevision: activeAttempt?.attempt_revision || 1,
+        timeSpentSeconds: activeAttempt?.time_spent_seconds || 0,
+      });
 
-    // PENTING: TETAP PERTAHANKAN MODE FULLSCREEN (Jangan keluar fullscreen)
-    try {
-      if (!document.fullscreenElement && document.documentElement.requestFullscreen) {
-        await document.documentElement.requestFullscreen().catch(() => { });
+      if (!res || !res.success) {
+        if (res?.stale) {
+          handleRemoteExamReset(res.message || 'Sesi ujian sudah direset oleh Pengawas.');
+          return;
+        }
+        showNotification(
+          res?.message || 'Gagal menyimpan status selesai & presensi ke server. Periksa koneksi lalu coba klik Selesai lagi.',
+          'error'
+        );
+        return;
       }
-    } catch { }
 
-    // Pastikan status kelayakan sistem tetap valid agar peserta langsung masuk ke Beranda Portal
-    try {
-      sessionStorage.setItem(`examguard_preflight_passed_${currentUser.id}`, 'true');
-      localStorage.setItem(`examguard_preflight_passed_${currentUser.id}`, 'true');
-    } catch { }
-    setHasPassedOnce(true);
+      // PENTING: TETAP PERTAHANKAN MODE FULLSCREEN (Jangan keluar fullscreen)
+      try {
+        if (!document.fullscreenElement && document.documentElement.requestFullscreen) {
+          await document.documentElement.requestFullscreen().catch(() => { });
+        }
+      } catch { }
 
-    // Tutup seluruh popover/modal konfirmasi ujian
-    setShowFinishConfirmModal(false);
-    setActiveExam(null);
-    setActiveAttempt(null);
-    setShowTokenPopup(false);
-    setShowViolationWarningModal(false);
-    stopContinuousWarningAlarm();
+      // Pastikan status kelayakan sistem tetap valid agar peserta langsung masuk ke Beranda Portal
+      try {
+        sessionStorage.setItem(`examguard_preflight_passed_${currentUser.id}`, 'true');
+        localStorage.setItem(`examguard_preflight_passed_${currentUser.id}`, 'true');
+      } catch { }
+      setHasPassedOnce(true);
 
-    // Langsung otomatis kembali ke Beranda Portal Peserta dalam mode fullscreen
-    setCurrentStage('home');
+      // Tutup seluruh popover/modal konfirmasi ujian setelah server mengonfirmasi transaksi
+      setShowFinishConfirmModal(false);
+      setActiveExam(null);
+      setActiveAttempt(null);
+      setShowTokenPopup(false);
+      setShowViolationWarningModal(false);
+      stopContinuousWarningAlarm();
 
-    // Lakukan auto-pengecekan otomatis (sinkronisasi data server SQLite & reload data beranda)
-    try {
-      await storageService.syncWithServer();
-    } catch { }
-    reloadData();
+      // Langsung otomatis kembali ke Beranda Portal Peserta dalam mode fullscreen
+      setCurrentStage('home');
 
-    if (isAutoTimeOut) {
-      showNotification('Waktu pengerjaan telah habis! Sesi ujian Anda telah otomatis diselesaikan dan jawaban tersimpan.', 'warning');
-    } else {
-      showNotification('Ujian berhasil diselesaikan! Anda langsung diarahkan kembali ke beranda portal peserta dalam mode layar penuh.', 'success');
+      // Sinkronkan data otoritatif terbaru dari server
+      try {
+        const fresh = await storageService.syncWithServer();
+        reloadData(fresh || null);
+      } catch {
+        reloadData();
+      }
+
+      if (isAutoTimeOut) {
+        showNotification('Waktu pengerjaan telah habis! Sesi ujian Anda telah diselesaikan dan kehadiran tercatat HADIR.', 'warning');
+      } else {
+        showNotification('Ujian berhasil diselesaikan dan presensi tercatat HADIR! Anda diarahkan kembali ke beranda portal peserta.', 'success');
+      }
+    } finally {
+      setIsFinishingExam(false);
     }
   };
 
@@ -5387,6 +5478,18 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
                   const attempt = attempts.find(
                     (a) => a.student_id === currentUser.id && a.exam_session_id === exam.id
                   );
+                  const attRecord = attendance.find(
+                    (r) => r.student_id === currentUser.id && r.exam_session_id === exam.id
+                  );
+                  const attendanceBadge = (() => {
+                    const st = String(attRecord?.status || '').toUpperCase();
+                    if (st === 'HADIR') return { code: 'H', label: 'Hadir', cls: 'bg-emerald-50 text-emerald-700 border-emerald-200' };
+                    if (st === 'SAKIT') return { code: 'S', label: 'Sakit', cls: 'bg-amber-50 text-amber-700 border-amber-200' };
+                    if (st === 'IZIN') return { code: 'I', label: 'Izin', cls: 'bg-sky-50 text-sky-700 border-sky-200' };
+                    if (st === 'ALPHA') return { code: 'A', label: 'Alpha', cls: 'bg-rose-50 text-rose-700 border-rose-200' };
+                    if (st === 'DISPENSASI') return { code: 'I', label: 'Dispensasi', cls: 'bg-indigo-50 text-indigo-700 border-indigo-200' };
+                    return { code: '-', label: 'Belum Presensi', cls: 'bg-zinc-100 text-zinc-500 border-zinc-200' };
+                  })();
                   const isReset = attempt && attempt.status === 'RESET_BY_PROCTOR';
                   const isLockedAttempt = attempt && attempt.status === 'LOCKED';
                   const timingStatus = getExamTimingStatus(exam, attempt, currentTime);
@@ -5415,6 +5518,13 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
                                 <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse"></span>
                               )}
                               {timingStatus.label}
+                            </span>
+                            <span
+                              className={`text-[10px] font-semibold px-2 py-0.5 rounded border inline-flex items-center gap-1 ${attendanceBadge.cls}`}
+                              title={`Status Presensi: ${attendanceBadge.label}`}
+                            >
+                              <span className="font-mono font-bold">{attendanceBadge.code}</span>
+                              <span>&bull; {attendanceBadge.label}</span>
                             </span>
                             {appModeConfig?.app_mode === 'simulation' && Number(exam.grade_level ?? 0) !== Number(currentUser?.tingkat ?? 0) && Number(exam.grade_level ?? 0) !== 0 && (
                               <span className="text-[10px] font-semibold px-2 py-0.5 rounded bg-amber-50 text-amber-700 border border-amber-200">
@@ -6970,11 +7080,12 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
               </button>
               <button
                 type="button"
+                disabled={isFinishingExam}
                 onClick={() => handleFinishExam(false)}
-                className="flex-1 py-2.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold shadow-xs cursor-pointer active:scale-[0.98] inline-flex items-center justify-center gap-1.5"
+                className="flex-1 py-2.5 rounded-xl bg-rose-600 hover:bg-rose-700 disabled:bg-rose-400 text-white text-xs font-bold shadow-xs cursor-pointer disabled:cursor-not-allowed active:scale-[0.98] inline-flex items-center justify-center gap-1.5"
               >
                 <LogOut className="w-4 h-4" />
-                <span>Ya, Selesaikan</span>
+                <span>{isFinishingExam ? 'Menyimpan...' : 'Ya, Selesaikan'}</span>
               </button>
             </div>
           </div>

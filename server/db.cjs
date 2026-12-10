@@ -20,6 +20,7 @@
 
 const path = require('path');
 const fs   = require('fs');
+const { validateParticipants } = require('./participant-validation.cjs');
 
 const DB_PATH = process.env.EXAMGUARD_DB_PATH || path.resolve(__dirname, '..', 'examguard.db');
 
@@ -418,6 +419,17 @@ try {
   rawDb.exec(`ALTER TABLE exam_sessions ADD COLUMN score_status TEXT NOT NULL DEFAULT 'draft';`);
 } catch (_) {}
 
+// Migration Stage 2: attempt_revision & riwayat penyelesaian
+try {
+  rawDb.exec(`ALTER TABLE student_attempts ADD COLUMN attempt_revision INTEGER NOT NULL DEFAULT 1;`);
+} catch (_) {}
+try {
+  rawDb.exec(`ALTER TABLE student_attempts ADD COLUMN completion_count INTEGER NOT NULL DEFAULT 0;`);
+} catch (_) {}
+try {
+  rawDb.exec(`ALTER TABLE student_attempts ADD COLUMN last_completed_at TEXT;`);
+} catch (_) {}
+
 // ─── Seed Data Default ────────────────────────────────────────────────────────
 function seedDefaultData() {
   // Pastikan semua peserta memiliki login_token unik otomatis
@@ -627,6 +639,9 @@ function rowToAttempt(r) {
     updated_at: r.updated_at,
     is_proctor_action: intToBool(r.is_proctor_action),
     is_reset_violations: intToBool(r.is_reset_violations),
+    attempt_revision: Number(r.attempt_revision) || 1,
+    completion_count: Number(r.completion_count) || 0,
+    last_completed_at: r.last_completed_at || null,
   };
 }
 
@@ -1098,6 +1113,9 @@ const dbApi = {
   },
 
   addStudent(data) {
+    const validation = validateParticipants([data], this.getUsers());
+    if (!validation.isValid) return { success: false, message: validation.errors[0].description, ...validation };
+    data = validation.validStudents[0];
     const nisn = safeStr(data.nisn, '').trim();
     if (!nisn) return { success: false, message: 'NISN wajib diisi.' };
 
@@ -1105,11 +1123,14 @@ const dbApi = {
     const dupNisn = db.prepare('SELECT id,nama,kelas FROM users WHERE nisn=?').get(nisn);
     if (dupNisn) return { success: false, field: 'nisn', message: `NISN "${nisn}" sudah terdaftar atas nama "${dupNisn.nama}".` };
 
-    const nomorUjian = safeStr(data.nomor_ujian, nisn).replace(/[^a-zA-Z0-9\-_.\/]/g, '') || nisn;
+    const nomorUjian = safeStr(data.nomor_ujian, '').trim() || nisn;
+    if (!/^[A-Za-z0-9@./-]+$/.test(nomorUjian)) return { success: false, field: 'nomor_ujian', message: 'Format No Ujian tidak valid.' };
+    if (db.prepare('SELECT id FROM users WHERE LOWER(username)=LOWER(?) OR LOWER(nisn)=LOWER(?) OR LOWER(nomor_ujian)=LOWER(?)').get(nomorUjian, nomorUjian, nisn)) return { success: false, message: 'Identitas login sudah digunakan.' };
     const dupNoUjian = db.prepare('SELECT id,nama FROM users WHERE nomor_ujian=?').get(nomorUjian);
     if (dupNoUjian) return { success: false, field: 'nomor_ujian', message: `Nomor Ujian "${nomorUjian}" sudah digunakan.` };
 
     const rawNis = safeStr(data.nis, '').trim();
+    if (!rawNis || rawNis === '-') return { success: false, field: 'nis', message: 'NIS wajib diisi untuk password default.' };
     if (rawNis && rawNis !== '-') {
       const dupNis = db.prepare("SELECT id,nama FROM users WHERE nis=? AND nis!='' AND nis!='-'").get(rawNis);
       if (dupNis) return { success: false, field: 'nis', message: `NIS "${rawNis}" sudah terdaftar atas nama "${dupNis.nama}".` };
@@ -1120,8 +1141,8 @@ const dbApi = {
 
     const newStudent = {
       id: generateUUID(),
-      username: nisn,
-      password: rawNis || nisn,
+      username: nomorUjian,
+      password: rawNis,
       nama: safeStr(data.nama, `Siswa ${nisn}`).trim(),
       email: safeStr(data.email, `${nisn}@student.sch.id`).toLowerCase().trim(),
       role: 'student',
@@ -1148,7 +1169,10 @@ const dbApi = {
 
   updateStudent(id, data) {
     const user = this.getUserById(id);
-    if (!user) return { success: false, message: 'Peserta tidak ditemukan.' };
+    if (!user || user.role !== 'student') return { success: false, message: 'Peserta tidak ditemukan.' };
+    const validation = validateParticipants([{ ...user, ...data }], this.getUsers().filter(other => other.id !== id));
+    if (!validation.isValid) return { success: false, message: validation.errors[0].description, ...validation };
+    data = { ...data, ...validation.validStudents[0] };
 
     const nisn = safeStr(data.nisn, user.nisn).trim();
     if (nisn !== user.nisn) {
@@ -1162,13 +1186,17 @@ const dbApi = {
     // Jika email diubah, putus link SSO
     const newEmail = safeStr(data.email, user.email).toLowerCase().trim();
     const emailChanged = newEmail !== user.email;
+    const resolvedPassword = (typeof data.password === 'string' && data.password.trim() !== '')
+      ? data.password.trim()
+      : user.password;
 
     this.saveUser({
       ...user,
       ...data,
       id,
       nisn,
-      username: nisn, // username selalu = nisn
+      password: resolvedPassword,
+      username: safeStr(data.nomor_ujian, user.nomor_ujian).trim() || nisn,
       is_active: isActive,
       is_verified: isVerified,
       email: newEmail,
@@ -1229,12 +1257,67 @@ const dbApi = {
   resetStudentSSO(studentId) {
     const user = this.getUserById(studentId);
     if (!user) throw new Error('Data peserta tidak ditemukan.');
+    // Pertahankan email profil peserta; hanya putus tautan Google SSO
     if (!user.password) {
-      this.saveUser({ id: studentId, email: '', google_linked: false, google_id: null, google_email: null, google_linked_at: null, password: safeStr(user.nis || user.nisn, '').trim() });
+      this.saveUser({ id: studentId, google_linked: false, google_id: null, google_email: null, google_linked_at: null, password: safeStr(user.nis || user.nisn, '').trim() });
     } else {
-      this.saveUser({ id: studentId, email: '', google_linked: false, google_id: null, google_email: null, google_linked_at: null });
+      this.saveUser({ id: studentId, google_linked: false, google_id: null, google_email: null, google_linked_at: null });
     }
     return this.getUserById(studentId);
+  },
+
+  bulkUsersAction(action, userIds = []) {
+    const validActions = ['delete', 'activate', 'deactivate', 'reset-password', 'reset-sso'];
+    if (!validActions.includes(action)) {
+      return { success: false, message: `Aksi massal tidak dikenal: ${action}` };
+    }
+    const uniqueIds = [...new Set((Array.isArray(userIds) ? userIds : []).map(id => String(id || '').trim()).filter(Boolean))];
+    if (uniqueIds.length === 0) {
+      return { success: false, message: 'Tidak ada peserta yang dipilih.' };
+    }
+
+    const tx = db.transaction((ids) => {
+      const affected = [];
+      const skipped = [];
+      for (const id of ids) {
+        const user = this.getUserById(id);
+        if (!user || user.role !== 'student') {
+          skipped.push({ id, reason: 'Bukan akun peserta atau tidak ditemukan.' });
+          continue;
+        }
+        if (action === 'delete') {
+          this.deleteUser(id);
+          affected.push(id);
+        } else if (action === 'activate') {
+          if (!user.is_verified) {
+            skipped.push({ id, nama: user.nama, reason: 'Peserta belum terverifikasi.' });
+            continue;
+          }
+          this.saveUser({ ...user, is_active: true });
+          affected.push(id);
+        } else if (action === 'deactivate') {
+          this.saveUser({ ...user, is_active: false });
+          affected.push(id);
+        } else if (action === 'reset-password') {
+          this.resetStudentPassword(id);
+          affected.push(id);
+        } else if (action === 'reset-sso') {
+          this.resetStudentSSO(id);
+          affected.push(id);
+        }
+      }
+      return { affected, skipped };
+    });
+
+    const { affected, skipped } = tx(uniqueIds);
+    return {
+      success: true,
+      action,
+      count: affected.length,
+      affectedIds: affected,
+      skipped,
+      users: this.getUsers(),
+    };
   },
 
   resetStudentLoginToken(studentId) {
@@ -1279,59 +1362,22 @@ const dbApi = {
 
   // Validasi import massal
   validateImportStudents(list) {
-    const existing = this.getStudents();
-    const errors = [];
-    const valid  = [];
-    const seenNisn     = new Map();
-    const seenNoUjian  = new Map();
-    const seenNis      = new Map();
-
-    list.forEach((row, idx) => {
-      const rowNum = row.rowNumber || idx + 1;
-      const nama   = safeStr(row.nama, '').trim();
-      const nisn   = safeStr(row.nisn, '').trim();
-      const noUjian = (safeStr(row.nomor_ujian, '').trim() || nisn).replace(/[^a-zA-Z0-9\-_.\/]/g, '') || nisn;
-      const nis    = safeStr(row.nis, '').trim();
-      let rowErr   = false;
-
-      if (!nama) { errors.push({ rowNumber: rowNum, field: 'nama', description: 'Nama wajib diisi.' }); rowErr = true; }
-      if (!nisn) { errors.push({ rowNumber: rowNum, field: 'nisn', description: 'NISN wajib diisi.' }); rowErr = true; }
-
-      if (!rowErr) {
-        const dbNisn = existing.find(u => u.nisn === nisn);
-        if (dbNisn) { errors.push({ rowNumber: rowNum, nama, field:'nisn', description:`NISN "${nisn}" sudah ada di database (${dbNisn.nama}).` }); rowErr=true; }
-        const fileNisn = seenNisn.get(nisn.toLowerCase());
-        if (fileNisn) { errors.push({ rowNumber: rowNum, nama, field:'nisn', description:`NISN "${nisn}" duplikat di baris ${fileNisn.rowNum}.` }); rowErr=true; }
-        const dbNoUjian = existing.find(u => u.nomor_ujian === noUjian);
-        if (dbNoUjian) { errors.push({ rowNumber: rowNum, nama, field:'nomor_ujian', description:`Nomor Ujian "${noUjian}" sudah ada (${dbNoUjian.nama}).` }); rowErr=true; }
-        const fileNoUjian = seenNoUjian.get(noUjian.toLowerCase());
-        if (fileNoUjian) { errors.push({ rowNumber: rowNum, nama, field:'nomor_ujian', description:`Nomor Ujian "${noUjian}" duplikat di baris ${fileNoUjian.rowNum}.` }); rowErr=true; }
-        if (nis && nis !== '-') {
-          const dbNis = existing.find(u => u.nis === nis && nis !== '');
-          if (dbNis) { errors.push({ rowNumber: rowNum, nama, field:'nis', description:`NIS "${nis}" sudah ada (${dbNis.nama}).` }); rowErr=true; }
-          const fileNis = seenNis.get(nis.toLowerCase());
-          if (fileNis) { errors.push({ rowNumber: rowNum, nama, field:'nis', description:`NIS "${nis}" duplikat di baris ${fileNis.rowNum}.` }); rowErr=true; }
-        }
-      }
-
-      if (!rowErr) {
-        seenNisn.set(nisn.toLowerCase(), { rowNum, nama });
-        seenNoUjian.set(noUjian.toLowerCase(), { rowNum, nama });
-        if (nis && nis !== '-') seenNis.set(nis.toLowerCase(), { rowNum, nama });
-        valid.push({ ...row, nisn, nomor_ujian: noUjian });
-      }
-    });
-    return { errors, validStudents: valid };
+    return validateParticipants(list, this.getUsers());
   },
 
   bulkImportStudents(validList) {
     const insert = db.transaction((students) => {
-      const added = [];
-      students.forEach(data => {
-        const r = this.addStudent(data);
-        if (r.success) added.push(r.user);
+      const validation = validateParticipants(students, this.getUsers());
+      if (!validation.isValid) {
+        const error = new Error('Impor dibatalkan: terdapat data tidak valid atau duplikat.');
+        error.validation = validation;
+        throw error;
+      }
+      return validation.validStudents.map(data => {
+        const result = this.addStudent(data);
+        if (!result.success) throw new Error(result.message || 'Gagal menyimpan peserta; seluruh impor dibatalkan.');
+        return result.user;
       });
-      return added;
     });
     return insert(validList);
   },
@@ -1444,6 +1490,21 @@ const dbApi = {
     const isProctorAction = Boolean(data.is_proctor_action || false);
     const isResetViolations = Boolean(data.is_reset_violations || false);
 
+    // Tahap 2: Tolak mutasi non-proktor terhadap sesi yang sudah COMPLETED, RESET_BY_PROCTOR, atau revisi usang
+    if (!isProctorAction && existing) {
+      const expectedRev = Number(existing.attempt_revision) || 1;
+      const clientRev = data.attempt_revision !== undefined && data.attempt_revision !== null
+        ? Number(data.attempt_revision)
+        : null;
+      if (
+        (clientRev !== null && clientRev !== expectedRev) ||
+        existing.status === 'COMPLETED' ||
+        existing.status === 'RESET_BY_PROCTOR'
+      ) {
+        return { stale: true, attempt: existing, message: 'Perubahan ditolak karena sesi ujian telah selesai atau direset oleh pengawas.' };
+      }
+    }
+
     const payload = {
       id: data.id || (existing?.id) || generateUUID(),
       student_id: data.student_id,
@@ -1477,9 +1538,17 @@ const dbApi = {
     return true;
   },
 
-  updateAttemptTime(studentId, examSessionId, timeSpentSeconds) {
+  updateAttemptTime(studentId, examSessionId, timeSpentSeconds, attemptRevision = null) {
     const attempt = this.getAttempt(studentId, examSessionId);
     if (!attempt) return null;
+    const expectedRev = Number(attempt.attempt_revision) || 1;
+    if (
+      (attemptRevision !== null && attemptRevision !== undefined && Number(attemptRevision) !== expectedRev) ||
+      attempt.status === 'COMPLETED' ||
+      attempt.status === 'RESET_BY_PROCTOR'
+    ) {
+      return { stale: true, attempt, message: 'Sesi ujian telah diperbarui atau direset oleh pengawas.' };
+    }
     stmts.updateAttemptTime.run({ id: attempt.id, time_spent_seconds: timeSpentSeconds, updated_at: new Date().toISOString() });
     return this.getAttempt(studentId, examSessionId);
   },
@@ -1489,9 +1558,17 @@ const dbApi = {
     return rowToAttempt(stmts.getAttemptById.get(attemptId));
   },
 
-  updateAttemptHeartbeat(studentId, examSessionId, timeSpentSeconds, latencyMs) {
+  updateAttemptHeartbeat(studentId, examSessionId, timeSpentSeconds, latencyMs, attemptRevision = null) {
     const attempt = this.getAttempt(studentId, examSessionId);
     if (!attempt) return null;
+    const expectedRev = Number(attempt.attempt_revision) || 1;
+    if (
+      (attemptRevision !== null && attemptRevision !== undefined && Number(attemptRevision) !== expectedRev) ||
+      attempt.status === 'COMPLETED' ||
+      attempt.status === 'RESET_BY_PROCTOR'
+    ) {
+      return { stale: true, attempt, message: 'Heartbeat ditolak karena sesi ujian telah selesai atau direset oleh pengawas.' };
+    }
     const now = new Date().toISOString();
     const timeSpent = timeSpentSeconds !== undefined && timeSpentSeconds !== null ? Number(timeSpentSeconds) : attempt.time_spent_seconds;
     const ping = latencyMs !== undefined && latencyMs !== null ? Math.round(Number(latencyMs)) : attempt.ping_latency_ms;
@@ -1504,6 +1581,209 @@ const dbApi = {
       WHERE id = ?
     `).run(timeSpent, ping, now, now, attempt.id);
     return this.getAttempt(studentId, examSessionId);
+  },
+
+  // Tahap 2: Aksi server khusus — Mulai / Lanjut Ujian
+  startExamAttempt(studentId, examSessionId, options = {}) {
+    const student = this.getUserById(studentId);
+    if (!student || student.role !== 'student') {
+      return { success: false, statusCode: 404, message: 'Akun peserta tidak ditemukan.' };
+    }
+    if (!student.is_active) {
+      return { success: false, statusCode: 403, message: 'Akun peserta dinonaktifkan.' };
+    }
+    if (!student.is_verified) {
+      return { success: false, statusCode: 403, message: 'Akun peserta belum diverifikasi panitia.' };
+    }
+
+    const exam = this.getExamSessionById(examSessionId);
+    if (!exam) {
+      return { success: false, statusCode: 404, message: 'Sesi ujian tidak ditemukan.' };
+    }
+    if (!exam.is_active || exam.is_archived) {
+      return { success: false, statusCode: 403, message: 'Sesi ujian tidak aktif atau sudah diarsipkan.' };
+    }
+    if (Number(exam.grade_level) > 0 && Number(student.tingkat) > 0 && Number(exam.grade_level) !== Number(student.tingkat)) {
+      return { success: false, statusCode: 403, message: 'Sesi ujian ini bukan untuk tingkat kelas Anda.' };
+    }
+
+    // Validasi jadwal berdasarkan waktu server (kecuali simulasi/bypass eksplisit)
+    const nowMs = Date.now();
+    if (!options.bypassSchedule) {
+      if (exam.start_time) {
+        const startMs = Date.parse(exam.start_time);
+        if (!Number.isNaN(startMs) && nowMs < startMs) {
+          return { success: false, statusCode: 403, message: 'Ujian belum dimulai sesuai jadwal server.' };
+        }
+      }
+      if (exam.end_time) {
+        const endMs = Date.parse(exam.end_time);
+        if (!Number.isNaN(endMs) && nowMs > endMs) {
+          return { success: false, statusCode: 403, message: 'Waktu pelaksanaan ujian telah berakhir.' };
+        }
+      }
+    }
+
+    // Validasi token mulai jika dikirimkan secara eksplisit
+    if (options.examToken !== undefined && options.examToken !== null && String(options.examToken).trim() !== '' && exam.exam_token) {
+      if (String(options.examToken).trim().toUpperCase() !== String(exam.exam_token).trim().toUpperCase()) {
+        return { success: false, statusCode: 403, message: 'Token mulai ujian tidak sesuai.' };
+      }
+    }
+
+    const now = new Date().toISOString();
+    const existing = this.getAttempt(studentId, examSessionId);
+
+    if (existing) {
+      if (existing.status === 'COMPLETED') {
+        return {
+          success: false,
+          statusCode: 409,
+          attempt: existing,
+          message: 'Ujian sudah selesai dikerjakan. Hubungi pengawas untuk reset jika perlu mengerjakan ulang.',
+        };
+      }
+      if (existing.status === 'LOCKED') {
+        return {
+          success: false,
+          statusCode: 409,
+          attempt: existing,
+          message: 'Sesi ujian sedang terkunci akibat pelanggaran. Hubungi pengawas untuk membuka kunci.',
+        };
+      }
+      if (existing.status === 'RESET_BY_PROCTOR') {
+        db.prepare(`
+          UPDATE student_attempts
+          SET status = 'IN_PROGRESS',
+              violation_count = 0,
+              time_spent_seconds = 0,
+              last_violation_reason = '',
+              started_at = ?,
+              completed_at = NULL,
+              updated_at = ?,
+              is_proctor_action = 0,
+              is_reset_violations = 0,
+              student_name = ?,
+              student_nisn = ?,
+              student_kelas = ?,
+              student_tingkat = ?,
+              exam_title = ?
+          WHERE id = ?
+        `).run(now, now, student.nama, student.nisn, student.kelas, student.tingkat || 0, exam.title, existing.id);
+        return { success: true, statusCode: 200, resumed: false, attempt: this.getAttempt(studentId, examSessionId) };
+      }
+      // Lanjut ujian (IN_PROGRESS / UNLOCKED) — pertahankan started_at siklus aktif
+      db.prepare(`
+        UPDATE student_attempts
+        SET status = 'IN_PROGRESS',
+            updated_at = ?
+        WHERE id = ?
+      `).run(now, existing.id);
+      return { success: true, statusCode: 200, resumed: true, attempt: this.getAttempt(studentId, examSessionId) };
+    }
+
+    const newId = generateUUID();
+    db.prepare(`
+      INSERT INTO student_attempts
+        (id, student_id, student_name, student_nisn, student_kelas, student_tingkat,
+         exam_session_id, exam_title, status, violation_count, time_spent_seconds,
+         last_violation_reason, ping_latency_ms, last_ping_at, started_at, completed_at,
+         reset_at, unlocked_at, updated_at, is_proctor_action, is_reset_violations,
+         attempt_revision, completion_count, last_completed_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'IN_PROGRESS', 0, 0, '', NULL, NULL, ?, NULL, NULL, NULL, ?, 0, 0, 1, 0, NULL)
+    `).run(
+      newId, studentId, student.nama, student.nisn, student.kelas, student.tingkat || 0,
+      examSessionId, exam.title, now, now
+    );
+
+    return { success: true, statusCode: 200, resumed: false, attempt: this.getAttempt(studentId, examSessionId) };
+  },
+
+  // Tahap 2: Aksi server khusus — Selesai Ujian & Presensi HADIR dalam 1 transaksi atomik (idempotent)
+  finishExamAttempt(studentId, examSessionId, options = {}) {
+    const tx = db.transaction(() => {
+      const student = this.getUserById(studentId);
+      if (!student) {
+        return { success: false, statusCode: 404, message: 'Akun peserta tidak ditemukan.' };
+      }
+      const exam = this.getExamSessionById(examSessionId);
+      if (!exam) {
+        return { success: false, statusCode: 404, message: 'Sesi ujian tidak ditemukan.' };
+      }
+
+      const existing = this.getAttempt(studentId, examSessionId);
+      if (!existing) {
+        return { success: false, statusCode: 404, message: 'Data pengerjaan ujian tidak ditemukan.' };
+      }
+
+      const expectedRev = Number(existing.attempt_revision) || 1;
+      const clientRev = options.attemptRevision !== undefined && options.attemptRevision !== null
+        ? Number(options.attemptRevision)
+        : null;
+
+      if (clientRev !== null && clientRev !== expectedRev) {
+        return {
+          success: false,
+          statusCode: 409,
+          stale: true,
+          attempt: existing,
+          message: 'Sesi ujian sudah direset oleh pengawas. Penyelesaian dari sesi lama ditolak.',
+        };
+      }
+
+      if (existing.status === 'RESET_BY_PROCTOR') {
+        return {
+          success: false,
+          statusCode: 409,
+          stale: true,
+          attempt: existing,
+          message: 'Pekerjaan telah direset pengawas sebelum selesai disimpan.',
+        };
+      }
+
+      // Idempotent untuk klik ganda / retry jaringan pada revisi yang sama
+      if (existing.status === 'COMPLETED') {
+        let attRecord = rowToAttendance(stmts.getAttendanceByStudentExam.get(studentId, examSessionId));
+        if (!attRecord) {
+          attRecord = this.updateAttendance(examSessionId, studentId, { status: 'HADIR', keterangan: 'Selesai Ujian' }, 'Sistem Peserta');
+        }
+        return { success: true, statusCode: 200, idempotent: true, attempt: existing, attendance: attRecord };
+      }
+
+      const now = new Date().toISOString();
+      const timeSpent = options.timeSpentSeconds !== undefined && options.timeSpentSeconds !== null
+        ? Math.max(Number(existing.time_spent_seconds) || 0, Number(options.timeSpentSeconds) || 0)
+        : (Number(existing.time_spent_seconds) || 0);
+
+      db.prepare(`
+        UPDATE student_attempts
+        SET status = 'COMPLETED',
+            time_spent_seconds = ?,
+            completed_at = ?,
+            completion_count = COALESCE(completion_count, 0) + 1,
+            last_completed_at = ?,
+            updated_at = ?,
+            is_proctor_action = 0
+        WHERE id = ?
+      `).run(timeSpent, now, now, now, existing.id);
+
+      const attRecord = this.updateAttendance(
+        examSessionId,
+        studentId,
+        { status: 'HADIR', keterangan: 'Selesai Ujian' },
+        'Sistem Peserta'
+      );
+
+      return {
+        success: true,
+        statusCode: 200,
+        idempotent: false,
+        attempt: this.getAttempt(studentId, examSessionId),
+        attendance: attRecord,
+      };
+    });
+
+    return tx();
   },
 
   // Aksi Pengawas: Unlock
@@ -1539,29 +1819,59 @@ const dbApi = {
     return null;
   },
 
-  // Aksi Pengawas: Reset pekerjaan (kerjakan ulang)
+  // Aksi Pengawas: Reset pekerjaan (kerjakan ulang) — naikkan revisi attempt & kosongkan HADIR siklus lama
   proctorResetStudentWork(studentId, examSessionId, examTitle = '') {
-    const now = new Date().toISOString();
-    const student = this.getUserById(studentId);
-    const existing = this.getAttempt(studentId, examSessionId);
-    return this.saveAttempt({
-      ...(existing || {}),
-      student_id: studentId,
-      exam_session_id: examSessionId,
-      exam_title: examTitle || existing?.exam_title || '',
-      student_name: student?.nama || '',
-      student_nisn: student?.nisn || '',
-      student_kelas: student?.kelas || '',
-      student_tingkat: student?.tingkat || 0,
-      status: 'RESET_BY_PROCTOR',
-      violation_count: 0,
-      time_spent_seconds: 0,
-      last_violation_reason: '',
-      completed_at: null,
-      reset_at: now,
-      is_proctor_action: true,
-      is_reset_violations: true,
+    const tx = db.transaction(() => {
+      const now = new Date().toISOString();
+      const student = this.getUserById(studentId);
+      const exam = this.getExamSessionById(examSessionId);
+      if (!student || !exam) return null;
+
+      const existing = this.getAttempt(studentId, examSessionId);
+      if (existing) {
+        const nextRevision = (Number(existing.attempt_revision) || 1) + 1;
+        const lastCompleted = existing.last_completed_at || existing.completed_at || null;
+        db.prepare(`
+          UPDATE student_attempts
+          SET status = 'RESET_BY_PROCTOR',
+              violation_count = 0,
+              time_spent_seconds = 0,
+              last_violation_reason = '',
+              completed_at = NULL,
+              reset_at = ?,
+              updated_at = ?,
+              is_proctor_action = 1,
+              is_reset_violations = 1,
+              attempt_revision = ?,
+              last_completed_at = ?,
+              exam_title = ?
+          WHERE id = ?
+        `).run(now, now, nextRevision, lastCompleted, examTitle || existing.exam_title || exam.title, existing.id);
+      } else {
+        const newId = generateUUID();
+        db.prepare(`
+          INSERT INTO student_attempts
+            (id, student_id, student_name, student_nisn, student_kelas, student_tingkat,
+             exam_session_id, exam_title, status, violation_count, time_spent_seconds,
+             last_violation_reason, started_at, completed_at, reset_at, updated_at,
+             is_proctor_action, is_reset_violations, attempt_revision, completion_count, last_completed_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'RESET_BY_PROCTOR', 0, 0, '', ?, NULL, ?, ?, 1, 1, 2, 0, NULL)
+        `).run(
+          newId, studentId, student.nama, student.nisn, student.kelas, student.tingkat || 0,
+          examSessionId, examTitle || exam.title, now, now, now
+        );
+      }
+
+      // Kebijakan Tahap 2: kosongkan presensi HADIR otomatis untuk siklus baru,
+      // pertahankan presensi manual SAKIT/IZIN/ALPHA/DISPENSASI.
+      const existingAtt = stmts.getAttendanceByStudentExam.get(studentId, examSessionId);
+      if (existingAtt && existingAtt.status === 'HADIR') {
+        stmts.deleteAttendanceByStudentExam.run(studentId, examSessionId);
+      }
+
+      return this.getAttempt(studentId, examSessionId);
     });
+    return tx();
   },
 
   // Aksi Pengawas: Set selesai

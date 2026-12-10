@@ -319,7 +319,14 @@ async function _fetch(endpoint, options = {}) {
 
   if (!response.ok) {
     const errorBody = await response.json().catch(() => ({ error: response.statusText }));
-    throw new Error(errorBody.error || `HTTP ${response.status}: ${response.statusText}`);
+    const err = new Error(errorBody.message || errorBody.error || `HTTP ${response.status}: ${response.statusText}`);
+    err.status = response.status;
+    err.data = errorBody;
+    err.details = errorBody;
+    err.errors = Array.isArray(errorBody.errors) ? errorBody.errors : [];
+    err.stale = Boolean(errorBody.stale);
+    err.attempt = errorBody.attempt || null;
+    throw err;
   }
 
   return response.json();
@@ -485,7 +492,22 @@ export const dbService = {
       const idx = _cache.users.findIndex(u => u.id === id);
       if (idx >= 0 && result.user) {
         _cache.users[idx] = result.user;
-        _notify('users', _cache.users);
+        _notifyListeners('user_updated', { user: result.user });
+      }
+    }
+    return result;
+  },
+
+  async bulkUsersAction(action, userIds) {
+    const result = await _fetch('/users/bulk', {
+      method: 'POST',
+      body: JSON.stringify({ action, userIds }),
+    });
+    if (result.success) {
+      _cache.users = Array.isArray(result.users) ? result.users : null;
+      if (action === 'delete') {
+        _cache.attempts = null;
+        _cache.attendance = null;
       }
     }
     return result;
@@ -586,6 +608,51 @@ export const dbService = {
     return _fetch(`/attempts/${encodeURIComponent(studentId)}/${encodeURIComponent(examSessionId)}`);
   },
 
+  async getAttemptFresh(studentId, examSessionId) {
+    const attempt = await _fetch(`/attempts/${encodeURIComponent(studentId)}/${encodeURIComponent(examSessionId)}`);
+    if (attempt && _cache.attempts) {
+      const idx = _cache.attempts.findIndex(a => a.student_id === attempt.student_id && a.exam_session_id === attempt.exam_session_id);
+      if (idx >= 0) _cache.attempts[idx] = attempt;
+      else _cache.attempts.push(attempt);
+    }
+    return attempt;
+  },
+
+  async startExamAttempt(studentId, examSessionId, options = {}) {
+    const result = await _fetch(
+      `/attempts/${encodeURIComponent(studentId)}/${encodeURIComponent(examSessionId)}/start`,
+      { method: 'POST', body: JSON.stringify(options || {}) }
+    );
+    if (result?.attempt && _cache.attempts) {
+      const idx = _cache.attempts.findIndex(a => a.student_id === result.attempt.student_id && a.exam_session_id === result.attempt.exam_session_id);
+      if (idx >= 0) _cache.attempts[idx] = result.attempt;
+      else _cache.attempts.push(result.attempt);
+    }
+    return result;
+  },
+
+  async finishExamAttempt(studentId, examSessionId, options = {}) {
+    const result = await _fetch(
+      `/attempts/${encodeURIComponent(studentId)}/${encodeURIComponent(examSessionId)}/finish`,
+      { method: 'POST', body: JSON.stringify(options || {}) }
+    );
+    if (result?.attempt && _cache.attempts) {
+      const idx = _cache.attempts.findIndex(a => a.student_id === result.attempt.student_id && a.exam_session_id === result.attempt.exam_session_id);
+      if (idx >= 0) _cache.attempts[idx] = result.attempt;
+      else _cache.attempts.push(result.attempt);
+    }
+    if (result?.attendance) {
+      if (_cache.attendance) {
+        const aIdx = _cache.attendance.findIndex(a => a.student_id === result.attendance.student_id && a.exam_session_id === result.attendance.exam_session_id);
+        if (aIdx >= 0) _cache.attendance[aIdx] = result.attendance;
+        else _cache.attendance.push(result.attendance);
+      } else {
+        _cache.attendance = null;
+      }
+    }
+    return result;
+  },
+
   async saveAttempt(data) {
     const result = await _fetch('/attempts', { method: 'POST', body: JSON.stringify(data) });
     if (result && _cache.attempts) {
@@ -596,10 +663,10 @@ export const dbService = {
     return result;
   },
 
-  async updateAttemptTime(studentId, examSessionId, timeSpentSeconds) {
+  async updateAttemptTime(studentId, examSessionId, timeSpentSeconds, attemptRevision = null) {
     return _fetch(
       `/attempts/${encodeURIComponent(studentId)}/${encodeURIComponent(examSessionId)}/update-time`,
-      { method: 'PUT', body: JSON.stringify({ timeSpentSeconds }) }
+      { method: 'PUT', body: JSON.stringify({ timeSpentSeconds, time_spent_seconds: timeSpentSeconds, attemptRevision, attempt_revision: attemptRevision }) }
     );
   },
 
@@ -610,11 +677,27 @@ export const dbService = {
     );
   },
 
-  async sendExamHeartbeat(studentId, examSessionId, timeSpentSeconds, latencyMs) {
-    return _fetch(
-      `/attempts/${encodeURIComponent(studentId)}/${encodeURIComponent(examSessionId)}/heartbeat`,
-      { method: 'PUT', body: JSON.stringify({ timeSpentSeconds, latencyMs }) }
-    ).catch(() => {});
+  async sendExamHeartbeat(studentId, examSessionId, timeSpentSeconds, latencyMs, attemptRevision = null) {
+    try {
+      return await _fetch(
+        `/attempts/${encodeURIComponent(studentId)}/${encodeURIComponent(examSessionId)}/heartbeat`,
+        {
+          method: 'PUT',
+          body: JSON.stringify({
+            timeSpentSeconds,
+            time_spent_seconds: timeSpentSeconds,
+            latencyMs,
+            attemptRevision,
+            attempt_revision: attemptRevision,
+          }),
+        }
+      );
+    } catch (err) {
+      if (err && (err.status === 409 || err.stale)) {
+        return { success: false, stale: true, attempt: err.attempt || null, message: err.message };
+      }
+      return null;
+    }
   },
 
   // Aksi Pengawas

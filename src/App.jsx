@@ -136,12 +136,15 @@ export default function App() {
         history.replaceState(null, '', window.location.pathname);
       } catch {}
     }
-    // Sinkronisasi data institusi terbaru
-    setInstitution(storageService.getInstitution());
+    // Sinkronisasi data otoritatif terbaru untuk akun yang baru masuk
+    storageService.syncWithServer().then(() => {
+      setInstitution(storageService.getInstitution());
+    }).catch(() => {});
   };
 
   const handleLogout = () => {
     serverLogout();
+    storageService.clearCacheOnAuthChange();
     // Keluar dari mode Fullscreen peramban saat logout
     try {
       if (document.fullscreenElement || document.webkitFullscreenElement || document.mozFullScreenElement || document.msFullscreenElement) {
