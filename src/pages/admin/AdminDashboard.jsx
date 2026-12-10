@@ -91,6 +91,7 @@ import {
   Wifi,
   WifiOff,
   Radio,
+  Link2,
   X,
 } from 'lucide-react';
 import { APP_VERSION, APP_RELEASE_NAME } from '../../constants/appVersion';
@@ -606,6 +607,28 @@ export default function AdminDashboard({ currentUser, onLogout }) {
       message,
       confirmText,
       cancelText,
+      variant,
+      icon,
+      onConfirm: () => {
+        if (onConfirm) onConfirm();
+      },
+    });
+  };
+
+  const openAlert = ({
+    title = 'Pemberitahuan',
+    message = '',
+    confirmText = 'Mengerti',
+    variant = 'info',
+    icon = null,
+    onConfirm,
+  }) => {
+    setConfirmDialog({
+      isOpen: true,
+      title,
+      message,
+      confirmText,
+      cancelText: null,
       variant,
       icon,
       onConfirm: () => {
