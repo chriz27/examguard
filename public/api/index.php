@@ -2598,6 +2598,96 @@ try {
         ];
     };
 
+    // ── /admin/db-browser/* (Tahap 6: Penjelajah Database Baca-Saja Khusus Admin) ──
+    if (($endpoint === 'admin/db-browser/tables' || $endpoint === 'admin/db-browser/rows') && $method === 'GET') {
+        if ($callerRole !== 'admin') {
+            sendJson(['error' => 'Akses Ditolak: Penjelajah database baca-saja hanya untuk Super Admin.'], 403);
+        }
+        $whitelistMeta = [
+            ['name' => 'institution', 'label' => 'Instansi & Pengaturan'],
+            ['name' => 'users', 'label' => 'Pengguna & Peserta'],
+            ['name' => 'exam_sessions', 'label' => 'Bank Soal & Sesi Ujian'],
+            ['name' => 'student_attempts', 'label' => 'Pengerjaan Ujian'],
+            ['name' => 'exam_attendance', 'label' => 'Presensi Ujian'],
+            ['name' => 'exam_scores', 'label' => 'Rekap Nilai'],
+            ['name' => 'user_presence', 'label' => 'Presence Online'],
+            ['name' => 'berita_acara_config', 'label' => 'Konfigurasi Berita Acara'],
+            ['name' => 'app_mode_config', 'label' => 'Mode Aplikasi'],
+            ['name' => 'system_error_logs', 'label' => 'Log Error Sistem'],
+        ];
+        $allowedNames = array_column($whitelistMeta, 'name');
+
+        if ($endpoint === 'admin/db-browser/tables') {
+            $out = [];
+            foreach ($whitelistMeta as $t) {
+                $cnt = 0;
+                try {
+                    $r = $pdo->query('SELECT COUNT(*) AS cnt FROM "' . $t['name'] . '"')->fetch();
+                    $cnt = (int)($r['cnt'] ?? 0);
+                } catch (Throwable $e) {
+                    $cnt = 0;
+                }
+                $out[] = ['name' => $t['name'], 'label' => $t['label'], 'count' => $cnt];
+            }
+            sendJson(['success' => true, 'tables' => $out]);
+        }
+
+        $cleanTable = trim((string)($_GET['table'] ?? ''));
+        if (!in_array($cleanTable, $allowedNames, true)) {
+            sendJson(['success' => false, 'message' => "Tabel \"$cleanTable\" tidak diizinkan pada penjelajah database baca-saja."], 400);
+        }
+        $safeLimit = min(100, max(1, (int)($_GET['limit'] ?? 25)));
+        $safePage = max(1, (int)($_GET['page'] ?? 1));
+        $totalRow = $pdo->query('SELECT COUNT(*) AS cnt FROM "' . $cleanTable . '"')->fetch();
+        $total = (int)($totalRow['cnt'] ?? 0);
+        $totalPages = max(1, (int)ceil($total / $safeLimit));
+        $clampedPage = min($safePage, $totalPages);
+        $offset = ($clampedPage - 1) * $safeLimit;
+
+        $colInfos = $pdo->query('PRAGMA table_info("' . $cleanTable . '")')->fetchAll();
+        $columns = array_map(function ($c) { return $c['name']; }, $colInfos);
+        $st = $pdo->prepare('SELECT * FROM "' . $cleanTable . '" LIMIT ? OFFSET ?');
+        $st->bindValue(1, $safeLimit, PDO::PARAM_INT);
+        $st->bindValue(2, $offset, PDO::PARAM_INT);
+        $st->execute();
+        $rawRows = $st->fetchAll();
+
+        $sensitiveFields = [
+            'password', 'google_client_secret', 'recaptcha_secret_key',
+            'ngrok_authtoken', 'cloudflare_tunnel_token', 'google_sheets_api_key',
+            'login_token', 'token_hash', 'signature', 'google_id',
+            'exam_token', 'finish_token',
+        ];
+        $maskedRows = [];
+        foreach ($rawRows as $row) {
+            $item = [];
+            foreach ($columns as $col) {
+                $val = $row[$col] ?? null;
+                if (in_array($col, $sensitiveFields, true)) {
+                    $item[$col] = ($val !== null && trim((string)$val) !== '') ? '••••••••' : '';
+                } elseif (is_string($val) && strlen($val) > 240) {
+                    $item[$col] = substr($val, 0, 240) . '…';
+                } else {
+                    $item[$col] = $val;
+                }
+            }
+            $maskedRows[] = $item;
+        }
+        sendJson([
+            'success' => true,
+            'table' => $cleanTable,
+            'columns' => $columns,
+            'rows' => $maskedRows,
+            'pagination' => [
+                'page' => $clampedPage,
+                'limit' => $safeLimit,
+                'total' => $total,
+                'totalPages' => $totalPages,
+            ],
+            'maskedFields' => array_values(array_intersect($sensitiveFields, $columns)),
+        ]);
+    }
+
     if ($endpoint === 'presence' && $method === 'GET') {
         sendJson($buildPresenceSummary());
     }

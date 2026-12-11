@@ -639,6 +639,25 @@ function examGuardSQLitePlugin() {
         }
       }
 
+      // ── /api/db/admin/db-browser/* (Tahap 6: Penjelajah Database Baca-Saja Khusus Admin) ──
+      if (url.startsWith('/api/db/admin/db-browser/') && method === 'GET') {
+        if (callerRole === 'proctor' || (callerRole !== null && callerRole !== 'admin')) {
+          return sendJson(res, 403, { error: 'Akses Ditolak: Penjelajah database baca-saja hanya untuk Super Admin.' });
+        }
+        const parsedUrl = new URL(url, 'http://localhost');
+        if (parsedUrl.pathname === '/api/db/admin/db-browser/tables') {
+          return sendJson(res, 200, { success: true, tables: dbApi.getAdminDbBrowserTables() });
+        }
+        if (parsedUrl.pathname === '/api/db/admin/db-browser/rows') {
+          const result = dbApi.getAdminDbBrowserRows({
+            table: parsedUrl.searchParams.get('table') || '',
+            page: Number(parsedUrl.searchParams.get('page') || 1),
+            limit: Number(parsedUrl.searchParams.get('limit') || 25),
+          });
+          return sendJson(res, result.statusCode || (result.success ? 200 : 400), result);
+        }
+      }
+
       // ── /api/db/bypass-pin (v1.4 PIN Akses Khusus Proktor) ────────────────
       if (url.startsWith('/api/db/bypass-pin') && !url.startsWith('/api/db/bypass-pin/validate')) {
         if (method === 'GET') {

@@ -610,6 +610,25 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, validation.success ? 200 : 400, validation);
       }
 
+      // Admin Read-Only DB Browser (Tahap 6)
+      if (pathname.startsWith('/api/db/admin/db-browser/') && method === 'GET') {
+        if (callerRole === 'proctor' || (callerRole !== null && callerRole !== 'admin')) {
+          return sendJson(res, 403, { error: 'Akses Ditolak: Penjelajah database baca-saja hanya untuk Super Admin.' });
+        }
+        const parsedUrl = new URL(req.url, 'http://localhost');
+        if (pathname === '/api/db/admin/db-browser/tables') {
+          return sendJson(res, 200, { success: true, tables: dbApi.getAdminDbBrowserTables() });
+        }
+        if (pathname === '/api/db/admin/db-browser/rows') {
+          const result = dbApi.getAdminDbBrowserRows({
+            table: parsedUrl.searchParams.get('table') || '',
+            page: Number(parsedUrl.searchParams.get('page') || 1),
+            limit: Number(parsedUrl.searchParams.get('limit') || 25),
+          });
+          return sendJson(res, result.statusCode || (result.success ? 200 : 400), result);
+        }
+      }
+
       // Exam Scores (v1.4)
       if (pathname.startsWith('/api/db/scores')) {
         if (pathname.startsWith('/api/db/scores/student/')) {

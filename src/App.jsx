@@ -2,6 +2,7 @@ import React, { useState, useEffect, Suspense, lazy, Component } from 'react';
 import { serverLogout } from './utils/auth';
 import { sendPresenceLogout } from './utils/presenceClient';
 import { storageService, subscribeSync } from './services/storageService';
+import { APP_NAME, APP_VERSION } from './constants/appVersion';
 import LoginPortal from './pages/auth/LoginPortal';
 import BroadcastRibbon from './components/common/BroadcastRibbon';
 
@@ -128,6 +129,12 @@ export default function App() {
       window.removeEventListener('storage', handleStorageChange);
     };
   }, []);
+
+  // Sinkronkan judul tab browser (document.title) secara dinamis mengikuti APP_VERSION & nama instansi
+  useEffect(() => {
+    const instName = institution?.name ? ` • ${institution.name}` : '';
+    document.title = `${APP_NAME} ${APP_VERSION} - Sistem Pengawas Ujian Google Form${instName}`;
+  }, [institution?.name]);
 
   const handleLoginSuccess = (user) => {
     setCurrentUser(user);

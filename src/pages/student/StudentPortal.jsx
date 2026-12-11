@@ -627,6 +627,14 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
   // Ref state stabilitas GPS multi-sampel & hysteresis (Tahap 5)
   const gpsStabilityRef = useRef(createGpsStabilityState({ maxRadiusMeters: institution?.max_radius_meters || 200 }));
 
+  // Batas pelanggaran efektif mengikuti konfigurasi browser_permissions.max_violations (0 = Mode Bebas / Unlimited)
+  const effectiveMaxViolations = (() => {
+    const raw = institution?.browser_permissions?.max_violations ?? institution?.max_violations;
+    if (raw === 0 || raw === '0') return 0;
+    const parsed = Number(raw);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : 3;
+  })();
+
   useEffect(() => {
     const targetRadius = Math.max(20, Number(institution?.max_radius_meters) || 200);
     if (gpsStabilityRef.current.maxRadiusMeters !== targetRadius) {
@@ -2932,8 +2940,6 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
   useEffect(() => {
     if (currentStage !== 'exam' || !activeExam || isLocked) return;
 
-    const MAX_VIOLATIONS = 3;
-
     const handleViolation = (reason) => {
       // Abaikan jika masih dalam masa inisialisasi awal 5 detik masuk ujian
       if (Date.now() - examEnterTimestampRef.current < 5000) return;
@@ -2958,8 +2964,8 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
       const currentAttempt = storageService.getAttempt(currentUser.id, activeExam.id);
       const newViolationCount = (currentAttempt?.violation_count || 0) + 1;
 
-      const maxLimit = Number(institution?.max_violations || 3);
-      if (newViolationCount < maxLimit) {
+      const maxLimit = effectiveMaxViolations;
+      if (maxLimit === 0 || newViolationCount < maxLimit) {
         // Masih dalam batas toleransi (Pelanggaran ke-1 & ke-2): Tampilkan dialog peringatan & Bunyikan Alarm Keras Berulang
         startContinuousWarningAlarm();
 
@@ -5076,7 +5082,7 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
         <footer className="w-full max-w-lg py-4 text-center">
           <button
             onClick={handleConfirmLogout}
-            className="text-xs text-zinc-500 hover:text-rose-600 font-medium inline-flex items-center gap-1.5 transition-colors cursor-pointer"
+            className="text-xs px-3.5 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-semibold inline-flex items-center gap-1.5 shadow-2xs transition-colors cursor-pointer"
           >
             <LogOut className="w-3.5 h-3.5" />
             <span>Keluar Akun Peserta</span>
@@ -5237,11 +5243,11 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
               </span>
             </div>
 
-            {/* Tombol Keluar (Ikon ringkas di HP, teks di layar lebih besar) */}
+            {/* Tombol Keluar (Merah) */}
             <button
               onClick={handleConfirmLogout}
               title="Keluar dari Akun"
-              className="inline-flex items-center gap-1.5 p-1.5 sm:px-3 sm:py-1.5 rounded-lg border border-zinc-200 text-xs font-medium text-zinc-600 hover:text-rose-600 hover:bg-rose-50 transition-all cursor-pointer shrink-0"
+              className="inline-flex items-center gap-1.5 p-1.5 sm:px-3 sm:py-1.5 rounded-lg border border-rose-600 bg-rose-600 hover:bg-rose-700 text-xs font-semibold text-white shadow-2xs transition-all cursor-pointer shrink-0"
             >
               <LogOut className="w-4 h-4" />
               <span className="hidden sm:inline">Keluar</span>
@@ -5281,42 +5287,15 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
                 <button
                   type="button"
                   onClick={() => {
-                    setOldPasswordInput('');
-                    setNewPasswordInput('');
-                    setConfirmPasswordInput('');
-                    setChangePasswordError('');
-                    setChangePasswordSuccess('');
-                    setShowChangePasswordModal(true);
-                  }}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white hover:bg-zinc-50 text-zinc-700 border border-zinc-200 text-xs font-semibold cursor-pointer transition-colors shadow-2xs"
-                  title="Ubah kata sandi akun login Anda"
-                >
-                  <KeyRound className="w-3.5 h-3.5 text-zinc-500" />
-                  <span>Ubah Password</span>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={async () => {
-                    setLoadingScores(true);
-                    setShowScoresModal(true);
-                    try {
-                      const res = await dbService.getStudentApprovedScores(currentUser.id);
-                      if (Array.isArray(res)) {
-                        setStudentApprovedScores(res);
-                      } else if (res && Array.isArray(res.scores)) {
-                        setStudentApprovedScores(res.scores);
-                      } else {
-                        setStudentApprovedScores([]);
-                      }
-                    } catch {
-                      setStudentApprovedScores([]);
-                    } finally {
-                      setLoadingScores(false);
-                    }
+                    openAlert({
+                      title: 'Lihat Nilai — Coming Soon',
+                      message: 'Fitur Lihat Nilai peserta sedang dalam tahap pengembangan (Coming Soon) dan akan segera tersedia pada pembaruan berikutnya.',
+                      variant: 'info',
+                      icon: Award,
+                    });
                   }}
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-blue-50 hover:bg-blue-100 text-blue-700 border border-blue-200 text-xs font-semibold cursor-pointer transition-colors shadow-2xs"
-                  title="Lihat daftar nilai ujian resmi yang sudah dipublikasikan"
+                  title="Lihat Nilai (Coming Soon)"
                 >
                   <Award className="w-3.5 h-3.5 text-blue-600" />
                   <span>Lihat Nilai</span>
@@ -5469,6 +5448,26 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
                 </div>
               );
             })()}
+
+            {/* Tombol Ubah Password di bawah tabel identitas dalam card yang sama */}
+            <div className="pt-3 border-t border-zinc-100 flex justify-end">
+              <button
+                type="button"
+                onClick={() => {
+                  setOldPasswordInput('');
+                  setNewPasswordInput('');
+                  setConfirmPasswordInput('');
+                  setChangePasswordError('');
+                  setChangePasswordSuccess('');
+                  setShowChangePasswordModal(true);
+                }}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-zinc-50 hover:bg-zinc-100 text-zinc-800 border border-zinc-200 text-xs font-semibold cursor-pointer transition-colors shadow-2xs"
+                title="Ubah kata sandi akun login Anda"
+              >
+                <KeyRound className="w-3.5 h-3.5 text-zinc-600" />
+                <span>Ubah Password</span>
+              </button>
+            </div>
           </div>
 
           {/* Card 2: Sesi Ujian yang Wajib Dikerjakan (Dengan Tombol Segarkan Soal) */}
@@ -5719,9 +5718,8 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
           </div>
         </main>
 
-        <footer className="border-t border-zinc-200/80 bg-white py-4 px-6 text-center text-xs text-zinc-400">
-          ExamGuard v1.2 &copy; {new Date().getFullYear()} &bull; Sistem Pengawasan Ujian Aman Google Form &bull; Oleh Fandi dari Jawa tech
-          ExamGuard {APP_VERSION} &copy; {new Date().getFullYear()} &bull; Sistem Pengawasan Ujian Aman Google Form &bull; Oleh Fandi dari Jawa tech
+        <footer className="border-t border-zinc-200/80 bg-white py-4 px-6 text-center text-xs text-zinc-500">
+          ExamGuard {APP_VERSION} - Sistem Pengawas Ujian Google Form - Fandi JawaDev
         </footer>
 
         {/* MODAL: HIMBAUAN MENGISI IDENTITAS & TOKEN DENGAN BENAR */}
@@ -5874,10 +5872,15 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
                       <strong>Alarm Suara Pelanggaran:</strong> Jika Anda keluar dari layar penuh atau berpindah tab/aplikasi, <strong>alarm peringatan akan berbunyi terus-menerus</strong> dan sistem langsung mencatat <strong>1 pelanggaran</strong>.
                     </li>
                     <li>
-                      <strong>Penanganan Toleransi 1 & 2:</strong> Alarm hanya akan berhenti berbunyi saat Anda menekan tombol <em>"Saya Paham & Kembali ke Layar Penuh"</em> untuk kembali mengerjakan soal.
+                      <strong>Penanganan Toleransi Pelanggaran:</strong> Alarm hanya akan berhenti berbunyi saat Anda menekan tombol <em>"Saya Paham &amp; Kembali ke Layar Penuh"</em> untuk kembali mengerjakan soal.
                     </li>
                     <li>
-                      <strong>Penguncian Layar (3x Pelanggaran / Keluar Sistem):</strong> Jika mencapai batas maksimal <strong>3 kali pelanggaran</strong> atau mencoba keluar dari sistem, layar ujian akan <strong>TERKUNCI TOTAL (LOCKED)</strong>, <strong>alarm penguncian berbunyi selama 3 detik</strong>, dan ujian hanya dapat diaktifkan kembali oleh <strong>Proktor / Pengawas Ruangan</strong>.
+                      <strong>Penguncian Layar ({effectiveMaxViolations === 0 ? 'Mode Bebas / Catat Log' : `${effectiveMaxViolations}x Pelanggaran`} / Keluar Sistem):</strong>{' '}
+                      {effectiveMaxViolations === 0 ? (
+                        <>Sistem mencatat setiap pelanggaran ke log pengawas tanpa penguncian otomatis.</>
+                      ) : (
+                        <>Jika mencapai batas maksimal <strong>{effectiveMaxViolations} kali pelanggaran</strong> atau mencoba keluar dari sistem, layar ujian akan <strong>TERKUNCI TOTAL (LOCKED)</strong>, <strong>alarm penguncian berbunyi selama 3 detik</strong>, dan ujian hanya dapat diaktifkan kembali oleh <strong>Proktor / Pengawas Ruangan</strong>.</>
+                      )}
                     </li>
                   </ul>
                 </div>
@@ -6467,7 +6470,7 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
               type="button"
               onClick={() => setShowViolationBalloon(prev => !prev)}
               className={`flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-mono border transition-all cursor-pointer ${
-                (activeAttempt?.violation_count || 0) >= Number(institution?.max_violations || 3)
+                effectiveMaxViolations > 0 && (activeAttempt?.violation_count || 0) >= effectiveMaxViolations
                   ? 'bg-rose-950/90 text-rose-300 border-rose-500 animate-pulse'
                   : (activeAttempt?.violation_count || 0) >= 2
                     ? 'bg-orange-950/80 text-orange-300 border-orange-500'
@@ -6481,7 +6484,7 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
                 (activeAttempt?.violation_count || 0) > 0 ? 'text-amber-400' : 'text-zinc-400'
               }`} />
               <span className="font-bold">
-                {activeAttempt?.violation_count || 0}/{Number(institution?.max_violations || 3)}
+                {activeAttempt?.violation_count || 0}/{effectiveMaxViolations === 0 ? '∞' : effectiveMaxViolations}
               </span>
             </button>
 
@@ -6507,13 +6510,17 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
                     <span className={`font-bold font-mono ${
                       (activeAttempt?.violation_count || 0) > 0 ? 'text-rose-400' : 'text-emerald-400'
                     }`}>
-                      {activeAttempt?.violation_count || 0} dari {Number(institution?.max_violations || 3)} kali
+                      {effectiveMaxViolations === 0
+                        ? `${activeAttempt?.violation_count || 0} kali (Tanpa Batas)`
+                        : `${activeAttempt?.violation_count || 0} dari ${effectiveMaxViolations} kali`}
                     </span>
                   </div>
                   <p className="text-[10px] text-zinc-400 leading-relaxed">
-                    {(activeAttempt?.violation_count || 0) >= Number(institution?.max_violations || 3)
-                      ? 'Batas toleransi terlampaui. Layar terkunci dan hanya dapat dibuka oleh Pengawas.'
-                      : 'Jika mencapai batas maksimal, layar akan terkunci otomatis dan memerlukan PIN/izin Pengawas.'}
+                    {effectiveMaxViolations === 0
+                      ? 'Mode bebas aktif: pelanggaran dicatat di log pengawas tanpa mengunci layar.'
+                      : (activeAttempt?.violation_count || 0) >= effectiveMaxViolations
+                        ? 'Batas toleransi terlampaui. Layar terkunci dan hanya dapat dibuka oleh Pengawas.'
+                        : 'Jika mencapai batas maksimal, layar akan terkunci otomatis dan memerlukan PIN/izin Pengawas.'}
                   </p>
                   {activeAttempt?.last_violation_reason && (
                     <div className="p-1.5 bg-rose-950/60 border border-rose-800/80 rounded text-[10px] text-rose-300">
@@ -6848,14 +6855,20 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
               PERINGATAN PELANGGARAN UJIAN
             </h3>
             <p className="text-xs font-semibold text-amber-600 mt-0.5 mb-3">
-              Pelanggaran Ke-{violationWarningCount} dari {Number(institution?.max_violations || 3)} Kali Batas Toleransi
+              {effectiveMaxViolations === 0
+                ? `Pelanggaran Ke-${violationWarningCount} (Dicatat ke Log Pengawas)`
+                : `Pelanggaran Ke-${violationWarningCount} dari ${effectiveMaxViolations} Kali Batas Toleransi`}
             </p>
 
             <div className="p-3 bg-amber-50 border border-amber-200 rounded-xl text-xs text-amber-900 mb-4 text-left space-y-1">
               <div className="font-bold">Penyebab Terdeteksi:</div>
               <p className="text-amber-800">{violationWarningReason || 'Fokus atau kursor meninggalkan layar ujian.'}</p>
               <p className="text-[11px] text-amber-700 italic pt-1 border-t border-amber-200/60 mt-1.5">
-                Perhatian: Jika Anda melanggar sebanyak {Number(institution?.max_violations || 3)} kali, layar ujian Anda akan <strong>TERKUNCI TOTAL</strong> dan wajib dibuka oleh Pengawas!
+                {effectiveMaxViolations === 0 ? (
+                  <>Perhatian: Aktivitas pelanggaran Anda tercatat di sistem pengawas. Tetap fokus pada lembar soal.</>
+                ) : (
+                  <>Perhatian: Jika Anda melanggar sebanyak {effectiveMaxViolations} kali, layar ujian Anda akan <strong>TERKUNCI TOTAL</strong> dan wajib dibuka oleh Pengawas!</>
+                )}
               </p>
             </div>
 
@@ -6896,7 +6909,7 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
               <div className="text-[11px] text-zinc-500 pt-0.5">
                 Total Pelanggaran:{' '}
                 <strong className="text-rose-700 font-mono">
-                  {activeAttempt?.violation_count || 3} kali (Terkunci Otomatis)
+                  {activeAttempt?.violation_count || effectiveMaxViolations || 1} kali (Terkunci Otomatis)
                 </strong>
               </div>
             </div>
@@ -7134,7 +7147,7 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
                   <span>PERINGATAN PENTING SEBELUM KELUAR:</span>
                 </div>
                 <p className="text-xs text-rose-950 font-bold leading-relaxed">
-                  Pastikan Anda sudah menekan tombol "Kirim" / "Submit" pada formulir Google Form di bawah ini!
+                  Pastikan Anda sudah mengirim soal dengan menekan tombol &quot;Kirim&quot;/&quot;Submit&quot; pada soal google form.
                 </p>
                 <p className="text-[11px] text-rose-800 leading-relaxed">
                   Keluar dari halaman ini akan menyelesaikan sesi ujian Anda secara permanen. Jika Anda belum mengirim respon di formulir, jawaban Anda tidak akan tersimpan di Google Form.

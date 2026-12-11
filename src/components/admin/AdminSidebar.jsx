@@ -17,6 +17,7 @@ import {
   ClipboardCheck,
   RotateCcw,
   Award,
+  Sliders,
 } from 'lucide-react';
 import { APP_VERSION } from '../../constants/appVersion';
 
@@ -37,19 +38,19 @@ export default function AdminSidebar({
   const allMenuItems = [
     {
       id: 'overview',
-      label: 'Ringkasan & Metrik',
+      label: 'Ringkasan',
       icon: LayoutDashboard,
-      description: 'Statistik real-time sistem',
+      description: 'Ringkasan sesi ujian & log aktivitas',
     },
     {
       id: 'exams',
-      label: 'Sesi Ujian GForm',
+      label: 'Soal Ujian GForm',
       icon: FileSpreadsheet,
-      description: 'Bank soal & konfigurasi token',
+      description: 'Bank soal Google Formulir & token',
     },
     {
       id: 'proctor',
-      label: 'Kontrol Pengawas',
+      label: 'Pusat Kontrol Pengawas',
       icon: ShieldAlert,
       badge: 'Live Hub',
       description: 'Pantau, Reset & Presensi Mapel Aktif',
@@ -58,7 +59,7 @@ export default function AdminSidebar({
       id: 'grades',
       label: 'Rekap Nilai',
       icon: Award,
-      badge: 'v1.4',
+      badge: APP_VERSION,
       badgeColor: 'bg-emerald-100 text-emerald-800 border-emerald-300',
       description: 'Rekapitulasi Nilai & Tarik Data GForm',
       superAdminOnly: false,
@@ -67,35 +68,42 @@ export default function AdminSidebar({
       id: 'users',
       label: 'Manajemen Peserta',
       icon: Users,
-      description: 'Import CSV, NISN & Perangkat',
+      description: 'Kelola peserta, reset, kartu & aktivasi',
     },
     {
       id: 'account',
       label: 'Akun Administrator',
       icon: UserCheck,
-      description: 'Kredensial, Mode Demo & Diagnostik',
-      superAdminOnly: true, // Hanya Super Admin yang dapat melihat/mengedit
+      description: 'Kredensial, Mode Aplikasi & Diagnostik',
+      superAdminOnly: true,
     },
     {
       id: 'institution',
-      label: 'Pengaturan Instansi',
+      label: 'Instansi',
       icon: Building2,
-      description: 'Jenjang, Logo, GPS & SSO',
-      superAdminOnly: true, // Hanya Super Admin yang dapat melihat/mengedit
+      description: 'Logo, identitas & lokasi sekolah',
+      superAdminOnly: true,
+    },
+    {
+      id: 'settings',
+      label: 'Pengaturan',
+      icon: Sliders,
+      description: 'Perangkat, idle, token, Google, izin & DB',
+      superAdminOnly: true,
     },
     {
       id: 'backup',
       label: 'Backup & Restore',
       icon: Database,
-      description: 'Cadangkan & pulihkan data sistem',
-      superAdminOnly: true, // Hanya Super Admin yang dapat mengakses backup
+      description: 'Cadangkan dan Pulihkan data sistem',
+      superAdminOnly: true,
     },
     {
       id: 'about',
-      label: 'Tentang Aplikasi',
+      label: 'Tentang',
       icon: Info,
-      description: 'Versi, pengembang & lisensi',
-      superAdminOnly: false, // Dapat diakses oleh Super Admin & Proktor
+      description: 'Versi, status rilis & tim pengembang',
+      superAdminOnly: false,
     },
   ];
 

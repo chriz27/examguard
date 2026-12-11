@@ -2842,6 +2842,108 @@ const dbApi = {
     return this.getFullSystemData();
   },
 
+  // ── Penjelajah Database Baca-Saja Khusus Admin (Tahap 6) ──────────────────
+  // Whitelist tabel eksplisit, pagination, penyamaran field sensitif, tanpa SQL bebas.
+  getAdminDbBrowserTables() {
+    const whitelist = [
+      { name: 'institution', label: 'Instansi & Pengaturan' },
+      { name: 'users', label: 'Pengguna & Peserta' },
+      { name: 'exam_sessions', label: 'Bank Soal & Sesi Ujian' },
+      { name: 'student_attempts', label: 'Pengerjaan Ujian' },
+      { name: 'exam_attendance', label: 'Presensi Ujian' },
+      { name: 'exam_scores', label: 'Rekap Nilai' },
+      { name: 'user_presence', label: 'Presence Online' },
+      { name: 'berita_acara_config', label: 'Konfigurasi Berita Acara' },
+      { name: 'app_mode_config', label: 'Mode Aplikasi' },
+      { name: 'system_error_logs', label: 'Log Error Sistem' },
+    ];
+    return whitelist.map((t) => {
+      let count = 0;
+      try {
+        const row = db.prepare(`SELECT COUNT(*) AS cnt FROM "${t.name}"`).get();
+        count = Number(row?.cnt || 0);
+      } catch {
+        count = 0;
+      }
+      return { name: t.name, label: t.label, count };
+    });
+  },
+
+  getAdminDbBrowserRows({ table, page = 1, limit = 25 } = {}) {
+    const allowedTables = new Set([
+      'institution',
+      'users',
+      'exam_sessions',
+      'student_attempts',
+      'exam_attendance',
+      'exam_scores',
+      'user_presence',
+      'berita_acara_config',
+      'app_mode_config',
+      'system_error_logs',
+    ]);
+    const cleanTable = String(table || '').trim();
+    if (!allowedTables.has(cleanTable)) {
+      return { success: false, statusCode: 400, message: `Tabel "${cleanTable}" tidak diizinkan pada penjelajah database baca-saja.` };
+    }
+
+    const safeLimit = Math.min(100, Math.max(1, Number(limit) || 25));
+    const safePage = Math.max(1, Number(page) || 1);
+    const totalRow = db.prepare(`SELECT COUNT(*) AS cnt FROM "${cleanTable}"`).get();
+    const total = Number(totalRow?.cnt || 0);
+    const totalPages = Math.max(1, Math.ceil(total / safeLimit));
+    const clampedPage = Math.min(safePage, totalPages);
+    const offset = (clampedPage - 1) * safeLimit;
+
+    const colInfos = db.prepare(`PRAGMA table_info("${cleanTable}")`).all();
+    const columns = colInfos.map((c) => c.name);
+    const rawRows = db.prepare(`SELECT * FROM "${cleanTable}" LIMIT ? OFFSET ?`).all(safeLimit, offset);
+
+    const sensitiveFields = new Set([
+      'password',
+      'google_client_secret',
+      'recaptcha_secret_key',
+      'ngrok_authtoken',
+      'cloudflare_tunnel_token',
+      'google_sheets_api_key',
+      'login_token',
+      'token_hash',
+      'signature',
+      'google_id',
+      'exam_token',
+      'finish_token',
+    ]);
+
+    const maskedRows = rawRows.map((row) => {
+      const out = {};
+      for (const col of columns) {
+        const val = row[col];
+        if (sensitiveFields.has(col)) {
+          out[col] = val !== null && val !== undefined && String(val).trim() !== '' ? '••••••••' : '';
+        } else if (typeof val === 'string' && val.length > 240) {
+          out[col] = val.slice(0, 240) + '…';
+        } else {
+          out[col] = val;
+        }
+      }
+      return out;
+    });
+
+    return {
+      success: true,
+      table: cleanTable,
+      columns,
+      rows: maskedRows,
+      pagination: {
+        page: clampedPage,
+        limit: safeLimit,
+        total,
+        totalPages,
+      },
+      maskedFields: [...sensitiveFields].filter((f) => columns.includes(f)),
+    };
+  },
+
   // ── Migrate dari .examguard-db.json (one-time) ────────────────────────────
   migrateFromJsonFile(jsonPath) {
     if (!fs.existsSync(jsonPath)) return { success: false, message: 'File JSON tidak ditemukan.' };

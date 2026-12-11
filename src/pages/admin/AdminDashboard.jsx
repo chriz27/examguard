@@ -120,6 +120,7 @@ import {
   formatExamToken,
 } from '../../constants/educationConfig';
 import AdminSidebar from '../../components/admin/AdminSidebar';
+import ReadOnlyDbBrowserCard from '../../components/admin/ReadOnlyDbBrowserCard';
 import GradeManagementTab from '../../components/admin/GradeManagementTab';
 import { dbService } from '../../services/dbService';
 import ConfirmDialog from '../../components/common/ConfirmDialog';
@@ -472,10 +473,10 @@ export default function AdminDashboard({ currentUser, onLogout }) {
   const [activeTab, setActiveTab] = useState(() => {
     try {
       const hash = window.location.hash.replace('#', '').trim();
-      const validTabs = ['overview', 'proctor', 'exams', 'users', 'institution', 'account', 'backup'];
+      const validTabs = ['overview', 'proctor', 'exams', 'grades', 'users', 'institution', 'settings', 'account', 'backup', 'about'];
       const target = (hash && validTabs.includes(hash)) ? hash : localStorage.getItem('examguard_admin_active_tab');
       if (target && validTabs.includes(target)) {
-        if (!isSuperAdmin && ['account', 'institution', 'backup'].includes(target)) {
+        if (!isSuperAdmin && ['account', 'institution', 'settings', 'backup'].includes(target)) {
           return 'overview';
         }
         return target;
@@ -5297,16 +5298,17 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
             )}
             <div className="min-w-0">
               <div className="flex items-center gap-2">
-                <h1 className="text-lg font-semibold text-zinc-900 capitalize tracking-tight truncate">
-                  {activeTab === 'overview' && 'Ringkasan Sistem & Pemantauan'}
-                  {activeTab === 'exams' && 'Bank Sesi Ujian Google Form'}
-                  {activeTab === 'proctor' && (proctorSubView === 'list' ? 'Kontrol Pengawas: Daftar Mapel Aktif' : proctorSubView === 'monitor' ? 'Kontrol Pengawas: Pemantauan Live Peserta' : proctorSubView === 'reset' ? 'Kontrol Pengawas: Reset Status & Perangkat' : 'Kontrol Pengawas: Presensi & Berita Acara')}
+                <h1 className="text-lg font-semibold text-zinc-900 tracking-tight truncate">
+                  {activeTab === 'overview' && 'Ringkasan Pemantauan Ujian'}
+                  {activeTab === 'exams' && 'Bank Soal Google Form'}
+                  {activeTab === 'proctor' && (proctorSubView === 'list' ? 'Pusat Kontrol Pengawas' : proctorSubView === 'monitor' ? 'Pusat Kontrol Pengawas: Pantau Live Peserta' : proctorSubView === 'reset' ? 'Pusat Kontrol Pengawas: Reset Pengerjaan & Perangkat' : 'Pusat Kontrol Pengawas: Presensi & Berita Acara')}
                   {activeTab === 'grades' && 'Rekapitulasi Nilai & Analisis Ujian'}
-                  {activeTab === 'users' && 'Basis Data Peserta & Import CSV'}
-                  {activeTab === 'account' && 'Pengaturan Akun Administrator'}
-                  {activeTab === 'institution' && 'Konfigurasi Instansi, Logo & GPS'}
-                  {activeTab === 'backup' && 'Backup & Restore Data Sistem'}
-                  {activeTab === 'about' && 'Tentang Aplikasi ExamGuard'}
+                  {activeTab === 'users' && 'Manajemen Peserta'}
+                  {activeTab === 'account' && 'Akun Administrator'}
+                  {activeTab === 'institution' && 'Instansi'}
+                  {activeTab === 'settings' && 'Pengaturan Sistem'}
+                  {activeTab === 'backup' && 'Backup & Restore'}
+                  {activeTab === 'about' && 'Tentang ExamGuard'}
                 </h1>
                 <span
                   className={`hidden sm:inline-flex text-[10px] font-semibold px-2 py-0.5 rounded-full shrink-0 ${isSuperAdmin
@@ -5318,34 +5320,41 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                 </span>
               </div>
               <p className="text-xs text-zinc-500 truncate">
-                ExamGuard {APP_VERSION} &bull; {institution.name} {institution.npsn ? `(NPSN: ${institution.npsn})` : ''} &bull; Terhubung ke Mode Penyimpanan Terpusat cPanel
+                {activeTab === 'overview' && 'Ringkasan dari sesi ujian yang berlangsung dengan log aktivitas.'}
+                {activeTab === 'exams' && 'Bank soal yang diujikan dengan Google Formulir.'}
+                {activeTab === 'proctor' && 'Pantau aktivitas peserta secara langsung, reset pengerjaan, dan kelola presensi ujian.'}
+                {activeTab === 'grades' && 'Rekapitulasi nilai peserta dan sinkronisasi respon Google Formulir.'}
+                {activeTab === 'users' && 'Tambah, hapus, edit peserta, reset password/SSO, cetak kartu, verifikasi, dan aktivasi akun.'}
+                {activeTab === 'account' && 'Kelola akun Super Admin, proktor ujian, mode aplikasi, dan diagnostik sistem.'}
+                {activeTab === 'institution' && 'Kelola logo resmi, identitas sekolah, dan lokasi geografis sekolah.'}
+                {activeTab === 'settings' && 'Kelola kunci perangkat, sesi idle, default token selesai, offline/online, Google, izin browser, panduan, dan database baca-saja.'}
+                {activeTab === 'backup' && 'Cadangkan dan Pulihkan data sistem.'}
+                {activeTab === 'about' && `ExamGuard ${APP_VERSION} (${APP_RELEASE_NAME}) • Tim Pengembang JawaDev.`}
               </p>
             </div>
           </div>
 
           <div className="flex items-center gap-3 shrink-0">
-            {/* Badge Mode Aplikasi Interaktif */}
+            {/* Ikon Mode Aplikasi (Produksi STRICT / Simulasi DEV) dengan Tooltip & Label Aksesibilitas */}
             {appModeConfig.app_mode === 'production' ? (
               <button
                 type="button"
-                onClick={() => setActiveTab('account')}
-                className="inline-flex items-center gap-1.5 px-3 py-1 bg-zinc-900 text-white hover:bg-zinc-800 rounded-lg text-xs font-semibold shadow-xs border border-zinc-700 cursor-pointer"
-                title="Mode Produksi Resmi: Seluruh proteksi ujian ketat 100% tanpa bypass. Klik untuk mengelola."
+                onClick={() => isSuperAdmin && setActiveTab('account')}
+                className="inline-flex items-center justify-center w-9 h-9 bg-zinc-900 text-emerald-400 hover:bg-zinc-800 rounded-xl shadow-xs border border-zinc-700 cursor-pointer transition-all"
+                title="Mode Produksi (STRICT): Seluruh proteksi ujian aktif 100% tanpa bypass."
+                aria-label="Mode Produksi STRICT aktif — seluruh proteksi ujian ketat tanpa bypass"
               >
-                <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
-                <span className="hidden md:inline">Mode Produksi</span>
-                <span className="text-[10px] text-emerald-400 font-mono">STRICT</span>
+                <ShieldCheck className="w-4 h-4" />
               </button>
             ) : (
               <button
                 type="button"
-                onClick={() => setActiveTab('account')}
-                className="inline-flex items-center gap-1.5 px-3 py-1 bg-amber-50 text-amber-800 hover:bg-amber-100 rounded-lg text-xs font-semibold shadow-xs border border-amber-300 cursor-pointer"
-                title="Mode Simulasi / Dev Aktif: Bypass GPS & sensor lokal tersedia. Klik untuk mengelola."
+                onClick={() => isSuperAdmin && setActiveTab('account')}
+                className="inline-flex items-center justify-center w-9 h-9 bg-amber-50 text-amber-600 hover:bg-amber-100 rounded-xl shadow-xs border border-amber-300 cursor-pointer transition-all"
+                title="Mode Simulasi (DEV / BYPASS): Bypass GPS & sensor lokal diizinkan untuk pengujian."
+                aria-label="Mode Simulasi DEV aktif — bypass pengujian tersedia"
               >
-                <FlaskConical className="w-3.5 h-3.5 text-amber-600 animate-pulse" />
-                <span className="hidden md:inline">Mode Simulasi</span>
-                <span className="text-[10px] text-amber-700 font-mono font-bold">DEV / BYPASS</span>
+                <FlaskConical className="w-4 h-4 animate-pulse" />
               </button>
             )}
 
@@ -11433,10 +11442,13 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
             )
           )}
 
-          {/* TAB 6: PENGATURAN INSTANSI (Dipindahkan ke bawah Akun Administrator - Khusus Super Admin) */}
-          {activeTab === 'institution' && (
+          {/* TAB INSTANSI (Logo, Identitas, Lokasi GPS) & TAB PENGATURAN (Kunci Perangkat, Idle, Token, Tunnel, Google, Izin Browser, Panduan, DB Baca-Saja) */}
+          {(activeTab === 'institution' || activeTab === 'settings') && (
             isSuperAdmin ? (
               <form onSubmit={handleSaveInstitution} className="space-y-6">
+                {/* === BAGIAN INSTANSI: LOGO & IDENTITAS === */}
+                {activeTab === 'institution' && (
+                  <>
                 {/* FITUR 1: UPLOAD LOGO INSTANSI */}
                 <div className="bg-white border border-zinc-200/80 rounded-xl p-6 shadow-2xs space-y-5">
                   <div className="flex items-center justify-between pb-3 border-b border-zinc-100">
@@ -11585,25 +11597,56 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                     </div>
                   </div>
 
-                  {/* Pengaturan Durasi Sesi & Token */}
-                  <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
-                    {/* Idle Timeout */}
+                  {/* Tombol Simpan Identitas Instansi */}
+                  <div className="flex justify-end pt-4 border-t border-zinc-100">
+                    <button
+                      type="submit"
+                      className="px-5 py-2.5 bg-zinc-900 hover:bg-zinc-800 text-white rounded-xl text-xs font-semibold shadow-2xs flex items-center gap-2 cursor-pointer transition-all active:scale-[0.98]"
+                    >
+                      <Save className="w-4 h-4 text-emerald-400" />
+                      <span>Simpan Identitas Instansi</span>
+                    </button>
+                  </div>
+                </div>
+                  </>
+                )}
+
+                {/* === BAGIAN PENGATURAN: SESI IDLE, DEFAULT TOKEN SELESAI, KUNCI PERANGKAT & TUNNEL === */}
+                {activeTab === 'settings' && (
+                  <>
+                {/* FITUR 2a: PENGATURAN DURASI SESI IDLE & DEFAULT TOKEN SELESAI */}
+                <div className="bg-white border border-zinc-200/80 rounded-2xl p-6 shadow-2xs space-y-5">
+                  <div className="flex items-center gap-3 pb-3 border-b border-zinc-100">
+                    <div className="w-10 h-10 rounded-xl bg-blue-50 border border-blue-200/80 text-blue-700 flex items-center justify-center shrink-0">
+                      <Clock className="w-5 h-5" />
+                    </div>
+                    <div>
+                      <h3 className="text-sm font-bold text-zinc-900">Pengaturan Sesi, Idle Timeout &amp; Default Token Selesai</h3>
+                      <p className="text-xs text-zinc-500 mt-0.5">
+                        Atur batas waktu tidak aktif otomatis untuk admin/proktor &amp; peserta, serta waktu bawaan munculnya token selesai.
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 md:grid-cols-3 gap-5">
+                    {/* Idle Timeout Admin / Proktor */}
                     <div>
                       <label className="block text-xs font-medium text-zinc-700 mb-1.5">
-                        Batas Waktu Tidak Aktif (Idle Timeout)
+                        Idle Timeout Admin &amp; Proktor
                       </label>
                       <div className="relative">
                         <input
                           type="number"
                           min="5"
                           max="180"
-                          value={institution.idle_timeout_minutes}
-                          onChange={(e) =>
+                          value={institution.idle_timeout_minutes ?? 30}
+                          onChange={(e) => {
+                            isInstitutionDirtyRef.current = true;
                             setInstitution({
                               ...institution,
-                              idle_timeout_minutes: parseInt(e.target.value, 10) || 30,
-                            })
-                          }
+                              idle_timeout_minutes: Math.max(5, parseInt(e.target.value, 10) || 30),
+                            });
+                          }}
                           className="w-full px-3.5 py-2.5 border border-zinc-300 rounded-xl text-sm focus:ring-2 focus:ring-zinc-900 focus:outline-none pr-16"
                         />
                         <span className="absolute inset-y-0 right-0 pr-3.5 flex items-center text-xs text-zinc-400 pointer-events-none">
@@ -11611,14 +11654,43 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                         </span>
                       </div>
                       <p className="text-[11px] text-zinc-400 mt-1">
-                        Peserta otomatis logout jika tidak ada interaksi selama batas waktu ini.
+                        Default 30 menit. Panel admin/proktor keluar otomatis jika tanpa aktivitas.
+                      </p>
+                    </div>
+
+                    {/* Idle Timeout Peserta */}
+                    <div>
+                      <label className="block text-xs font-medium text-zinc-700 mb-1.5">
+                        Idle Timeout Portal Peserta
+                      </label>
+                      <div className="relative">
+                        <input
+                          type="number"
+                          min="5"
+                          max="180"
+                          value={institution.student_idle_timeout_minutes ?? 15}
+                          onChange={(e) => {
+                            isInstitutionDirtyRef.current = true;
+                            setInstitution({
+                              ...institution,
+                              student_idle_timeout_minutes: Math.max(5, parseInt(e.target.value, 10) || 15),
+                            });
+                          }}
+                          className="w-full px-3.5 py-2.5 border border-zinc-300 rounded-xl text-sm focus:ring-2 focus:ring-zinc-900 focus:outline-none pr-16"
+                        />
+                        <span className="absolute inset-y-0 right-0 pr-3.5 flex items-center text-xs text-zinc-400 pointer-events-none">
+                          menit
+                        </span>
+                      </div>
+                      <p className="text-[11px] text-zinc-400 mt-1">
+                        Default 15 menit (tidak berlaku saat peserta aktif mengisi soal Google Form).
                       </p>
                     </div>
 
                     {/* Waktu Muncul Token Selesai Sebelum Waktu Habis */}
                     <div>
                       <label className="block text-xs font-medium text-zinc-700 mb-1.5">
-                        Waktu Muncul Token Selesai Sebelum Waktu Habis
+                        Default Token Selesai Muncul
                       </label>
                       <div className="relative">
                         <input
@@ -11627,6 +11699,7 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                           max="60"
                           value={institution.finish_token_lead_minutes ?? 10}
                           onChange={(e) => {
+                            isInstitutionDirtyRef.current = true;
                             const raw = e.target.value;
                             const num = raw === '' ? 0 : Math.max(0, parseInt(raw, 10) || 0);
                             setInstitution({
@@ -11635,26 +11708,25 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                             });
                           }}
                           className="w-full px-3.5 py-2.5 border border-zinc-300 rounded-xl text-sm focus:ring-2 focus:ring-zinc-900 focus:outline-none pr-16"
-                          placeholder="Contoh: 5"
+                          placeholder="0 = tepat habis"
                         />
                         <span className="absolute inset-y-0 right-0 pr-3.5 flex items-center text-xs text-zinc-400 pointer-events-none">
                           menit
                         </span>
                       </div>
                       <p className="text-[11px] text-zinc-400 mt-1">
-                        Token selesai dan peringatan waktu otomatis muncul pada peserta sejumlah menit ini sebelum waktu pengerjaan berakhir.
+                        Menit sebelum waktu habis (0 = tepat waktu berakhir). Bisa ditimpa per soal.
                       </p>
                     </div>
                   </div>
 
-                  {/* Tombol Simpan Identitas Instansi */}
-                  <div className="flex justify-end pt-4 border-t border-zinc-100">
+                  <div className="flex justify-end pt-3 border-t border-zinc-100">
                     <button
                       type="submit"
                       className="px-5 py-2.5 bg-zinc-900 hover:bg-zinc-800 text-white rounded-xl text-xs font-semibold shadow-2xs flex items-center gap-2 cursor-pointer transition-all active:scale-[0.98]"
                     >
                       <Save className="w-4 h-4 text-emerald-400" />
-                      <span>Simpan Pengaturan Identitas Instansi</span>
+                      <span>Simpan Pengaturan Sesi &amp; Token</span>
                     </button>
                   </div>
                 </div>
@@ -12489,8 +12561,12 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                     </div>
                   );
                 })()}
+                  </>
+                )}
 
-                {/* FITUR 3: PENGATURAN GPS SEKOLAH (DENGAN SAKELAR ON/OFF CEK LOKASI) */}
+                {/* === BAGIAN INSTANSI: LOKASI SEKOLAH (GPS) === */}
+                {activeTab === 'institution' && (
+                /* FITUR 3: PENGATURAN GPS SEKOLAH (DENGAN SAKELAR ON/OFF CEK LOKASI) */
                 <div className={`bg-white border rounded-2xl p-6 shadow-2xs transition-all ${institution.gps_enabled ? 'border-emerald-200/90 ring-1 ring-emerald-100' : 'border-zinc-200/80'
                   }`}>
                   <div className={`flex flex-col sm:flex-row sm:items-center justify-between gap-4 transition-all ${isGpsCardOpen ? 'pb-4 border-b border-zinc-100' : ''}`}>
@@ -12810,7 +12886,11 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                     </div>
                   )}
                 </div>
+                )}
 
+                {/* === BAGIAN PENGATURAN: GOOGLE, IZIN BROWSER, PANDUAN & PENJELAJAH DATABASE === */}
+                {activeTab === 'settings' && (
+                  <>
                 {/* FITUR 4: PENGATURAN GOOGLE (ACCORDION UTAMA & SUBACCORDION) */}
                 <div
                   className={`bg-white border rounded-2xl p-6 shadow-2xs transition-all ${
@@ -14192,6 +14272,11 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                   )}
                 </div>
 
+                {/* FITUR 7: CARD PEMBUKA ISI DATABASE BAWAAN (KHUSUS SUPER ADMIN, BACA-SAJA) */}
+                <ReadOnlyDbBrowserCard />
+                  </>
+                )}
+
                 {/* Tombol Simpan Konfigurasi */}
                 <div className="flex justify-end">
                   <button
@@ -14199,7 +14284,7 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                     className="inline-flex items-center gap-2 px-5 py-2.5 bg-zinc-900 hover:bg-zinc-800 text-white rounded-xl text-xs font-medium shadow-xs transition-all cursor-pointer active:scale-[0.99]"
                   >
                     <Save className="w-4 h-4" />
-                    <span>Simpan Perubahan Konfigurasi Instansi</span>
+                    <span>{activeTab === 'institution' ? 'Simpan Perubahan Data Instansi' : 'Simpan Perubahan Pengaturan Sistem'}</span>
                   </button>
                 </div>
               </form>
@@ -14235,10 +14320,10 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                     </div>
                     <div>
                       <h2 className="text-base font-semibold text-zinc-900">
-                        Cadangkan & Pulihkan Sistem (Backup & Restore)
+                        Cadangkan dan Pulihkan data sistem
                       </h2>
                       <p className="text-xs text-zinc-500">
-                        Kelola salinan keamanan basis data sekolah, sesi ujian Google Form, akun peserta, dan pengaturan API.
+                        Cadangkan dan pulihkan basis data sekolah, sesi ujian Google Form, akun peserta, dan pengaturan sistem.
                       </p>
                     </div>
                   </div>
@@ -14342,7 +14427,7 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                         {isExportingBackup ? (
                           <>
                             <RefreshCw className="w-4 h-4 animate-spin" />
-                            <span>Memproses & Mengenksipsi Cadangan...</span>
+                            <span>Memproses &amp; Mengenkripsi Cadangan...</span>
                           </>
                         ) : (
                           <>
@@ -15140,12 +15225,12 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                     <div>
                       <span className="font-semibold text-zinc-900 block">Tim Pengembang:</span>
                       <span className="font-medium text-blue-700 bg-blue-50 px-2 py-0.5 rounded border border-blue-200 inline-block mt-0.5">
-                        Fandi dari Jawa tech
+                        Fandi — JawaDev
                       </span>
                     </div>
                     <div>
                       <span className="font-semibold text-zinc-900 block">Status Rilis:</span>
-                      <span className="text-zinc-700">Versi 1.2 (OTA & 1-Click Auto-Update Ready)</span>
+                      <span className="text-zinc-700">{APP_VERSION} ({APP_RELEASE_NAME})</span>
                     </div>
                     <div>
                       <span className="font-semibold text-zinc-900 block">Lisensi Perangkat Lunak:</span>

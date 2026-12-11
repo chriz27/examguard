@@ -977,6 +977,20 @@ export const dbService = {
     });
   },
 
+  // ── Tahap 6: Penjelajah Database Baca-Saja Khusus Admin ────────────────────
+  async getAdminDbBrowserTables() {
+    return _fetch('/admin/db-browser/tables', { method: 'GET' });
+  },
+
+  async getAdminDbBrowserRows({ table, page = 1, limit = 25 } = {}) {
+    const qs = new URLSearchParams({
+      table: String(table || ''),
+      page: String(page || 1),
+      limit: String(limit || 25),
+    });
+    return _fetch(`/admin/db-browser/rows?${qs.toString()}`, { method: 'GET' });
+  },
+
   getDeviceId() {
     try {
       let id = localStorage.getItem('examguard_client_device_id');
