@@ -9982,9 +9982,9 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                       setImportValidationErrors(null);
                       setShowImportModal(true);
                     }}
-                    className="inline-flex items-center justify-center gap-2 px-3.5 py-2 bg-white hover:bg-zinc-50 border border-zinc-200 text-zinc-700 text-xs font-medium rounded-xl shadow-2xs transition-all cursor-pointer"
+                    className="inline-flex items-center justify-center gap-2 px-3.5 py-2 bg-blue-600 hover:bg-blue-700 active:bg-blue-800 border border-blue-600 text-white text-xs font-semibold rounded-xl shadow-xs transition-all cursor-pointer"
                   >
-                    <Upload className="w-4 h-4 text-zinc-500" />
+                    <Upload className="w-4 h-4 text-white" />
                     <span>Import Peserta (XLSX/CSV)</span>
                   </button>
 
@@ -12957,13 +12957,9 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                                 >
                                   <Info className="w-3 h-3" />
                                 </button>
-                                {institution.google_oauth_enabled && institution.google_client_id ? (
-                                  <span className="px-1.5 py-0.2 rounded text-[9px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">
-                                    ON
-                                  </span>
-                                ) : (
-                                  <span className="px-1.5 py-0.2 rounded text-[9px] font-medium bg-zinc-200/70 text-zinc-600">
-                                    OFF
+                                {institution.google_oauth_verified && institution.google_oauth_enabled && institution.google_client_id && (
+                                  <span className="px-2 py-0.5 rounded-full text-[9px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">
+                                    Terverifikasi
                                   </span>
                                 )}
                               </div>
@@ -13311,13 +13307,9 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                                 >
                                   <Info className="w-3 h-3" />
                                 </button>
-                                {institution.recaptcha_enabled && institution.recaptcha_site_key ? (
-                                  <span className="px-1.5 py-0.2 rounded text-[9px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">
-                                    FRAUD DEFENSE ON
-                                  </span>
-                                ) : (
-                                  <span className="px-1.5 py-0.2 rounded text-[9px] font-medium bg-amber-50 text-amber-700 border border-amber-200">
-                                    Captcha Mandiri Default
+                                {institution.recaptcha_enabled && institution.recaptcha_site_key && (
+                                  <span className="px-2 py-0.5 rounded-full text-[9px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">
+                                    Terverifikasi
                                   </span>
                                 )}
                               </div>
@@ -13379,11 +13371,11 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                               </div>
                             )}
 
-                            {/* LANGKAH 1: FILE KODE KHUSUS VERIFIKASI DOMAIN / WEBSITE */}
+                            {/* OPSI 1: FILE KODE KHUSUS VERIFIKASI DOMAIN / WEBSITE */}
                             <div className="p-4 bg-white border border-indigo-200/90 rounded-xl space-y-3 shadow-2xs">
                               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-2.5 border-b border-zinc-100">
-                                <div className="flex items-center gap-2">
-                                  <span className="w-5 h-5 rounded-full bg-indigo-100 text-indigo-800 text-[11px] font-bold flex items-center justify-center shrink-0">1</span>
+                                <div className="flex items-center gap-2.5">
+                                  <span className="px-2 py-0.5 rounded-full bg-indigo-100 text-indigo-800 text-[10px] font-bold flex items-center justify-center shrink-0">Opsi 1</span>
                                   <div>
                                     <h5 className="text-xs font-bold text-zinc-900">
                                       File Kode Khusus Verifikasi Domain / Website <span className="text-zinc-400 font-normal">(Opsional)</span>
@@ -13477,102 +13469,110 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                               )}
                             </div>
 
-                            {/* LANGKAH 2: KREDENSIAL GOOGLE CLOUD FRAUD DEFENSE */}
-                            <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-                              <div>
-                                <label className="block text-xs font-medium text-zinc-700 mb-1.5">
-                                  Google Cloud Project ID <span className="text-rose-500">*</span>
-                                </label>
-                                <input
-                                  type="text"
-                                  value={institution.recaptcha_project_id || ''}
-                                  onChange={(e) => {
-                                    isInstitutionDirtyRef.current = true;
-                                    setInstitution({ ...institution, recaptcha_project_id: e.target.value.trim() });
-                                  }}
-                                  placeholder="examguard-prod-12345"
-                                  className="w-full px-3.5 py-2.5 border border-zinc-300 rounded-xl text-sm font-mono focus:ring-2 focus:ring-zinc-900 focus:outline-none"
-                                />
+                            {/* OPSI 2: INPUT ID DAN KEY FRAUD DEFENSE */}
+                            <div className="p-4 bg-white border border-emerald-200/90 rounded-xl space-y-3.5 shadow-2xs">
+                              <div className="flex items-center gap-2.5 pb-2.5 border-b border-zinc-100">
+                                <span className="px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 text-[10px] font-bold flex items-center justify-center shrink-0">Opsi 2</span>
+                                <div>
+                                  <h5 className="text-xs font-bold text-zinc-900">
+                                    Input ID dan Key Fraud Defense
+                                  </h5>
+                                  <p className="text-[11px] text-zinc-500">
+                                    Masukkan Project ID, Site Key, dan API Key / Secret Key dari Google Cloud Console.
+                                  </p>
+                                </div>
                               </div>
 
-                              <div>
-                                <label className="block text-xs font-medium text-zinc-700 mb-1.5">
-                                  Fraud Defense Site Key <span className="text-rose-500">*</span>
-                                </label>
-                                <input
-                                  type="text"
-                                  value={institution.recaptcha_site_key || ''}
-                                  onChange={(e) => {
-                                    isInstitutionDirtyRef.current = true;
-                                    setInstitution({ ...institution, recaptcha_site_key: e.target.value.trim() });
-                                  }}
-                                  placeholder="6LeIx0aUAAAAAEnterpriseKey..."
-                                  className="w-full px-3.5 py-2.5 border border-zinc-300 rounded-xl text-sm font-mono focus:ring-2 focus:ring-zinc-900 focus:outline-none"
-                                />
-                              </div>
-
-                              <div>
-                                <label className="block text-xs font-medium text-zinc-700 mb-1.5">
-                                  API Key / Server Key <span className="text-zinc-400 font-normal">(Assessment API)</span>
-                                </label>
-                                <div className="relative">
+                              <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                                <div>
+                                  <label className="block text-xs font-medium text-zinc-700 mb-1.5">
+                                    Google Cloud Project ID <span className="text-rose-500">*</span>
+                                  </label>
                                   <input
-                                    type={showRecaptchaSecret ? 'text' : 'password'}
-                                    value={institution.recaptcha_secret_key || ''}
+                                    type="text"
+                                    value={institution.recaptcha_project_id || ''}
                                     onChange={(e) => {
                                       isInstitutionDirtyRef.current = true;
-                                      setInstitution({ ...institution, recaptcha_secret_key: e.target.value.trim() });
+                                      setInstitution({ ...institution, recaptcha_project_id: e.target.value.trim() });
                                     }}
-                                    placeholder="AIzaSy... / API Key Google Cloud"
-                                    className="w-full px-3.5 py-2.5 border border-zinc-300 rounded-xl text-sm font-mono focus:ring-2 focus:ring-zinc-900 focus:outline-none pr-10"
+                                    placeholder="examguard-prod-12345"
+                                    className="w-full px-3.5 py-2.5 border border-zinc-300 rounded-xl text-sm font-mono focus:ring-2 focus:ring-zinc-900 focus:outline-none"
                                   />
-                                  <button
-                                    type="button"
-                                    onClick={() => setShowRecaptchaSecret(!showRecaptchaSecret)}
-                                    className="absolute inset-y-0 right-0 pr-3.5 flex items-center text-zinc-400 hover:text-zinc-600 cursor-pointer"
-                                  >
-                                    {showRecaptchaSecret ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                                  </button>
+                                </div>
+
+                                <div>
+                                  <label className="block text-xs font-medium text-zinc-700 mb-1.5">
+                                    Fraud Defense Site Key <span className="text-rose-500">*</span>
+                                  </label>
+                                  <input
+                                    type="text"
+                                    value={institution.recaptcha_site_key || ''}
+                                    onChange={(e) => {
+                                      isInstitutionDirtyRef.current = true;
+                                      setInstitution({ ...institution, recaptcha_site_key: e.target.value.trim() });
+                                    }}
+                                    placeholder="6LeIx0aUAAAAAEnterpriseKey..."
+                                    className="w-full px-3.5 py-2.5 border border-zinc-300 rounded-xl text-sm font-mono focus:ring-2 focus:ring-zinc-900 focus:outline-none"
+                                  />
+                                </div>
+
+                                <div>
+                                  <label className="block text-xs font-medium text-zinc-700 mb-1.5">
+                                    API Key / Server Key <span className="text-zinc-400 font-normal">(Assessment API)</span>
+                                  </label>
+                                  <div className="relative">
+                                    <input
+                                      type={showRecaptchaSecret ? 'text' : 'password'}
+                                      value={institution.recaptcha_secret_key || ''}
+                                      onChange={(e) => {
+                                        isInstitutionDirtyRef.current = true;
+                                        setInstitution({ ...institution, recaptcha_secret_key: e.target.value.trim() });
+                                      }}
+                                      placeholder="Secret Key / API Key Google Cloud"
+                                      className="w-full px-3.5 py-2.5 border border-zinc-300 rounded-xl text-sm font-mono focus:ring-2 focus:ring-zinc-900 focus:outline-none pr-10"
+                                    />
+                                    <button
+                                      type="button"
+                                      onClick={() => setShowRecaptchaSecret(!showRecaptchaSecret)}
+                                      className="absolute inset-y-0 right-0 pr-3.5 flex items-center text-zinc-400 hover:text-zinc-600 cursor-pointer"
+                                    >
+                                      {showRecaptchaSecret ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                                    </button>
+                                  </div>
                                 </div>
                               </div>
                             </div>
 
                             {/* Tombol Aksi */}
-                            <div className="mt-5 pt-4 border-t border-zinc-100 flex flex-wrap items-center justify-between gap-3">
-                              <div className="flex items-center gap-2 text-xs text-zinc-500">
-                                <Info className="w-4 h-4 text-emerald-600 shrink-0" />
-                                <span>100% via Dashboard (tanpa edit kode): isi Project ID &amp; Site Key, lalu klik <strong>Test Koneksi &amp; Aktifkan</strong>.</span>
-                              </div>
-                              <div className="flex items-center gap-2.5">
-                                <button
-                                  type="button"
-                                  onClick={handleResetRecaptcha}
-                                  disabled={testingRecaptcha || (!institution.recaptcha_site_key && !institution.recaptcha_enabled && !institution.recaptcha_verify_filename)}
-                                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-zinc-300 hover:bg-zinc-100 disabled:opacity-40 text-xs font-semibold text-zinc-700 transition-colors cursor-pointer"
-                                  title="Reset seluruh konfigurasi Fraud Defense dan kembali ke Captcha Mandiri Default"
-                                >
-                                  <RotateCcw className="w-3.5 h-3.5 text-zinc-500" />
-                                  <span>Reset (Kosongkan)</span>
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={handleTestRecaptcha}
-                                  disabled={testingRecaptcha}
-                                  className="inline-flex items-center gap-2 px-4 py-2 bg-emerald-600 hover:bg-emerald-700 active:bg-emerald-800 disabled:opacity-50 text-white rounded-xl text-xs font-semibold shadow-xs transition-all cursor-pointer"
-                                >
-                                  {testingRecaptcha ? (
-                                    <>
-                                      <RefreshCw className="w-3.5 h-3.5 animate-spin" />
-                                      <span>Menguji Fraud Defense...</span>
-                                    </>
-                                  ) : (
-                                    <>
-                                      <CheckCircle2 className="w-3.5 h-3.5" />
-                                      <span>Test Koneksi &amp; Aktifkan</span>
-                                    </>
-                                  )}
-                                </button>
-                              </div>
+                            <div className="mt-4 pt-4 border-t border-zinc-100 flex flex-wrap items-center justify-end gap-2.5">
+                              <button
+                                type="button"
+                                onClick={handleResetRecaptcha}
+                                disabled={testingRecaptcha || (!institution.recaptcha_site_key && !institution.recaptcha_enabled && !institution.recaptcha_verify_filename)}
+                                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-zinc-300 hover:bg-zinc-100 disabled:opacity-40 text-xs font-semibold text-zinc-700 transition-colors cursor-pointer"
+                                title="Reset seluruh konfigurasi Fraud Defense dan kembali ke Captcha Mandiri Default"
+                              >
+                                <RotateCcw className="w-3.5 h-3.5 text-zinc-500" />
+                                <span>Reset (Kosongkan)</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={handleTestRecaptcha}
+                                disabled={testingRecaptcha}
+                                className="inline-flex items-center gap-2 px-4 py-2 bg-emerald-600 hover:bg-emerald-700 active:bg-emerald-800 disabled:opacity-50 text-white rounded-xl text-xs font-semibold shadow-xs transition-all cursor-pointer"
+                              >
+                                {testingRecaptcha ? (
+                                  <>
+                                    <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                                    <span>Menguji Fraud Defense...</span>
+                                  </>
+                                ) : (
+                                  <>
+                                    <CheckCircle2 className="w-3.5 h-3.5" />
+                                    <span>Test Koneksi &amp; Aktifkan</span>
+                                  </>
+                                )}
+                              </button>
                             </div>
 
                             <div className="flex justify-end pt-4 border-t border-zinc-100">
@@ -14480,23 +14480,49 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
 
                       <div className="p-5 overflow-y-auto space-y-3 text-xs text-zinc-700 leading-relaxed">
                         <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-900">
-                          <strong>Tidak perlu mengedit kode program!</strong> ExamGuard sudah memasang skrip <code className="font-mono">recaptcha/enterprise.js</code> dan pemanggilan <code className="font-mono">grecaptcha.enterprise.execute(..., &#123;action: &apos;LOGIN&apos;&#125;)</code> secara dinamis. Instansi lain cukup mengisi form ini di dashboard.
+                          <strong>Praktis Tanpa Edit Kode!</strong> Anda tidak perlu mengubah kode aplikasi secara manual. Cukup salin <strong>3 data</strong> dari Google Cloud Console (<strong>Project ID</strong>, <strong>Site Key</strong>, dan <strong>API Key</strong>) ke kolom yang tersedia di dashboard ini, lalu aktifkan.
                         </div>
 
-                        <ol className="list-decimal pl-5 space-y-2">
-                          <li>Di <strong>Google Cloud Console &gt; Security &gt; Fraud Defense (reCAPTCHA)</strong>, buat Key bertipe <strong>Website</strong> dan tambahkan domain HTTPS Anda (tanpa <code className="font-mono">https://</code>).</li>
-                          <li>Salin <strong>ID Key</strong> (mis. <code className="font-mono">6LccSEUu...</code>) lalu tempel ke kolom <strong>Fraud Defense Site Key</strong>.</li>
-                          <li>Salin <strong>Project ID</strong> Google Cloud Anda (terlihat di URL REST API <code className="font-mono">.../projects/&lt;PROJECT_ID&gt;/assessments</code>, mis. <code className="font-mono">examguard-517411</code>) lalu tempel ke kolom <strong>Google Cloud Project ID</strong>.</li>
-                          <li><strong>Cara membuat API Key (di Google Cloud Console):</strong>
+                        <ol className="list-decimal pl-5 space-y-2.5">
+                          <li>
+                            <strong>Google Cloud Project ID (Cara Mencarinya):</strong>
                             <ul className="list-disc pl-5 mt-1 space-y-1 text-zinc-600">
-                              <li>Buka menu <strong>APIs &amp; Services &gt; Enabled APIs &amp; services &gt; + ENABLE APIS</strong> &rarr; cari &amp; aktifkan <strong>reCAPTCHA Enterprise API</strong>.</li>
-                              <li>Buka menu <strong>APIs &amp; Services &gt; Credentials &gt; + Create credentials &gt; API key</strong>.</li>
-                              <li>Klik <strong>Edit API key</strong> &rarr; pada <strong>API restrictions</strong> pilih <em>Restrict key</em> &rarr; centang <strong>reCAPTCHA Enterprise API</strong> &rarr; <strong>Save</strong>.</li>
-                              <li>Salin API Key (<code className="font-mono">AIzaSy...</code>) dan tempel ke kolom <strong>API Key / Server Key</strong> di ExamGuard.</li>
+                              <li>Buka <strong>Google Cloud Console</strong>, lalu lihat link di <strong>address bar browser</strong> pada bagian akhir setelah <code className="font-mono bg-zinc-100 px-1 rounded">?project=</code>.</li>
+                              <li>
+                                Contoh potongan URL:{' '}
+                                <code className="font-mono text-[11px] bg-zinc-100 px-1.5 py-0.5 rounded">
+                                  .../overview?project=examguard-xxxxxx
+                                </code>
+                                <br />
+                                Maka <strong>Project ID</strong> Anda adalah <code className="font-mono font-bold text-emerald-800 bg-emerald-50 px-1.5 py-0.5 rounded border border-emerald-200">examguard-xxxxxx</code>.
+                              </li>
+                              <li>Alternatif: klik pemilih nama Project di pojok kiri atas Google Cloud Console, lalu salin kolom <strong>ID</strong>. Tempel ke kolom <strong>Google Cloud Project ID</strong>.</li>
                             </ul>
                           </li>
-                          <li><em>(Opsional)</em> Jika Google meminta verifikasi kepemilikan domain via file <code className="font-mono">.html</code>/<code className="font-mono">.txt</code>, cukup unggah file tersebut pada langkah 1 di atas (ExamGuard otomatis menyajikannya di root website).</li>
-                          <li>Klik <strong>Test Koneksi &amp; Aktifkan</strong> lalu <strong>Simpan Pengaturan Fraud Defense</strong>.</li>
+
+                          <li>
+                            <strong>Fraud Defense Site Key (Cara Mencarinya):</strong>
+                            <ul className="list-disc pl-5 mt-1 space-y-1 text-zinc-600">
+                              <li>Buka menu <strong>Security &gt; Fraud Defense (reCAPTCHA)</strong> &rarr; klik <strong>Create Key</strong> &rarr; pilih platform <strong>Website</strong>, lalu masukkan domain HTTPS Anda (tanpa <code className="font-mono">https://</code> dan tanpa <code className="font-mono">/</code>).</li>
+                              <li>Setelah Key berhasil dibuat, salin kode <strong>ID</strong> yang tampil di bagian atas halaman detail Key (contoh: <code className="font-mono bg-zinc-100 px-1 rounded">6LcjSEUuxxxxxxxxxxxxxxxxxxxxxxxxxxxisXGZmt</code>) lalu tempel ke kolom <strong>Fraud Defense Site Key</strong>.</li>
+                            </ul>
+                          </li>
+
+                          <li>
+                            <strong>API Key / Server Key (Cara Mendapatkannya):</strong>
+                            <ul className="list-disc pl-5 mt-1 space-y-1 text-zinc-600">
+                              <li><strong>Cara Cepat (Secret Key):</strong> Buka <strong>Fraud Defense &gt; tab Keys</strong> &rarr; klik <strong>Key detail</strong> pada Project Anda &rarr; klik <strong>Edit Key</strong> &rarr; salin <strong>&ldquo;Secret key&rdquo;</strong> lalu tempel ke kolom <strong>API Key / Server Key</strong>.</li>
+                              <li><strong>Alternatif (API Key Google Cloud):</strong> Aktifkan <strong>reCAPTCHA Enterprise API</strong> di <em>APIs &amp; Services &gt; Enabled APIs &amp; services</em>, lalu buat API key di <em>APIs &amp; Services &gt; Credentials &gt; + Create credentials &gt; API key</em> (batasi akses ke <em>reCAPTCHA Enterprise API</em>), kemudian salin dan tempel ke kolom <strong>API Key / Server Key</strong>.</li>
+                            </ul>
+                          </li>
+
+                          <li>
+                            <strong>File Verifikasi Domain (Opsional):</strong> Jika Google meminta verifikasi kepemilikan website menggunakan file <code className="font-mono">.html</code> atau <code className="font-mono">.txt</code>, unggah file tersebut pada <strong>Opsi 1</strong> di form Fraud Defense agar otomatis aktif di alamat root website Anda.
+                          </li>
+
+                          <li>
+                            <strong>Aktivasi:</strong> Klik <strong>Test Koneksi &amp; Aktifkan</strong>, lalu klik <strong>Simpan Pengaturan Fraud Defense</strong>.
+                          </li>
                         </ol>
                       </div>
 
@@ -16499,8 +16525,8 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
 
                 <div className="mb-2.5 flex flex-wrap justify-between items-center gap-2">
                   <div className="flex flex-wrap items-center gap-2">
-                    <label className="cursor-pointer text-[11px] text-zinc-700 bg-zinc-100 hover:bg-zinc-200 px-2.5 py-1.5 rounded-lg border border-zinc-300 flex items-center gap-1.5 font-medium transition-colors">
-                      <Upload className="w-3.5 h-3.5 text-zinc-600" />
+                    <label className="cursor-pointer text-[11px] text-white bg-blue-600 hover:bg-blue-700 active:bg-blue-800 px-3 py-1.5 rounded-lg border border-blue-600 shadow-xs flex items-center gap-1.5 font-semibold transition-all">
+                      <Upload className="w-3.5 h-3.5 text-white" />
                       <span>Upload Excel (.xlsx) / CSV</span>
                       <input
                         type="file"

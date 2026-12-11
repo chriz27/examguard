@@ -322,9 +322,13 @@ function unescapeXmlText(str) {
 function parseSharedStrings(xmlText) {
   const strings = [];
   if (!xmlText) return strings;
-  const siMatches = xmlText.match(/<si\b[^>]*>[\s\S]*?<\/si>/g) || [];
+  const siMatches = xmlText.match(/<si\b[^>]*\/>|<si\b[^>]*[^/]>[\s\S]*?<\/si>|<si>[\s\S]*?<\/si>/g) || [];
   for (const si of siMatches) {
-    const tMatches = si.match(/<t\b[^>]*>([\s\S]*?)<\/t>/g) || [];
+    if (si.endsWith('/>')) {
+      strings.push('');
+      continue;
+    }
+    const tMatches = si.match(/<t(?:\s+[^>]*[^/])?>([\s\S]*?)<\/t>/g) || [];
     const combined = tMatches
       .map((t) => unescapeXmlText(t.replace(/^<t\b[^>]*>/, '').replace(/<\/t>$/, '')))
       .join('');
@@ -335,19 +339,27 @@ function parseSharedStrings(xmlText) {
 
 function parseSheetRows(sheetXml, sharedStrings) {
   const rows = [];
-  const rowMatches = sheetXml.match(/<row\b[^>]*>[\s\S]*?<\/row>/g) || [];
+  const rowMatches = sheetXml.match(/<row\b[^>]*\/>|<row\b[^>]*[^/]>[\s\S]*?<\/row>|<row>[\s\S]*?<\/row>/g) || [];
   for (const rowXml of rowMatches) {
+    if (rowXml.endsWith('/>')) continue;
     const rowCells = [];
-    const cellMatches = rowXml.match(/<c\b[^>]*>[\s\S]*?<\/c>|<c\b[^>]*\/>/g) || [];
+    // Penting: cocokkan self-closing <c .../> TERLEBIH DAHULU agar sel kosong ber-style (mis. <c r="B2" s="1"/>)
+    // tidak menelan sel berikutnya (<c r="C2" ...>...</c>)!
+    const cellMatches = rowXml.match(/<c\b[^>]*\/>|<c\b[^>]*[^/]>[\s\S]*?<\/c>|<c>[\s\S]*?<\/c>/g) || [];
     for (const cellXml of cellMatches) {
       const refMatch = cellXml.match(/\br="([A-Za-z]+)\d+"/);
-      const typeMatch = cellXml.match(/\bt="([^"]+)"/);
       const colIdx = refMatch ? colLetterToIndex(refMatch[1]) : rowCells.length;
+      if (cellXml.endsWith('/>')) {
+        while (rowCells.length < colIdx) rowCells.push('');
+        rowCells[colIdx] = '';
+        continue;
+      }
+      const typeMatch = cellXml.match(/\bt="([^"]+)"/);
       const cellType = typeMatch ? typeMatch[1] : '';
 
       let value = '';
       if (cellType === 'inlineStr') {
-        const tMatches = cellXml.match(/<t\b[^>]*>([\s\S]*?)<\/t>/g) || [];
+        const tMatches = cellXml.match(/<t(?:\s+[^>]*[^/])?>([\s\S]*?)<\/t>/g) || [];
         value = tMatches
           .map((t) => unescapeXmlText(t.replace(/^<t\b[^>]*>/, '').replace(/<\/t>$/, '')))
           .join('');
