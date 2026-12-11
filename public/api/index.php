@@ -320,6 +320,13 @@ function initDatabaseSchema(PDO $pdo) {
     try {
         $pdo->exec("ALTER TABLE institution ADD COLUMN google_sheets_api_key TEXT DEFAULT ''");
     } catch (Exception $e) {}
+    // Migration Google Service Account (Forms API v1 & Sheets API v4)
+    try { $pdo->exec("ALTER TABLE institution ADD COLUMN google_sa_project_id TEXT DEFAULT ''"); } catch (Exception $e) {}
+    try { $pdo->exec("ALTER TABLE institution ADD COLUMN google_sa_client_email TEXT DEFAULT ''"); } catch (Exception $e) {}
+    try { $pdo->exec("ALTER TABLE institution ADD COLUMN google_sa_private_key TEXT DEFAULT ''"); } catch (Exception $e) {}
+    try { $pdo->exec("ALTER TABLE institution ADD COLUMN google_sa_enabled INTEGER NOT NULL DEFAULT 0"); } catch (Exception $e) {}
+    try { $pdo->exec("ALTER TABLE institution ADD COLUMN google_sa_verified INTEGER NOT NULL DEFAULT 0"); } catch (Exception $e) {}
+    try { $pdo->exec("ALTER TABLE institution ADD COLUMN google_sa_verified_at TEXT DEFAULT ''"); } catch (Exception $e) {}
     try {
         $pdo->exec("ALTER TABLE institution ADD COLUMN max_violations INTEGER NOT NULL DEFAULT 3");
     } catch (Exception $e) {}
@@ -445,7 +452,13 @@ function rowToInstitution($r) {
         'google_oauth_verified_at' => $r['google_oauth_verified_at'] ?? '',
         'lock_device_enabled' => intToBool($r['lock_device_enabled'] ?? 1),
         'ngrok_authtoken' => (($GLOBALS['callerRole'] ?? null) === 'admin') ? ($r['ngrok_authtoken'] ?? '') : '',
-        'google_sheets_api_key' => (($GLOBALS['callerRole'] ?? null) === 'admin') ? ($r['google_sheets_api_key'] ?? '') : '',
+        'google_sheets_api_key' => '',
+        'google_sa_project_id' => (($GLOBALS['callerRole'] ?? null) === 'admin') ? ($r['google_sa_project_id'] ?? '') : '',
+        'google_sa_client_email' => (($GLOBALS['callerRole'] ?? null) === 'admin') ? ($r['google_sa_client_email'] ?? '') : '',
+        'google_sa_has_key' => (($GLOBALS['callerRole'] ?? null) === 'admin') ? (!empty(trim((string)($r['google_sa_private_key'] ?? '')))) : false,
+        'google_sa_enabled' => intToBool($r['google_sa_enabled'] ?? 0),
+        'google_sa_verified' => intToBool($r['google_sa_verified'] ?? 0),
+        'google_sa_verified_at' => (($GLOBALS['callerRole'] ?? null) === 'admin') ? ($r['google_sa_verified_at'] ?? '') : '',
         'recaptcha_project_id' => $r['recaptcha_project_id'] ?? '',
         'recaptcha_verify_filename' => $r['recaptcha_verify_filename'] ?? '',
         'recaptcha_verify_content' => $r['recaptcha_verify_content'] ?? '',
@@ -2710,7 +2723,7 @@ try {
 
         $sensitiveFields = [
             'password', 'google_client_secret', 'recaptcha_secret_key',
-            'ngrok_authtoken', 'cloudflare_tunnel_token', 'google_sheets_api_key',
+            'ngrok_authtoken', 'cloudflare_tunnel_token', 'google_sheets_api_key', 'google_sa_private_key',
             'login_token', 'token_hash', 'signature', 'google_id',
             'exam_token', 'finish_token',
         ];
@@ -2960,7 +2973,163 @@ try {
             sendJson(['success' => true, 'examSessionId' => $sessionId, 'status' => $status]);
         }
 
-        // POST /scores/pull (Tarik data Google Sheets API)
+        // Helper Google Service Account (JWT RS256) untuk Google Forms API v1 & Google Sheets API v4
+        $egBase64Url = function($data) {
+            return rtrim(strtr(base64_encode($data), '+/', '-_'), '=');
+        };
+
+        $egValidateGoogleSA = function($raw) {
+            $obj = is_string($raw) ? json_decode(trim($raw), true) : $raw;
+            if (!is_array($obj)) {
+                return ['valid' => false, 'error' => 'Format file bukan JSON yang valid.'];
+            }
+            if (($obj['type'] ?? '') !== 'service_account') {
+                return ['valid' => false, 'error' => 'Tipe kredensial tidak sesuai. Wajib file JSON Service Account ("type": "service_account").'];
+            }
+            $projectId = trim((string)($obj['project_id'] ?? ''));
+            $clientEmail = strtolower(trim((string)($obj['client_email'] ?? '')));
+            $privateKey = trim(str_replace('\\n', "\n", (string)($obj['private_key'] ?? '')));
+            if ($projectId === '') {
+                return ['valid' => false, 'error' => 'Field "project_id" tidak ditemukan di dalam file JSON.'];
+            }
+            if ($clientEmail === '' || substr($clientEmail, -20) !== '.gserviceaccount.com') {
+                return ['valid' => false, 'error' => 'Field "client_email" harus berupa email Service Account (*.gserviceaccount.com).'];
+            }
+            if ($privateKey === '' || strpos($privateKey, '-----BEGIN') === false || strpos($privateKey, 'PRIVATE KEY-----') === false) {
+                return ['valid' => false, 'error' => 'Field "private_key" bukan format kunci privat PEM yang sah.'];
+            }
+            if (!function_exists('openssl_sign')) {
+                return ['valid' => false, 'error' => 'Ekstensi PHP OpenSSL belum aktif di server hosting.'];
+            }
+            $sig = '';
+            $ok = @openssl_sign('examguard-sa-key-check', $sig, $privateKey, OPENSSL_ALGO_SHA256);
+            if (!$ok) {
+                return ['valid' => false, 'error' => 'Private key RSA tidak valid atau rusak.'];
+            }
+            return [
+                'valid' => true,
+                'data' => [
+                    'project_id' => $projectId,
+                    'client_email' => $clientEmail,
+                    'private_key' => $privateKey,
+                ],
+            ];
+        };
+
+        $egGetGoogleSAToken = function($instRow, $scopes = null) use ($egBase64Url) {
+            $clientEmail = strtolower(trim((string)($instRow['google_sa_client_email'] ?? '')));
+            $privateKey = trim(str_replace('\\n', "\n", (string)($instRow['google_sa_private_key'] ?? '')));
+            if ($clientEmail === '' || $privateKey === '') {
+                return ['ok' => false, 'error' => 'Google Service Account belum dikonfigurasi. Unggah file JSON Service Account di Pengaturan → Pengaturan Google.'];
+            }
+            if (!function_exists('openssl_sign')) {
+                return ['ok' => false, 'error' => 'Ekstensi PHP OpenSSL belum aktif di server hosting.'];
+            }
+            $scopeList = is_array($scopes) && count($scopes) > 0 ? $scopes : [
+                'https://www.googleapis.com/auth/forms.body.readonly',
+                'https://www.googleapis.com/auth/forms.responses.readonly',
+                'https://www.googleapis.com/auth/spreadsheets',
+            ];
+            $now = time();
+            $header = $egBase64Url(json_encode(['alg' => 'RS256', 'typ' => 'JWT']));
+            $claim = $egBase64Url(json_encode([
+                'iss' => $clientEmail,
+                'scope' => implode(' ', $scopeList),
+                'aud' => 'https://oauth2.googleapis.com/token',
+                'iat' => $now,
+                'exp' => $now + 3600,
+            ]));
+            $signingInput = $header . '.' . $claim;
+            $signature = '';
+            if (!@openssl_sign($signingInput, $signature, $privateKey, OPENSSL_ALGO_SHA256)) {
+                return ['ok' => false, 'error' => 'Gagal menandatangani JWT Service Account.'];
+            }
+            $assertion = $signingInput . '.' . $egBase64Url($signature);
+            $postFields = http_build_query([
+                'grant_type' => 'urn:ietf:params:oauth:grant-type:jwt-bearer',
+                'assertion' => $assertion,
+            ]);
+
+            $raw = false;
+            if (function_exists('curl_init')) {
+                $ch = curl_init('https://oauth2.googleapis.com/token');
+                curl_setopt($ch, CURLOPT_POST, true);
+                curl_setopt($ch, CURLOPT_POSTFIELDS, $postFields);
+                curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
+                curl_setopt($ch, CURLOPT_TIMEOUT, 15);
+                curl_setopt($ch, CURLOPT_HTTPHEADER, ['Content-Type: application/x-www-form-urlencoded']);
+                $raw = curl_exec($ch);
+                curl_close($ch);
+            } else {
+                $ctx = stream_context_create([
+                    'http' => [
+                        'method' => 'POST',
+                        'header' => "Content-Type: application/x-www-form-urlencoded\r\n",
+                        'content' => $postFields,
+                        'timeout' => 15,
+                        'ignore_errors' => true,
+                    ],
+                ]);
+                $raw = @file_get_contents('https://oauth2.googleapis.com/token', false, $ctx);
+            }
+            if ($raw === false) {
+                return ['ok' => false, 'error' => 'Gagal menghubungi server autentikasi Google OAuth2.'];
+            }
+            $data = json_decode($raw, true);
+            if (!is_array($data) || empty($data['access_token'])) {
+                $msg = $data['error_description'] ?? $data['error'] ?? 'Token tidak diterima';
+                return ['ok' => false, 'error' => 'Gagal autentikasi Google Service Account: ' . $msg];
+            }
+            return ['ok' => true, 'access_token' => $data['access_token']];
+        };
+
+        // POST /google-sa/upload (Unggah & Validasi 1 File Service Account JSON)
+        if ($endpoint === 'google-sa/upload' && $method === 'POST') {
+            if (($GLOBALS['callerRole'] ?? null) === 'proctor' || (($GLOBALS['callerRole'] ?? null) !== null && ($GLOBALS['callerRole'] ?? null) !== 'admin')) {
+                sendJson(['error' => 'Akses Ditolak: Hanya Super Admin yang dapat mengunggah Google Service Account.'], 403);
+            }
+            $rawJson = $body['serviceAccountJson'] ?? ($body['json'] ?? $body);
+            $check = $egValidateGoogleSA($rawJson);
+            if (!$check['valid']) {
+                sendJson(['success' => false, 'error' => $check['error']], 400);
+            }
+            $nowIso = date('c');
+            $stmtSa = $pdo->prepare("UPDATE institution SET google_sa_project_id = ?, google_sa_client_email = ?, google_sa_private_key = ?, google_sa_enabled = 0, google_sa_verified = 0, google_sa_verified_at = '', google_sheets_api_key = '', updated_at = ? WHERE id = 'singleton'");
+            $stmtSa->execute([$check['data']['project_id'], $check['data']['client_email'], $check['data']['private_key'], $nowIso]);
+            $instRow = $pdo->query("SELECT * FROM institution WHERE id = 'singleton'")->fetch();
+            sendJson(['success' => true, 'institution' => rowToInstitution($instRow)]);
+        }
+
+        // POST /google-sa/test (Uji Penukaran Token Nyata ke Google OAuth2 & Aktifkan)
+        if ($endpoint === 'google-sa/test' && $method === 'POST') {
+            if (($GLOBALS['callerRole'] ?? null) === 'proctor' || (($GLOBALS['callerRole'] ?? null) !== null && ($GLOBALS['callerRole'] ?? null) !== 'admin')) {
+                sendJson(['error' => 'Akses Ditolak: Hanya Super Admin yang dapat menguji Google Service Account.'], 403);
+            }
+            $instRow = $pdo->query("SELECT * FROM institution WHERE id = 'singleton'")->fetch();
+            $tok = $egGetGoogleSAToken($instRow);
+            if (!$tok['ok']) {
+                sendJson(['success' => false, 'error' => $tok['error']], 400);
+            }
+            $nowIso = date('c');
+            $stmtSa = $pdo->prepare("UPDATE institution SET google_sa_enabled = 1, google_sa_verified = 1, google_sa_verified_at = ?, updated_at = ? WHERE id = 'singleton'");
+            $stmtSa->execute([$nowIso, $nowIso]);
+            $updated = $pdo->query("SELECT * FROM institution WHERE id = 'singleton'")->fetch();
+            sendJson(['success' => true, 'verified_at' => $nowIso, 'institution' => rowToInstitution($updated)]);
+        }
+
+        // DELETE /google-sa (Hapus Kredensial Service Account)
+        if ($endpoint === 'google-sa' && $method === 'DELETE') {
+            if (($GLOBALS['callerRole'] ?? null) === 'proctor' || (($GLOBALS['callerRole'] ?? null) !== null && ($GLOBALS['callerRole'] ?? null) !== 'admin')) {
+                sendJson(['error' => 'Akses Ditolak: Hanya Super Admin yang dapat menghapus Google Service Account.'], 403);
+            }
+            $nowIso = date('c');
+            $stmtSa = $pdo->prepare("UPDATE institution SET google_sa_project_id = '', google_sa_client_email = '', google_sa_private_key = '', google_sa_enabled = 0, google_sa_verified = 0, google_sa_verified_at = '', google_sheets_api_key = '', updated_at = ? WHERE id = 'singleton'");
+            $stmtSa->execute([$nowIso]);
+            $updated = $pdo->query("SELECT * FROM institution WHERE id = 'singleton'")->fetch();
+            sendJson(['success' => true, 'institution' => rowToInstitution($updated)]);
+        }
+
+        // POST /scores/pull (Tarik data Google Sheets API v4 via Service Account Private)
         if ($endpoint === 'scores/pull' && $method === 'POST') {
             $examSessionId = $body['examSessionId'] ?? '';
             $stmtExam = $pdo->prepare("SELECT * FROM exam_sessions WHERE id = ?");
@@ -2974,9 +3143,9 @@ try {
             }
 
             $inst = $pdo->query("SELECT * FROM institution WHERE id = 'singleton'")->fetch();
-            $apiKey = trim($inst['google_sheets_api_key'] ?? '');
-            if (empty($apiKey)) {
-                sendJson(['error' => 'Google Sheets API Key belum dikonfigurasi di Pengaturan Instansi.'], 400);
+            $saTok = $egGetGoogleSAToken($inst);
+            if (!$saTok['ok']) {
+                sendJson(['error' => $saTok['error']], 400);
             }
 
             $targetUrl = trim($body['spreadsheetUrl'] ?? ($exam['respon_base_url'] ?? ''));
@@ -2987,26 +3156,37 @@ try {
             }
 
             $range = urlencode($body['range'] ?? 'Form Responses 1!A1:Z500');
-            $sheetsApiUrl = "https://sheets.googleapis.com/v4/spreadsheets/{$spreadsheetId}/values/{$range}?key={$apiKey}";
+            $sheetsApiUrl = "https://sheets.googleapis.com/v4/spreadsheets/{$spreadsheetId}/values/{$range}";
 
-            $ctx = stream_context_create([
-                'http' => [
-                    'timeout' => 15,
-                    'ignore_errors' => true
-                ],
-                'ssl' => [
-                    'verify_peer' => false,
-                    'verify_peer_name' => false
-                ]
-            ]);
-
-            $jsonResponse = @file_get_contents($sheetsApiUrl, false, $ctx);
+            $jsonResponse = false;
+            if (function_exists('curl_init')) {
+                $ch = curl_init($sheetsApiUrl);
+                curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
+                curl_setopt($ch, CURLOPT_TIMEOUT, 15);
+                curl_setopt($ch, CURLOPT_HTTPHEADER, ['Authorization: Bearer ' . $saTok['access_token']]);
+                $jsonResponse = curl_exec($ch);
+                curl_close($ch);
+            } else {
+                $ctx = stream_context_create([
+                    'http' => [
+                        'timeout' => 15,
+                        'ignore_errors' => true,
+                        'header' => "Authorization: Bearer {$saTok['access_token']}\r\n",
+                    ],
+                ]);
+                $jsonResponse = @file_get_contents($sheetsApiUrl, false, $ctx);
+            }
             if ($jsonResponse === false) {
                 sendJson(['error' => 'Gagal menghubungi server Google Sheets API.'], 500);
             }
 
             $gData = json_decode($jsonResponse, true);
             if (!empty($gData['error'])) {
+                $errCode = (int)($gData['error']['code'] ?? 400);
+                $botEmail = $inst['google_sa_client_email'] ?? '';
+                if ($errCode === 403 || $errCode === 404) {
+                    sendJson(['error' => 'Akses Spreadsheet ditolak. Pastikan file Spreadsheet sudah dibagikan (Share) ke email bot: ' . $botEmail], 403);
+                }
                 sendJson(['error' => 'Google Sheets API: ' . ($gData['error']['message'] ?? 'Error')], 400);
             }
 

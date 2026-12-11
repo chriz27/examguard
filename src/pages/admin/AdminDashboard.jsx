@@ -154,16 +154,18 @@ function RecaptchaBrandIcon({ className = "w-5 h-5", active = true }) {
   );
 }
 
-// Icon Google Drive Resmi
-function GoogleDriveBrandIcon({ className = "w-5 h-5", active = true }) {
+// Icon Google Forms Resmi
+function GoogleFormsBrandIcon({ className = "w-5 h-5", active = true }) {
   return (
-    <svg className={`${className} transition-all duration-200 ${active ? '' : 'grayscale opacity-40'}`} viewBox="0 0 87.3 78" fill="none">
-      <path d="m6.6 66.85 3.85 6.65c.8 1.4 1.95 2.5 3.3 3.3l13.75-23.8H0c0 1.55.4 3.1 1.2 4.5z" fill="#0066DA" />
-      <path d="M43.65 25 29.9 1.2C28.55 2 27.4 3.1 26.6 4.5L1.2 48.55h27.5z" fill="#00AC47" />
-      <path d="M73.55 76.8c1.35-.8 2.5-1.9 3.3-3.3l1.6-2.75 7.65-13.25c.8-1.4 1.2-2.95 1.2-4.5H59.8l5.85 10.15z" fill="#EA4335" />
-      <path d="M43.65 25 57.4 1.2C56.05.4 54.5 0 52.9 0H34.4c-1.6 0-3.15.4-4.5 1.2z" fill="#00832D" />
-      <path d="M59.8 53H27.5L13.75 76.8c1.35.8 2.9 1.2 4.5 1.2h50.8c1.6 0 3.15-.4 4.5-1.2z" fill="#2684FC" />
-      <path d="M73.4 26.5 60.7 4.5C59.9 3.1 58.75 2 57.4 1.2L43.65 25l16.15 28h27.5c0-1.55-.4-3.1-1.2-4.5z" fill="#FFBA00" />
+    <svg className={`${className} transition-all duration-200 ${active ? '' : 'grayscale opacity-40'}`} viewBox="0 0 48 48" fill="none">
+      <path d="M37 42H11C9.34 42 8 40.66 8 39V9C8 7.34 9.34 6 11 6H29L40 17V39C40 40.66 38.66 42 37 42Z" fill="#673AB7" />
+      <path d="M29 6V17H40L29 6Z" fill="#B39DDB" />
+      <circle cx="17" cy="24" r="1.8" fill="#FFFFFF" />
+      <rect x="21" y="22.8" width="11" height="2.4" rx="1.2" fill="#FFFFFF" />
+      <circle cx="17" cy="30" r="1.8" fill="#FFFFFF" />
+      <rect x="21" y="28.8" width="11" height="2.4" rx="1.2" fill="#FFFFFF" />
+      <circle cx="17" cy="36" r="1.8" fill="#FFFFFF" />
+      <rect x="21" y="34.8" width="8" height="2.4" rx="1.2" fill="#FFFFFF" />
     </svg>
   );
 }
@@ -530,6 +532,11 @@ export default function AdminDashboard({ currentUser, onLogout }) {
 
   // State Intip Token Selesai (Klik Tahan untuk Mengintip Token Asli)
   const [isHoldingFinishToken, setIsHoldingFinishToken] = useState(false);
+  // State Google Service Account (1 File JSON untuk Google Forms API & Google Sheets API)
+  const [isGoogleSACardOpen, setIsGoogleSACardOpen] = useState(false);
+  const [uploadingGoogleSA, setUploadingGoogleSA] = useState(false);
+  const [testingGoogleSA, setTestingGoogleSA] = useState(false);
+  const [showGoogleSAGuideModal, setShowGoogleSAGuideModal] = useState(false);
   // Form Draft Lock: Mencegah snapshot polling background menimpa perubahan input instansi sebelum tombol Simpan ditekan
   const isInstitutionDirtyRef = useRef(false);
   const isUserInteractingRef = useRef(false);
@@ -2535,6 +2542,98 @@ export default function AdminDashboard({ currentUser, onLogout }) {
       setTestingOAuth(false);
       showNotification(`Verifikasi Google OAuth gagal: ${err.message || 'Periksa Client ID atau akses internet.'}`, 'error');
     }
+  };
+
+  // Handler Google Service Account (1 File JSON untuk Google Forms API v1 & Google Sheets API v4)
+  const handleUploadGoogleServiceAccountJson = async (e) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    if (!file.name.toLowerCase().endsWith('.json')) {
+      showNotification('File wajib berformat .json (file kunci Service Account dari Google Cloud Console).', 'error');
+      return;
+    }
+    setUploadingGoogleSA(true);
+    try {
+      const text = await file.text();
+      let parsed;
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        showNotification('Isi file bukan format JSON yang valid.', 'error');
+        return;
+      }
+      if (parsed?.type !== 'service_account') {
+        showNotification('File JSON bukan kredensial Service Account ("type": "service_account"). Jangan gunakan file OAuth Client JSON.', 'error');
+        return;
+      }
+      const res = await dbService.uploadGoogleServiceAccount(parsed);
+      if (res?.success && res.institution) {
+        const updated = { ...institution, ...res.institution };
+        setInstitution(updated);
+        storageService.updateInstitution(updated);
+        showNotification(`File Service Account (${res.institution.google_sa_client_email}) valid & tersimpan. Klik "Test Koneksi & Aktifkan" untuk verifikasi.`, 'success');
+      } else {
+        showNotification(res?.error || 'Gagal menyimpan file Service Account JSON.', 'error');
+      }
+    } catch (err) {
+      showNotification(err?.message || 'Gagal mengunggah file Service Account JSON.', 'error');
+    } finally {
+      setUploadingGoogleSA(false);
+    }
+  };
+
+  const handleTestGoogleServiceAccount = async () => {
+    if (!institution?.google_sa_client_email || !institution?.google_sa_has_key) {
+      showNotification('Unggah file JSON Google Service Account terlebih dahulu.', 'warning');
+      return;
+    }
+    setTestingGoogleSA(true);
+    try {
+      const res = await dbService.testGoogleServiceAccount();
+      if (res?.success && res.institution) {
+        const updated = { ...institution, ...res.institution };
+        setInstitution(updated);
+        storageService.updateInstitution(updated);
+        showNotification(`✓ Google Service Account TERVERIFIKASI! Siap untuk Google Forms API & Google Sheets API.`, 'success');
+      } else {
+        showNotification(res?.error || 'Verifikasi Google Service Account gagal.', 'error');
+      }
+    } catch (err) {
+      showNotification(err?.message || 'Gagal menguji koneksi Google Service Account.', 'error');
+    } finally {
+      setTestingGoogleSA(false);
+    }
+  };
+
+  const handleClearGoogleServiceAccount = () => {
+    openConfirm({
+      title: 'Hapus Kredensial Google Service Account?',
+      message: 'File kunci Service Account (untuk Google Forms API & Google Sheets API) akan dihapus permanen dari server. Anda dapat mengunggah file JSON baru kapan saja.',
+      confirmText: 'Ya, Hapus Kredensial',
+      variant: 'danger',
+      onConfirm: async () => {
+        try {
+          const res = await dbService.clearGoogleServiceAccount();
+          const updated = {
+            ...institution,
+            ...(res?.institution || {}),
+            google_sa_project_id: '',
+            google_sa_client_email: '',
+            google_sa_has_key: false,
+            google_sa_enabled: false,
+            google_sa_verified: false,
+            google_sa_verified_at: '',
+            google_sheets_api_key: '',
+          };
+          setInstitution(updated);
+          storageService.updateInstitution(updated);
+          showNotification('Kredensial Google Service Account berhasil dihapus.', 'info');
+        } catch (err) {
+          showNotification(err?.message || 'Gagal menghapus kredensial Service Account.', 'error');
+        }
+      },
+    });
   };
 
   const handleResetGoogleOAuth = () => {
@@ -12884,7 +12983,7 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                           </span>
                         </div>
                         <p className="text-xs text-zinc-500 mt-0.5">
-                          Pusat konfigurasi Google OAuth, Google reCAPTCHA, Google API Drive, & Google API Spreadsheet
+                          Pusat konfigurasi Google OAuth, Fraud Defense, Google API Form, &amp; Google API Spreadsheet
                         </p>
                       </div>
                     </div>
@@ -12893,10 +12992,11 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                       <span className="text-xs font-semibold text-zinc-600 bg-zinc-100/80 px-2.5 py-1 rounded-lg border border-zinc-200/70">
                         {
                           [
-                            Boolean(institution.google_oauth_enabled && institution.google_client_id),
-                            Boolean(institution.recaptcha_enabled && institution.recaptcha_site_key)
+                            Boolean(institution.google_oauth_verified && institution.google_oauth_enabled && institution.google_client_id),
+                            Boolean(institution.recaptcha_enabled && institution.recaptcha_site_key),
+                            Boolean(institution.google_sa_verified && institution.google_sa_enabled && institution.google_sa_client_email),
                           ].filter(Boolean).length
-                        } / 4 Aktif
+                        } / 3 Aktif
                       </span>
                       <button
                         type="button"
@@ -13588,163 +13688,205 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                         )}
                       </div>
 
-                      {/* SUBACCORDION 3: GOOGLE API DRIVE (COMING SOON) */}
-                      <div className="bg-zinc-50/70 border border-zinc-200/80 rounded-xl p-4.5 sm:p-5 transition-all">
-                        <div className={`flex flex-col sm:flex-row sm:items-center justify-between gap-4 transition-all ${isDriveCardOpen ? 'pb-4 border-b border-zinc-200/70' : ''}`}>
+                      {/* SUBACCORDION 3: GOOGLE API FORM & SPREADSHEET (1 SERVICE ACCOUNT JSON PRIVATE) */}
+                      <div
+                        className={`bg-zinc-50/70 border rounded-xl p-4.5 sm:p-5 transition-all ${
+                          institution.google_sa_verified && institution.google_sa_enabled && institution.google_sa_client_email
+                            ? 'border-purple-200/90 bg-purple-50/15 ring-1 ring-purple-100/60'
+                            : 'border-zinc-200/80'
+                        }`}
+                      >
+                        <div className={`flex flex-col sm:flex-row sm:items-center justify-between gap-4 transition-all ${isGoogleSACardOpen ? 'pb-4 border-b border-zinc-200/70' : ''}`}>
                           <div
-                            onClick={() => setIsDriveCardOpen(prev => !prev)}
+                            onClick={() => setIsGoogleSACardOpen(prev => !prev)}
                             className="flex items-center gap-3.5 cursor-pointer select-none group flex-1"
-                            title={isDriveCardOpen ? 'Klik untuk menciutkan detail Google Drive' : 'Klik untuk melihat detail rencana fitur'}
+                            title={isGoogleSACardOpen ? 'Klik untuk menciutkan setelan Google API Form & Spreadsheet' : 'Klik untuk membuka setelan Google API Form & Spreadsheet'}
                           >
-                            <div className="w-10 h-10 rounded-xl bg-white border border-zinc-200 flex items-center justify-center shrink-0">
-                              <GoogleDriveBrandIcon className="w-5 h-5" active={false} />
-                            </div>
-                            <div>
-                              <div className="flex items-center gap-2">
-                                <h4 className="text-xs font-bold text-zinc-900 group-hover:text-blue-600 transition-colors">
-                                  Google API Drive
-                                </h4>
-                                <span className="px-2 py-0.5 rounded-full text-[9px] font-semibold bg-amber-50 text-amber-700 border border-amber-200">
-                                  Coming Soon
-                                </span>
-                              </div>
-                              <p className="text-[11px] text-zinc-500 mt-0.5">
-                                Integrasi penyimpanan berkas soal & cadangan otomatis ke Google Drive sekolah
-                              </p>
-                            </div>
-                          </div>
-
-                          {/* Sakelar Cepat (Disabled) & Tombol SubAccordion Drive */}
-                          <div className="flex items-center gap-2.5 shrink-0 self-end sm:self-center">
-                            <button
-                              type="button"
-                              role="switch"
-                              aria-checked={false}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                showNotification('Fitur Google API Drive sedang dalam tahap pengembangan (Coming Soon).', 'info');
-                              }}
-                              className="relative inline-flex h-6 w-11 shrink-0 cursor-not-allowed rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out bg-zinc-200 opacity-60"
-                              title="Fitur Google API Drive segera hadir"
+                            <div
+                              className={`w-11 h-10 rounded-xl flex items-center justify-center gap-0.5 shrink-0 transition-all ${
+                                institution.google_sa_verified && institution.google_sa_enabled && institution.google_sa_client_email
+                                  ? 'bg-purple-50 border border-purple-200 shadow-2xs'
+                                  : 'bg-white border border-zinc-200'
+                              }`}
                             >
-                              <span className="pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow-md transition duration-200 ease-in-out translate-x-0" />
-                            </button>
-
-                            <button
-                              type="button"
-                              onClick={() => setIsDriveCardOpen(prev => !prev)}
-                              className="p-1.5 rounded-lg border border-zinc-200 bg-white hover:bg-zinc-100 active:bg-zinc-200 text-zinc-600 hover:text-zinc-900 shadow-2xs transition-all cursor-pointer flex items-center justify-center"
-                              title={isDriveCardOpen ? 'Tutup Detail Google Drive' : 'Buka Detail Google Drive'}
-                              aria-label={isDriveCardOpen ? 'Tutup Detail Google Drive' : 'Buka Detail Google Drive'}
-                            >
-                              {isDriveCardOpen ? <ChevronUp className="w-3.5 h-3.5 text-zinc-600" /> : <ChevronDown className="w-3.5 h-3.5 text-zinc-600" />}
-                            </button>
-                          </div>
-                        </div>
-
-                        {isDriveCardOpen && (
-                          <div className="pt-3.5 space-y-3 animate-in fade-in slide-in-from-top-2 duration-200">
-                            <div className="p-4 rounded-xl bg-gradient-to-br from-amber-50/60 to-white border border-amber-200/80 text-xs text-zinc-700 space-y-2">
-                              <div className="flex items-center gap-2 text-amber-800 font-semibold">
-                                <Info className="w-4 h-4 text-amber-600 shrink-0" />
-                                <span>Fitur Google Drive API Segera Hadir di Rilis Berikutnya</span>
-                              </div>
-                              <p className="text-[11px] text-zinc-600 leading-relaxed">
-                                Fitur ini memungkinkan ExamGuard tersinkronisasi langsung dengan Google Drive institusi Anda untuk:
-                              </p>
-                              <ul className="list-disc pl-5 text-[11px] text-zinc-600 space-y-1">
-                                <li><strong>Pencadangan Otomatis:</strong> Arsip database ujian dan file konfigurasi langsung terunggah ke Google Drive Anda secara berkala.</li>
-                                <li><strong>Sinkronisasi Lampiran Soal:</strong> Mengambil file gambar, audio, dan dokumen soal langsung dari folder Google Drive tanpa membebani storage server hosting.</li>
-                                <li><strong>Shared Drive Sekolah:</strong> Dukungan penuh Google Workspace for Education.</li>
-                              </ul>
-                            </div>
-                          </div>
-                        )}
-                      </div>
-
-                      {/* SUBACCORDION 4: GOOGLE API SPREADSHEET (AKTIF v1.4) */}
-                      <div className="bg-zinc-50/70 border border-zinc-200/80 rounded-xl p-4.5 sm:p-5 transition-all">
-                        <div className={`flex flex-col sm:flex-row sm:items-center justify-between gap-4 transition-all ${isSheetsCardOpen ? 'pb-4 border-b border-zinc-200/70' : ''}`}>
-                          <div
-                            onClick={() => setIsSheetsCardOpen(prev => !prev)}
-                            className="flex items-center gap-3.5 cursor-pointer select-none group flex-1"
-                            title={isSheetsCardOpen ? 'Klik untuk menciutkan detail Google Spreadsheet' : 'Klik untuk membuka setelan API'}
-                          >
-                            <div className="w-10 h-10 rounded-xl bg-white border border-zinc-200 flex items-center justify-center shrink-0">
-                              <GoogleSheetsBrandIcon className="w-5 h-5" active={Boolean(institution.google_sheets_api_key)} />
-                            </div>
-                            <div>
-                              <div className="flex items-center gap-2">
-                                <h4 className="text-xs font-bold text-zinc-900 group-hover:text-emerald-600 transition-colors">
-                                  Google API Spreadsheet
-                                </h4>
-                                <span className={`px-2 py-0.5 rounded-full text-[9px] font-semibold ${
-                                  institution.google_sheets_api_key
-                                    ? 'bg-emerald-100 text-emerald-800 border border-emerald-300'
-                                    : 'bg-zinc-200 text-zinc-700'
-                                }`}>
-                                  {institution.google_sheets_api_key ? 'Aktif (Siap Tarik Data)' : 'Belum Diatur'}
-                                </span>
-                              </div>
-                              <p className="text-[11px] text-zinc-500 mt-0.5">
-                                Integrasi penarikan skor, respon gform (timestamp, email, skor) langsung ke menu Rekap Nilai
-                              </p>
-                            </div>
-                          </div>
-
-                          <div className="flex items-center gap-2.5 shrink-0 self-end sm:self-center">
-                            <button
-                              type="button"
-                              onClick={() => setIsSheetsCardOpen(prev => !prev)}
-                              className="p-1.5 rounded-lg border border-zinc-200 bg-white hover:bg-zinc-100 active:bg-zinc-200 text-zinc-600 hover:text-zinc-900 shadow-2xs transition-all cursor-pointer flex items-center justify-center"
-                              title={isSheetsCardOpen ? 'Tutup Detail Google Spreadsheet' : 'Buka Detail Google Spreadsheet'}
-                            >
-                              {isSheetsCardOpen ? <ChevronUp className="w-3.5 h-3.5 text-zinc-600" /> : <ChevronDown className="w-3.5 h-3.5 text-zinc-600" />}
-                            </button>
-                          </div>
-                        </div>
-
-                        {isSheetsCardOpen && (
-                          <div className="pt-3.5 space-y-4 animate-in fade-in slide-in-from-top-2 duration-200 text-xs">
-                            <div className="p-3.5 rounded-xl bg-emerald-50/60 border border-emerald-200 text-xs text-zinc-700 space-y-2">
-                              <div className="flex items-center gap-2 text-emerald-800 font-semibold">
-                                <Info className="w-4 h-4 text-emerald-600 shrink-0" />
-                                <span>Integrasi Google Sheets API v4</span>
-                              </div>
-                              <p className="text-[11px] text-zinc-600 leading-relaxed">
-                                Fitur ini digunakan untuk menarik data rekap skor Google Form secara instan.
-                                Buat API Key di <strong>Google Cloud Console</strong> dengan mengaktifkan <strong>Google Sheets API</strong>.
-                                Pastikan file Spreadsheet diatur izin share-nya ke: <em>"Siapa saja yang memiliki link dapat melihat"</em>.
-                              </p>
-                            </div>
-
-                            <div className="space-y-1.5">
-                              <label className="block text-xs font-bold text-zinc-800">
-                                Google Sheets API Key <span className="text-rose-500">*</span>
-                              </label>
-                              <input
-                                type="text"
-                                value={institution.google_sheets_api_key || ''}
-                                onChange={(e) => setInstitution({ ...institution, google_sheets_api_key: e.target.value })}
-                                placeholder="AIzaSy..."
-                                className="w-full px-3.5 py-2.5 bg-white border border-zinc-300 rounded-xl text-xs font-mono focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500"
+                              <GoogleFormsBrandIcon
+                                className="w-4 h-4"
+                                active={Boolean(institution.google_sa_verified && institution.google_sa_enabled)}
                               />
-                              <p className="text-[10.5px] text-zinc-500">
-                                Kunci API ini hanya disimpan aman di database server untuk keperluan penarikan skor.
+                              <GoogleSheetsBrandIcon
+                                className="w-4 h-4"
+                                active={Boolean(institution.google_sa_verified && institution.google_sa_enabled)}
+                              />
+                            </div>
+                            <div>
+                              <div className="flex items-center gap-2 flex-wrap">
+                                <h4 className="text-xs font-bold text-zinc-900 group-hover:text-purple-700 transition-colors">
+                                  Google API Form &amp; Spreadsheet (Service Account)
+                                </h4>
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setShowGoogleSAGuideModal(true);
+                                  }}
+                                  className="inline-flex items-center justify-center w-5 h-5 rounded-full bg-purple-50 hover:bg-purple-100 text-purple-700 border border-purple-200 transition-colors cursor-pointer"
+                                  title="Panduan membuat 1 file Service Account JSON untuk Google Forms API & Google Sheets API"
+                                  aria-label="Panduan konfigurasi Google Service Account"
+                                >
+                                  <Info className="w-3 h-3" />
+                                </button>
+                                {institution.google_sa_verified && institution.google_sa_enabled && institution.google_sa_client_email && (
+                                  <span className="px-2 py-0.5 rounded-full text-[9px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">
+                                    Terverifikasi
+                                  </span>
+                                )}
+                              </div>
+                              <p className="text-[11px] text-zinc-500 mt-0.5">
+                                1 kredensial Service Account JSON aman (Private) untuk Google Forms API v1 &amp; Google Sheets API v4
                               </p>
                             </div>
+                          </div>
 
-                            <div className="flex justify-end pt-2">
+                          <div className="flex items-center gap-2.5 shrink-0 self-end sm:self-center">
+                            <button
+                              type="button"
+                              onClick={() => setIsGoogleSACardOpen(prev => !prev)}
+                              className="p-1.5 rounded-lg border border-zinc-200 bg-white hover:bg-zinc-100 active:bg-zinc-200 text-zinc-600 hover:text-zinc-900 shadow-2xs transition-all cursor-pointer flex items-center justify-center"
+                              title={isGoogleSACardOpen ? 'Tutup Detail Google API Form & Spreadsheet' : 'Buka Detail Google API Form & Spreadsheet'}
+                              aria-label={isGoogleSACardOpen ? 'Tutup Detail Google API Form & Spreadsheet' : 'Buka Detail Google API Form & Spreadsheet'}
+                            >
+                              {isGoogleSACardOpen ? <ChevronUp className="w-3.5 h-3.5 text-zinc-600" /> : <ChevronDown className="w-3.5 h-3.5 text-zinc-600" />}
+                            </button>
+                          </div>
+                        </div>
+
+                        {isGoogleSACardOpen && (
+                          <div className="pt-3.5 space-y-4 animate-in fade-in slide-in-from-top-2 duration-200 text-xs">
+                            {/* Banner status Service Account */}
+                            {institution.google_sa_verified && institution.google_sa_enabled && institution.google_sa_client_email ? (
+                              <div className="p-3.5 rounded-xl bg-emerald-50/70 border border-emerald-200/90 text-xs text-emerald-900 flex items-start gap-2.5">
+                                <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+                                <div>
+                                  <strong>Google Service Account Terverifikasi:</strong> Project <code className="font-mono font-semibold">{institution.google_sa_project_id || '-'}</code> aktif melayani <strong>Google Forms API</strong> &amp; <strong>Google Sheets API</strong> secara private (tanpa membuka link publik).
+                                </div>
+                              </div>
+                            ) : (
+                              <div className="p-3.5 rounded-xl bg-zinc-50 border border-zinc-200 text-xs text-zinc-600 flex items-start gap-2.5">
+                                <AlertCircle className="w-4 h-4 text-zinc-400 shrink-0 mt-0.5" />
+                                <div>
+                                  <strong>Belum Terverifikasi:</strong> Unggah 1 file JSON <strong>Service Account</strong> dari Google Cloud Console (aktifkan <em>Google Forms API</em> &amp; <em>Google Sheets API</em>), lalu klik <strong>Test Koneksi &amp; Aktifkan</strong>. Kunci privat disimpan terenkripsi/tersembunyi di server dan tidak pernah dikirim ke browser.
+                                </div>
+                              </div>
+                            )}
+
+                            {/* Upload File JSON Service Account */}
+                            <div className="p-4 bg-white border border-purple-200/90 rounded-xl space-y-3 shadow-2xs">
+                              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                                <div className="flex items-center gap-2.5">
+                                  <div className="w-9 h-9 rounded-xl bg-purple-100/90 border border-purple-200 flex items-center justify-center text-purple-700 shrink-0 shadow-2xs">
+                                    <Upload className="w-4 h-4" />
+                                  </div>
+                                  <div>
+                                    <div className="flex items-center gap-1.5 flex-wrap">
+                                      <h5 className="text-xs font-bold text-zinc-900">Upload File JSON Service Account</h5>
+                                      <span className="px-1.5 py-0.2 rounded text-[9px] bg-purple-100 text-purple-800 font-semibold">Forms + Sheets</span>
+                                    </div>
+                                    <p className="text-[11px] text-zinc-500 mt-0.5">
+                                      Format <code className="font-mono text-zinc-700">*.json</code> resmi Google Cloud (<code className="font-mono text-zinc-700">"type": "service_account"</code>).
+                                    </p>
+                                  </div>
+                                </div>
+
+                                <div className="flex items-center gap-2 shrink-0">
+                                  <label className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 bg-purple-600 hover:bg-purple-700 active:bg-purple-800 text-white rounded-xl text-xs font-semibold shadow-2xs cursor-pointer transition-all">
+                                    <Upload className="w-3.5 h-3.5" />
+                                    <span>{uploadingGoogleSA ? 'Memvalidasi...' : 'Upload JSON'}</span>
+                                    <input
+                                      type="file"
+                                      accept=".json,application/json"
+                                      className="hidden"
+                                      disabled={uploadingGoogleSA}
+                                      onChange={handleUploadGoogleServiceAccountJson}
+                                    />
+                                  </label>
+                                  <button
+                                    type="button"
+                                    onClick={handleClearGoogleServiceAccount}
+                                    disabled={!institution.google_sa_client_email && !institution.google_sa_has_key}
+                                    className="inline-flex items-center justify-center p-2 rounded-xl border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-600 disabled:opacity-40 transition-colors cursor-pointer"
+                                    title="Hapus kredensial Service Account"
+                                    aria-label="Hapus kredensial Service Account"
+                                  >
+                                    <Trash2 className="w-4 h-4" />
+                                  </button>
+                                </div>
+                              </div>
+
+                              {/* Info Email Bot + Tombol Salin untuk Share Form/Sheet */}
+                              {institution.google_sa_client_email && (
+                                <div className="pt-3 border-t border-zinc-100 space-y-2">
+                                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                                    <div>
+                                      <span className="block text-[10.5px] font-medium text-zinc-500 mb-1">Google Cloud Project ID</span>
+                                      <div className="px-3 py-2 rounded-xl bg-zinc-50 border border-zinc-200 font-mono text-xs text-zinc-800">
+                                        {institution.google_sa_project_id || '-'}
+                                      </div>
+                                    </div>
+                                    <div>
+                                      <span className="block text-[10.5px] font-medium text-zinc-500 mb-1">Status Kunci Privat (RSA)</span>
+                                      <div className="px-3 py-2 rounded-xl bg-zinc-50 border border-zinc-200 text-xs text-emerald-700 font-semibold flex items-center gap-1.5">
+                                        <Lock className="w-3.5 h-3.5 text-emerald-600" />
+                                        <span>{institution.google_sa_has_key ? 'Tersimpan Aman di Server (••••••••)' : 'Belum ada kunci'}</span>
+                                      </div>
+                                    </div>
+                                  </div>
+
+                                  <div className="p-3 rounded-xl bg-purple-50/70 border border-purple-200/80 space-y-1.5">
+                                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                                      <span className="text-[11px] font-semibold text-purple-950">
+                                        Email Bot Service Account (Bagikan / Share Google Form &amp; Spreadsheet ke email ini):
+                                      </span>
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          if (typeof navigator !== 'undefined' && navigator.clipboard) {
+                                            navigator.clipboard.writeText(institution.google_sa_client_email);
+                                            showNotification('Email bot Service Account berhasil disalin!', 'success');
+                                          }
+                                        }}
+                                        className="inline-flex items-center gap-1 px-2.5 py-1 bg-white border border-purple-300 hover:bg-purple-100 text-purple-800 rounded-lg text-[11px] font-semibold cursor-pointer shadow-2xs"
+                                      >
+                                        <Copy className="w-3 h-3" />
+                                        <span>Salin Email Bot</span>
+                                      </button>
+                                    </div>
+                                    <div className="font-mono text-[11px] bg-white px-2.5 py-1.5 rounded-lg border border-purple-200 text-purple-900 font-bold select-all break-all">
+                                      {institution.google_sa_client_email}
+                                    </div>
+                                  </div>
+                                </div>
+                              )}
+                            </div>
+
+                            {/* Tombol Test Koneksi & Aktifkan */}
+                            <div className="pt-2 border-t border-zinc-100 flex flex-wrap items-center justify-end gap-2.5">
                               <button
                                 type="button"
-                                onClick={() => {
-                                  storageService.updateInstitution(institution);
-                                  showNotification('Pengaturan Google Sheets API Key berhasil disimpan!', 'success');
-                                }}
-                                className="inline-flex items-center gap-1.5 px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-bold shadow-xs cursor-pointer active:scale-95 transition-all"
+                                onClick={handleTestGoogleServiceAccount}
+                                disabled={testingGoogleSA || !institution.google_sa_has_key}
+                                className="inline-flex items-center gap-2 px-4 py-2 bg-emerald-600 hover:bg-emerald-700 active:bg-emerald-800 disabled:opacity-50 text-white rounded-xl text-xs font-semibold shadow-xs transition-all cursor-pointer"
                               >
-                                <Save className="w-3.5 h-3.5" />
-                                <span>Simpan Pengaturan Spreadsheet</span>
+                                {testingGoogleSA ? (
+                                  <>
+                                    <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                                    <span>Menguji Koneksi Google...</span>
+                                  </>
+                                ) : (
+                                  <>
+                                    <CheckCircle2 className="w-3.5 h-3.5" />
+                                    <span>Test Koneksi &amp; Aktifkan</span>
+                                  </>
+                                )}
                               </button>
                             </div>
                           </div>
@@ -14530,6 +14672,84 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                         <button
                           type="button"
                           onClick={() => setShowFraudDefenseGuideModal(false)}
+                          className="px-4 py-2 bg-zinc-900 hover:bg-zinc-800 text-white rounded-xl text-xs font-semibold cursor-pointer"
+                        >
+                          Mengerti &amp; Tutup
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {/* Modal Panduan Google Service Account (Forms API & Sheets API) */}
+                {showGoogleSAGuideModal && (
+                  <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4">
+                    <div className="bg-white rounded-2xl max-w-xl w-full shadow-2xl border border-zinc-200 overflow-hidden animate-in zoom-in-95 flex flex-col max-h-[88vh]">
+                      <div className="px-5 py-4 bg-purple-50/70 border-b border-purple-200 flex items-center justify-between shrink-0">
+                        <div className="flex items-center gap-2.5">
+                          <div className="w-8 h-8 rounded-xl bg-purple-100 text-purple-700 flex items-center justify-center">
+                            <ShieldCheck className="w-4 h-4" />
+                          </div>
+                          <div>
+                            <h3 className="text-sm font-bold text-zinc-900">Panduan Google Service Account (Forms &amp; Sheets)</h3>
+                            <p className="text-[11px] text-zinc-500">1 file JSON untuk akses Private Google Form &amp; Spreadsheet</p>
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setShowGoogleSAGuideModal(false)}
+                          className="p-1.5 rounded-lg text-zinc-400 hover:text-zinc-700 hover:bg-purple-100 cursor-pointer"
+                        >
+                          <X className="w-4 h-4" />
+                        </button>
+                      </div>
+
+                      <div className="p-5 overflow-y-auto space-y-3 text-xs text-zinc-700 leading-relaxed">
+                        <div className="p-3 rounded-xl bg-purple-50 border border-purple-200 text-purple-900">
+                          <strong>Aman &amp; Private!</strong> Google Form dan Google Spreadsheet sekolah <strong>tidak perlu dibuka publik</strong>. Cukup bagikan (<em>Share</em>) file ke email bot Service Account Anda.
+                        </div>
+
+                        <ol className="list-decimal pl-5 space-y-2.5">
+                          <li>
+                            <strong>Aktifkan 2 API di Google Cloud Console:</strong>
+                            <ul className="list-disc pl-5 mt-1 space-y-1 text-zinc-600">
+                              <li>Buka <strong>APIs &amp; Services &gt; Enabled APIs &amp; services &gt; + ENABLE APIS</strong>.</li>
+                              <li>Cari lalu aktifkan <strong>Google Forms API</strong> dan <strong>Google Sheets API</strong>.</li>
+                            </ul>
+                          </li>
+                          <li>
+                            <strong>Buat Service Account:</strong>
+                            <ul className="list-disc pl-5 mt-1 space-y-1 text-zinc-600">
+                              <li>Buka menu <strong>IAM &amp; Admin &gt; Service Accounts &gt; + Create Service Account</strong>.</li>
+                              <li>Isi nama (mis. <code className="font-mono bg-zinc-100 px-1 rounded">examguard-bot</code>) &rarr; klik <strong>Create and Continue</strong> &rarr; klik <strong>Done</strong>.</li>
+                            </ul>
+                          </li>
+                          <li>
+                            <strong>Unduh File Kunci JSON:</strong>
+                            <ul className="list-disc pl-5 mt-1 space-y-1 text-zinc-600">
+                              <li>Klik email Service Account yang baru dibuat &rarr; buka tab <strong>Keys</strong> &rarr; <strong>Add Key &gt; Create new key</strong>.</li>
+                              <li>Pilih format <strong>JSON</strong> &rarr; klik <strong>Create</strong> (file <code className="font-mono bg-zinc-100 px-1 rounded">*.json</code> akan terunduh otomatis).</li>
+                            </ul>
+                          </li>
+                          <li>
+                            <strong>Unggah &amp; Aktifkan di ExamGuard:</strong>
+                            <ul className="list-disc pl-5 mt-1 space-y-1 text-zinc-600">
+                              <li>Klik tombol <strong>Upload JSON</strong> pada kartu <em>Google API Form &amp; Spreadsheet</em>, lalu klik <strong>Test Koneksi &amp; Aktifkan</strong>.</li>
+                            </ul>
+                          </li>
+                          <li>
+                            <strong>Bagikan (Share) Form / Spreadsheet Sekolah:</strong>
+                            <ul className="list-disc pl-5 mt-1 space-y-1 text-zinc-600">
+                              <li>Klik tombol <strong>Salin Email Bot</strong> (<code className="font-mono bg-zinc-100 px-1 rounded">...gserviceaccount.com</code>), lalu tambahkan email tersebut di menu <strong>Share / Kolaborator</strong> Google Form dan Google Spreadsheet ujian Anda.</li>
+                            </ul>
+                          </li>
+                        </ol>
+                      </div>
+
+                      <div className="px-5 py-3.5 bg-zinc-50 border-t border-zinc-200 flex justify-end shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => setShowGoogleSAGuideModal(false)}
                           className="px-4 py-2 bg-zinc-900 hover:bg-zinc-800 text-white rounded-xl text-xs font-semibold cursor-pointer"
                         >
                           Mengerti &amp; Tutup

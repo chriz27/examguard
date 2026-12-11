@@ -924,6 +924,25 @@ export const dbService = {
     });
   },
 
+  // ── Google Service Account (Forms API v1 & Sheets API v4) ─────────────────
+  async uploadGoogleServiceAccount(serviceAccountJson) {
+    return _fetch('/google-sa/upload', {
+      method: 'POST',
+      body: JSON.stringify({ serviceAccountJson }),
+    });
+  },
+
+  async testGoogleServiceAccount() {
+    return _fetch('/google-sa/test', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    });
+  },
+
+  async clearGoogleServiceAccount() {
+    return _fetch('/google-sa', { method: 'DELETE' });
+  },
+
   // ── Exam Scores (v1.4) ────────────────────────────────────────────────────
   async getScores(examSessionId = null) {
     return _fetch(`/scores${examSessionId ? `?exam_session_id=${encodeURIComponent(examSessionId)}` : ''}`);

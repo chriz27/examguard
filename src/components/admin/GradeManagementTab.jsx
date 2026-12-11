@@ -173,11 +173,11 @@ export default function GradeManagementTab({
       return;
     }
 
-    const apiKey = institution?.google_sheets_api_key?.trim();
-    if (!apiKey) {
+    const hasVerifiedSA = Boolean(institution?.google_sa_verified && institution?.google_sa_enabled && institution?.google_sa_client_email);
+    if (!hasVerifiedSA) {
       openAlert({
-        title: 'Google Sheets API Key Belum Di-set',
-        message: 'Untuk menarik data respon kuis secara otomatis, masukkan Google Sheets API Key di menu Pengaturan Instansi > Autentikasi Google > Google API Spreadsheet.',
+        title: 'Google Service Account Belum Aktif',
+        message: 'Untuk menarik data respon secara aman (tanpa membuka link publik), unggah & verifikasi file JSON Google Service Account di menu Pengaturan > Pengaturan Google > Google API Form & Spreadsheet.',
         variant: 'warning',
       });
       return;
@@ -1102,14 +1102,21 @@ export default function GradeManagementTab({
                 />
               </div>
 
-              <div className="p-3 bg-amber-50/70 border border-amber-200/80 rounded-xl text-[11px] text-amber-900 space-y-1">
+              <div className="p-3 bg-emerald-50/70 border border-emerald-200/80 rounded-xl text-[11px] text-emerald-900 space-y-1">
                 <div className="font-semibold flex items-center gap-1">
-                  <Info className="w-3.5 h-3.5 text-amber-700" />
-                  <span>Catatan Penting:</span>
+                  <Info className="w-3.5 h-3.5 text-emerald-700" />
+                  <span>Akses Private &amp; Aman (Service Account):</span>
                 </div>
                 <p>
-                  Pastikan file Google Spreadsheet telah diatur hak aksesnya ke <strong>"Siapa saja yang memiliki link dapat melihat"</strong> (Anyone with link can view).
+                  File Spreadsheet <strong>tidak perlu dibuka publik</strong>. Cukup klik <strong>Bagikan (Share)</strong> di Google Sheets lalu tambahkan email bot berikut sebagai <em>Viewer / Editor</em>:
                 </p>
+                {institution?.google_sa_client_email ? (
+                  <code className="block font-mono text-[10.5px] bg-white px-2 py-1 rounded border border-emerald-200 text-emerald-950 select-all break-all">
+                    {institution.google_sa_client_email}
+                  </code>
+                ) : (
+                  <p className="text-amber-700 font-medium">Belum ada Service Account aktif. Atur di Pengaturan &gt; Pengaturan Google.</p>
+                )}
               </div>
 
               <div className="pt-2 border-t border-zinc-100 flex gap-2">

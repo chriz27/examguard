@@ -7,6 +7,7 @@ import fs from 'node:fs';
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
+const googleSA = require('./server/google-service-account.cjs');
 
 /**
  * ExamGuard SQLite + WebSocket Real-Time Plugin
@@ -699,7 +700,49 @@ function examGuardSQLitePlugin() {
           }
         }
 
-        // POST /api/db/scores/pull (Tarik data dari Google Sheets API)
+        // ── Google Service Account (Forms API v1 & Sheets API v4) ──────────
+        if (url === '/api/db/google-sa/upload' && method === 'POST') {
+          if (callerRole === 'proctor' || (callerRole !== null && callerRole !== 'admin')) {
+            return sendJson(res, 403, { error: 'Akses Ditolak: Hanya Super Admin yang dapat mengunggah Google Service Account.' });
+          }
+          const rawJson = body?.serviceAccountJson ?? body?.json ?? body;
+          const check = googleSA.validateServiceAccountJson(rawJson);
+          if (!check.valid) {
+            return sendJson(res, 400, { success: false, error: check.error });
+          }
+          googleSA.clearServiceAccountTokenCache();
+          const inst = dbApi.saveGoogleServiceAccount(check.data);
+          if (broadcast) broadcast('institution_updated', { institution: inst });
+          return sendJson(res, 200, { success: true, institution: inst });
+        }
+
+        if (url === '/api/db/google-sa/test' && method === 'POST') {
+          if (callerRole === 'proctor' || (callerRole !== null && callerRole !== 'admin')) {
+            return sendJson(res, 403, { error: 'Akses Ditolak: Hanya Super Admin yang dapat menguji Google Service Account.' });
+          }
+          const secret = dbApi.getGoogleServiceAccountSecret();
+          try {
+            await googleSA.getServiceAccountAccessToken(secret, { forceRefresh: true });
+            const nowIso = new Date().toISOString();
+            const inst = dbApi.setGoogleServiceAccountStatus({ enabled: true, verified: true, verified_at: nowIso });
+            if (broadcast) broadcast('institution_updated', { institution: inst });
+            return sendJson(res, 200, { success: true, verified_at: nowIso, institution: inst });
+          } catch (err) {
+            return sendJson(res, 400, { success: false, error: err?.message || 'Gagal menguji koneksi Google Service Account.' });
+          }
+        }
+
+        if (url === '/api/db/google-sa' && method === 'DELETE') {
+          if (callerRole === 'proctor' || (callerRole !== null && callerRole !== 'admin')) {
+            return sendJson(res, 403, { error: 'Akses Ditolak: Hanya Super Admin yang dapat menghapus Google Service Account.' });
+          }
+          googleSA.clearServiceAccountTokenCache();
+          const inst = dbApi.clearGoogleServiceAccount();
+          if (broadcast) broadcast('institution_updated', { institution: inst });
+          return sendJson(res, 200, { success: true, institution: inst });
+        }
+
+        // POST /api/db/scores/pull (Tarik data Google Sheets API v4 via Service Account Private)
         if (url === '/api/db/scores/pull' && method === 'POST') {
           const { examSessionId, spreadsheetUrl, range } = body || {};
           const exam = dbApi.getExamSessionById(examSessionId);
@@ -709,9 +752,12 @@ function examGuardSQLitePlugin() {
           }
 
           const inst = dbApi.getInstitution();
-          const apiKey = (inst?.google_sheets_api_key || '').trim();
-          if (!apiKey) {
-            return sendJson(res, 400, { error: 'Google Sheets API Key belum dikonfigurasi di Pengaturan Instansi.' });
+          const saSecret = dbApi.getGoogleServiceAccountSecret();
+          let accessToken = '';
+          try {
+            accessToken = await googleSA.getServiceAccountAccessToken(saSecret);
+          } catch (authErr) {
+            return sendJson(res, 400, { error: authErr?.message || 'Google Service Account belum dikonfigurasi.' });
           }
 
           // Ekstrak spreadsheet ID dari URL atau ID mentah
@@ -723,36 +769,39 @@ function examGuardSQLitePlugin() {
           }
 
           const targetRange = encodeURIComponent(range || 'Form Responses 1!A1:Z500');
-          const sheetsApiUrl = `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${targetRange}?key=${apiKey}`;
+          const sheetsApiUrl = `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${targetRange}`;
 
           try {
-            const https = require('https');
-            const gReq = https.get(sheetsApiUrl, (gRes) => {
-              let raw = '';
-              gRes.on('data', c => raw += c);
-              gRes.on('end', () => {
-                try {
-                  const gData = JSON.parse(raw);
-                  if (gData.error) {
-                    return sendJson(res, 400, { error: `Google Sheets API: ${gData.error.message || 'Gagal menarik data'}` });
-                  }
-                  const rows = gData.values || [];
-                  if (rows.length < 2) {
-                    return sendJson(res, 200, { success: true, count: 0, message: 'Tidak ada baris data respon.' });
-                  }
+            const gRes = await fetch(sheetsApiUrl, {
+              headers: { Authorization: `Bearer ${accessToken}` },
+            });
+            const gData = await gRes.json().catch(() => ({}));
+            if (gData.error) {
+              const code = Number(gData.error.code || gRes.status || 400);
+              if (code === 403 || code === 404) {
+                return sendJson(res, 403, {
+                  error: `Akses Spreadsheet ditolak. Pastikan file Spreadsheet sudah dibagikan (Share) ke email bot: ${saSecret.client_email}`,
+                });
+              }
+              return sendJson(res, 400, { error: `Google Sheets API: ${gData.error.message || 'Gagal menarik data'}` });
+            }
+            const rows = gData.values || [];
+            if (rows.length < 2) {
+              return sendJson(res, 200, { success: true, count: 0, message: 'Tidak ada baris data respon.' });
+            }
 
-                  const headers = rows[0].map(h => String(h || '').trim().toLowerCase());
-                  const emailColIdx = headers.findIndex(h => h.includes('email') || h.includes('surel') || h.includes('username'));
-                  const scoreColIdx = headers.findIndex(h => h.includes('score') || h.includes('skor') || h.includes('total point') || h.includes('nilai'));
-                  const timestampColIdx = headers.findIndex(h => h.includes('timestamp') || h.includes('waktu') || h.includes('tanggal'));
+            const headers = rows[0].map(h => String(h || '').trim().toLowerCase());
+            const emailColIdx = headers.findIndex(h => h.includes('email') || h.includes('surel') || h.includes('username'));
+            const scoreColIdx = headers.findIndex(h => h.includes('score') || h.includes('skor') || h.includes('total point') || h.includes('nilai'));
+            const timestampColIdx = headers.findIndex(h => h.includes('timestamp') || h.includes('waktu') || h.includes('tanggal'));
 
-                  if (emailColIdx === -1) {
-                    return sendJson(res, 400, { error: 'Kolom Email tidak ditemukan pada header sheet. Pastikan form mengumpulkan email.' });
-                  }
+            if (emailColIdx === -1) {
+              return sendJson(res, 400, { error: 'Kolom Email tidak ditemukan pada header sheet. Pastikan form mengumpulkan email.' });
+            }
 
-                  const hasOAuth = Boolean((inst?.google_client_id || '').trim());
-                  const allUsers = dbApi.getUsers().filter(u => u.role === 'student');
-                  const existingScores = dbApi.getScores(examSessionId);
+            const hasOAuth = Boolean((inst?.google_client_id || '').trim());
+            const allUsers = dbApi.getUsers().filter(u => u.role === 'student');
+            const existingScores = dbApi.getScores(examSessionId);
                   let matchedCount = 0;
                   let updatedCount = 0;
 
@@ -804,21 +853,13 @@ function examGuardSQLitePlugin() {
                     updatedCount++;
                   }
 
-                  return sendJson(res, 200, {
-                    success: true,
-                    totalRows: rows.length - 1,
-                    processed: updatedCount,
-                    matchedStudents: matchedCount,
-                    scores: dbApi.getScores(examSessionId),
-                  });
-                } catch (parseErr) {
-                  return sendJson(res, 500, { error: `Gagal memproses data Sheet: ${parseErr.message}` });
-                }
-              });
+            return sendJson(res, 200, {
+              success: true,
+              totalRows: rows.length - 1,
+              processed: updatedCount,
+              matchedStudents: matchedCount,
+              scores: dbApi.getScores(examSessionId),
             });
-
-            gReq.on('error', (e) => sendJson(res, 500, { error: `Koneksi Google API gagal: ${e.message}` }));
-            return;
           } catch (netErr) {
             return sendJson(res, 500, { error: `Gagal menghubungi Google Sheets API: ${netErr.message}` });
           }

@@ -407,6 +407,25 @@ try {
 try {
   rawDb.exec(`ALTER TABLE institution ADD COLUMN google_sheets_api_key TEXT DEFAULT '';`);
 } catch (_) {}
+// Migration Google Service Account (Forms API v1 & Sheets API v4)
+try {
+  rawDb.exec(`ALTER TABLE institution ADD COLUMN google_sa_project_id TEXT DEFAULT '';`);
+} catch (_) {}
+try {
+  rawDb.exec(`ALTER TABLE institution ADD COLUMN google_sa_client_email TEXT DEFAULT '';`);
+} catch (_) {}
+try {
+  rawDb.exec(`ALTER TABLE institution ADD COLUMN google_sa_private_key TEXT DEFAULT '';`);
+} catch (_) {}
+try {
+  rawDb.exec(`ALTER TABLE institution ADD COLUMN google_sa_enabled INTEGER NOT NULL DEFAULT 0;`);
+} catch (_) {}
+try {
+  rawDb.exec(`ALTER TABLE institution ADD COLUMN google_sa_verified INTEGER NOT NULL DEFAULT 0;`);
+} catch (_) {}
+try {
+  rawDb.exec(`ALTER TABLE institution ADD COLUMN google_sa_verified_at TEXT DEFAULT '';`);
+} catch (_) {}
 try {
   rawDb.exec(`ALTER TABLE institution ADD COLUMN max_violations INTEGER NOT NULL DEFAULT 3;`);
 } catch (_) {}
@@ -578,7 +597,13 @@ function rowToInstitution(r) {
     google_oauth_verified: intToBool(r.google_oauth_verified),
     google_oauth_verified_email: r.google_oauth_verified_email || '',
     google_oauth_verified_at: r.google_oauth_verified_at || '',
-    google_sheets_api_key: r.google_sheets_api_key || '',
+    google_sheets_api_key: '',
+    google_sa_project_id: r.google_sa_project_id || '',
+    google_sa_client_email: r.google_sa_client_email || '',
+    google_sa_has_key: Boolean(r.google_sa_private_key && String(r.google_sa_private_key).trim()),
+    google_sa_enabled: intToBool(r.google_sa_enabled),
+    google_sa_verified: intToBool(r.google_sa_verified),
+    google_sa_verified_at: r.google_sa_verified_at || '',
     recaptcha_project_id: r.recaptcha_project_id || '',
     recaptcha_verify_filename: r.recaptcha_verify_filename || '',
     recaptcha_verify_content: r.recaptcha_verify_content || '',
@@ -2955,6 +2980,7 @@ const dbApi = {
       'ngrok_authtoken',
       'cloudflare_tunnel_token',
       'google_sheets_api_key',
+      'google_sa_private_key',
       'login_token',
       'token_hash',
       'signature',
@@ -2991,6 +3017,85 @@ const dbApi = {
       },
       maskedFields: [...sensitiveFields].filter((f) => columns.includes(f)),
     };
+  },
+
+  // ── Google Service Account (Forms API v1 & Sheets API v4) ─────────────────
+  getGoogleServiceAccountSecret() {
+    const row = stmts.getInstitution.get();
+    if (!row) {
+      return {
+        project_id: '',
+        client_email: '',
+        private_key: '',
+        enabled: false,
+        verified: false,
+        verified_at: '',
+      };
+    }
+    return {
+      project_id: row.google_sa_project_id || '',
+      client_email: row.google_sa_client_email || '',
+      private_key: row.google_sa_private_key || '',
+      enabled: intToBool(row.google_sa_enabled),
+      verified: intToBool(row.google_sa_verified),
+      verified_at: row.google_sa_verified_at || '',
+    };
+  },
+
+  saveGoogleServiceAccount({ project_id, client_email, private_key }) {
+    const now = new Date().toISOString();
+    db.prepare(`
+      UPDATE institution SET
+        google_sa_project_id = ?,
+        google_sa_client_email = ?,
+        google_sa_private_key = ?,
+        google_sa_enabled = 0,
+        google_sa_verified = 0,
+        google_sa_verified_at = '',
+        google_sheets_api_key = '',
+        updated_at = ?
+      WHERE id = 'singleton'
+    `).run(
+      String(project_id || '').trim(),
+      String(client_email || '').trim().toLowerCase(),
+      String(private_key || '').replace(/\\n/g, '\n').trim(),
+      now
+    );
+    return this.getInstitution();
+  },
+
+  setGoogleServiceAccountStatus({ enabled, verified, verified_at }) {
+    const now = new Date().toISOString();
+    const cur = this.getGoogleServiceAccountSecret();
+    const nextEnabled = enabled !== undefined ? boolToInt(enabled) : boolToInt(cur.enabled);
+    const nextVerified = verified !== undefined ? boolToInt(verified) : boolToInt(cur.verified);
+    const nextVerifiedAt = verified_at !== undefined ? String(verified_at || '') : (cur.verified_at || '');
+    db.prepare(`
+      UPDATE institution SET
+        google_sa_enabled = ?,
+        google_sa_verified = ?,
+        google_sa_verified_at = ?,
+        updated_at = ?
+      WHERE id = 'singleton'
+    `).run(nextEnabled, nextVerified, nextVerifiedAt, now);
+    return this.getInstitution();
+  },
+
+  clearGoogleServiceAccount() {
+    const now = new Date().toISOString();
+    db.prepare(`
+      UPDATE institution SET
+        google_sa_project_id = '',
+        google_sa_client_email = '',
+        google_sa_private_key = '',
+        google_sa_enabled = 0,
+        google_sa_verified = 0,
+        google_sa_verified_at = '',
+        google_sheets_api_key = '',
+        updated_at = ?
+      WHERE id = 'singleton'
+    `).run(now);
+    return this.getInstitution();
   },
 
   // ── Migrate dari .examguard-db.json (one-time) ────────────────────────────
