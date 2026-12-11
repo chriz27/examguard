@@ -164,7 +164,7 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 200, {
           institution:       callerRole === 'admin' ? inst : (inst ? { ...inst, google_client_secret: '', recaptcha_secret_key: '', ngrok_authtoken: '' } : null),
           users:             dbApi.getUsers(),
-          examSessions:      dbApi.getExamSessions(),
+          examSessions:      dbApi.getExamSessions(callerRole),
           attempts:          dbApi.getAttempts(),
           attendance:        dbApi.getAttendance(),
           appModeConfig:     dbApi.getAppModeConfig(),
@@ -307,12 +307,21 @@ const server = http.createServer(async (req, res) => {
 
       // Exam Sessions
       if (pathname === '/api/db/exam-sessions' && method === 'GET') {
-        return sendJson(res, 200, dbApi.getExamSessions());
+        return sendJson(res, 200, dbApi.getExamSessions(callerRole));
       }
       if (pathname === '/api/db/exam-sessions' && method === 'POST') {
-        const exam = dbApi.saveExamSession(body);
-        if (broadcast) broadcast('sessions_updated', { exam });
-        return sendJson(res, 200, { success: true, exam });
+        try {
+          const exam = dbApi.saveExamSession(body);
+          if (broadcast) broadcast('sessions_updated', { exam });
+          return sendJson(res, 200, { success: true, exam });
+        } catch (err) {
+          return sendJson(res, err.statusCode || 400, { success: false, error: err.message, message: err.message });
+        }
+      }
+      if (pathname === '/api/db/exam-sessions/bulk' && method === 'POST') {
+        const r = dbApi.bulkExamSessionsAction(body.action, body.examIds || []);
+        if (r.success && broadcast) broadcast('sessions_updated', { action: r.action, count: r.count });
+        return sendJson(res, r.success ? 200 : 400, r);
       }
 
       const examMatch = pathname.match(/^\/api\/db\/exam-sessions\/([^/]+)(\/.*)?$/);
@@ -320,9 +329,13 @@ const server = http.createServer(async (req, res) => {
         const examId = decodeURIComponent(examMatch[1]);
         const sub = examMatch[2] || '';
         if (method === 'GET') {
+          if (sub === '/finish-token') {
+            const studentId = parsedUrl.query.student_id || req.headers['x-user-id'] || '';
+            return sendJson(res, 200, dbApi.getFinishTokenForStudent(examId, studentId));
+          }
           const exam = dbApi.getExamSessionById(examId);
           if (!exam) return sendJson(res, 404, { error: 'Sesi ujian tidak ditemukan.' });
-          return sendJson(res, 200, exam);
+          return sendJson(res, 200, dbApi.sanitizeExamSessionForRole(exam, callerRole));
         }
         if (method === 'PUT') {
           if (sub === '/archive') {
@@ -340,9 +353,13 @@ const server = http.createServer(async (req, res) => {
             if (broadcast) broadcast('sessions_updated', { exam });
             return sendJson(res, 200, { success: true, exam });
           }
-          const exam = dbApi.saveExamSession({ id: examId, ...body });
-          if (broadcast) broadcast('sessions_updated', { exam });
-          return sendJson(res, 200, { success: true, exam });
+          try {
+            const exam = dbApi.saveExamSession({ id: examId, ...body });
+            if (broadcast) broadcast('sessions_updated', { exam });
+            return sendJson(res, 200, { success: true, exam });
+          } catch (err) {
+            return sendJson(res, err.statusCode || 400, { success: false, error: err.message, message: err.message });
+          }
         }
         if (method === 'DELETE') {
           dbApi.deleteExamSession(examId);
@@ -494,6 +511,33 @@ const server = http.createServer(async (req, res) => {
           if (broadcast) broadcast('logs_cleared', {});
           return sendJson(res, 200, { success: true });
         }
+      }
+
+      // Presence & Server Idle Expiry (Tahap 4)
+      if (pathname === '/api/db/presence' && method === 'GET') {
+        return sendJson(res, 200, dbApi.getPresenceSummary());
+      }
+      if (pathname === '/api/db/presence/ping' && method === 'POST') {
+        const r = dbApi.pingPresence({
+          userId: body.userId || body.user_id,
+          role: body.role || callerRole || 'student',
+          sessionKey: body.sessionKey || body.session_key,
+          currentView: body.currentView || body.current_view || 'portal',
+          examSessionId: body.examSessionId || body.exam_session_id || null,
+          lastActivityAt: body.lastActivityAt || body.last_activity_at || Date.now(),
+        });
+        const summary = dbApi.getPresenceSummary();
+        if (broadcast) broadcast('presence_updated', { presence: summary });
+        return sendJson(res, r.expired ? 401 : (r.success ? 200 : 400), { ...r, presence: summary });
+      }
+      if (pathname === '/api/db/presence/logout' && method === 'POST') {
+        dbApi.removePresence({
+          userId: body.userId || body.user_id || null,
+          sessionKey: body.sessionKey || body.session_key || null,
+        });
+        const summary = dbApi.getPresenceSummary();
+        if (broadcast) broadcast('presence_updated', { presence: summary });
+        return sendJson(res, 200, { success: true, presence: summary });
       }
 
       // Broadcast

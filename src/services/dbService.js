@@ -290,6 +290,10 @@ function _handleServerEvent(evName, data) {
       _notifyListeners('system_restored', data);
       break;
 
+    case 'presence_updated':
+      _notifyListeners('presence_updated', data);
+      break;
+
     case 'broadcast_updated':
       if (typeof window !== 'undefined' && data?.broadcast) {
         try {
@@ -551,13 +555,29 @@ export const dbService = {
     if (data.id) {
       try {
         result = await _fetch(`/exam-sessions/${encodeURIComponent(data.id)}`, { method: 'PUT', body: JSON.stringify(data) });
-      } catch {
+      } catch (err) {
+        if (err && (err.status === 422 || err.status === 400 || err.status === 403)) throw err;
         result = await _fetch('/exam-sessions', { method: 'POST', body: JSON.stringify(data) });
       }
     } else {
       result = await _fetch('/exam-sessions', { method: 'POST', body: JSON.stringify(data) });
     }
     _cache.examSessions = null;
+    return result;
+  },
+
+  async bulkExamSessionsAction(action, examIds) {
+    const result = await _fetch('/exam-sessions/bulk', {
+      method: 'POST',
+      body: JSON.stringify({ action, examIds }),
+    });
+    if (result?.success) {
+      _cache.examSessions = Array.isArray(result.examSessions) ? result.examSessions : null;
+      if (action === 'delete') {
+        _cache.attempts = null;
+        _cache.attendance = null;
+      }
+    }
     return result;
   },
 

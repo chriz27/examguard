@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useRef } from 'react';
 import QRCode from 'qrcode';
 import { buildXlsxBlob, parseXlsxArrayBuffer } from '../../utils/xlsxTextCodec';
+import { startPresenceLoop, fetchPresenceSummary } from '../../utils/presenceClient';
 import {
   Shield,
   Building2,
@@ -62,6 +63,7 @@ import {
   Laptop,
   Bell,
   Volume2,
+  VolumeX,
   Maximize2,
   ClipboardCheck,
   Camera,
@@ -566,6 +568,11 @@ export default function AdminDashboard({ currentUser, onLogout }) {
   // State Nilai Token Ujian (Standar 6 Digit Huruf Besar)
   const [examTokenValue, setExamTokenValue] = useState('');
   const [finishTokenValue, setFinishTokenValue] = useState('');
+  const [examAutoShowStartToken, setExamAutoShowStartToken] = useState(true);
+  const [examFinishLeadOverride, setExamFinishLeadOverride] = useState(''); // '' = Gunakan bawaan instansi, angka >= 0 = override per soal
+  const [selectedExamGradeFilter, setSelectedExamGradeFilter] = useState('ALL');
+  const [selectedExamIds, setSelectedExamIds] = useState([]);
+  const [isBulkExamBusy, setIsBulkExamBusy] = useState(false);
 
   // State Token Copied ID untuk Feedback Visual 1-Klik Copy
   const [copiedTokenId, setCopiedTokenId] = useState(null);
@@ -1208,6 +1215,186 @@ export default function AdminDashboard({ currentUser, onLogout }) {
       sessionStorage.setItem('examguard_hide_mobile_device_notice', 'true');
     } catch {}
   };
+
+  // =========================================================================
+  // TAHAP 4: PRESENCE UNIK, IDLE AUTO-LOGOUT (30m) & NOTIFIKASI + SUARA BLOKIR
+  // =========================================================================
+  const [presenceSummary, setPresenceSummary] = useState({
+    uniqueOnlineStudents: 0,
+    onlineStudentIds: [],
+    onlineByExam: {},
+    uniqueOnlineStaff: 0,
+    onlineStaffIds: [],
+  });
+  const onlineStudentSet = React.useMemo(
+    () => new Set((presenceSummary?.onlineStudentIds || []).map((id) => String(id))),
+    [presenceSummary]
+  );
+
+  const [isLockSoundMuted, setIsLockSoundMuted] = useState(() => {
+    try {
+      return localStorage.getItem('examguard_admin_lock_sound_muted') === 'true';
+    } catch {
+      return false;
+    }
+  });
+  const isLockSoundMutedRef = useRef(isLockSoundMuted);
+  useEffect(() => {
+    isLockSoundMutedRef.current = isLockSoundMuted;
+    try {
+      localStorage.setItem('examguard_admin_lock_sound_muted', isLockSoundMuted ? 'true' : 'false');
+    } catch {}
+  }, [isLockSoundMuted]);
+
+  const [lockedAlertBanner, setLockedAlertBanner] = useState(null);
+  const knownLockedAttemptIdsRef = useRef(null);
+  const adminLastActivityRef = useRef(Date.now());
+  const adminIdleTriggeredRef = useRef(false);
+
+  const playAdminLockAlertSound = React.useCallback(() => {
+    if (isLockSoundMutedRef.current) return;
+    try {
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      if (!AudioCtx) return;
+      const ctx = new AudioCtx();
+      const now = ctx.currentTime;
+      const tones = [
+        { freq: 880, start: 0, dur: 0.14 },
+        { freq: 660, start: 0.17, dur: 0.14 },
+        { freq: 988, start: 0.34, dur: 0.22 },
+      ];
+      tones.forEach(({ freq, start, dur }) => {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = 'triangle';
+        osc.frequency.setValueAtTime(freq, now + start);
+        gain.gain.setValueAtTime(0.001, now + start);
+        gain.gain.exponentialRampToValueAtTime(0.22, now + start + 0.02);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + start + dur);
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start(now + start);
+        osc.stop(now + start + dur + 0.02);
+      });
+      setTimeout(() => {
+        ctx.close().catch(() => {});
+      }, 900);
+    } catch {
+      // Abaikan jika autoplay audio dibatasi peramban sebelum interaksi pertama
+    }
+  }, []);
+
+  const loadPresenceSummary = React.useCallback(async () => {
+    const summary = await fetchPresenceSummary();
+    if (summary) setPresenceSummary(summary);
+  }, []);
+
+  // 1. Presence heartbeat untuk Admin / Proktor + auto-logout instan jika sesi kadaluarsa di server
+  useEffect(() => {
+    if (!currentUser?.id) return undefined;
+    adminIdleTriggeredRef.current = false;
+    const stopLoop = startPresenceLoop({
+      user: currentUser,
+      getContext: () => ({
+        currentView: 'admin',
+        examSessionId: null,
+      }),
+      onExpired: () => {
+        if (adminIdleTriggeredRef.current) return;
+        adminIdleTriggeredRef.current = true;
+        onLogout();
+      },
+    });
+    return () => stopLoop();
+  }, [currentUser?.id, currentUser?.role, onLogout]);
+
+  // 2. Idle auto-logout Admin / Proktor (default 30 menit, langsung keluar tanpa menunggu popup)
+  useEffect(() => {
+    if (!currentUser?.id) return undefined;
+    const timeoutMinutes = Math.max(1, Number(institution?.idle_timeout_minutes) || 30);
+    const timeoutMs = timeoutMinutes * 60 * 1000;
+    adminLastActivityRef.current = Date.now();
+    adminIdleTriggeredRef.current = false;
+
+    const markActivity = () => {
+      adminLastActivityRef.current = Date.now();
+    };
+    const events = ['mousemove', 'keydown', 'click', 'scroll', 'touchstart'];
+    events.forEach((ev) => window.addEventListener(ev, markActivity, { passive: true }));
+
+    const timer = setInterval(() => {
+      if (adminIdleTriggeredRef.current) return;
+      if (Date.now() - adminLastActivityRef.current >= timeoutMs) {
+        adminIdleTriggeredRef.current = true;
+        onLogout();
+      }
+    }, 10000);
+
+    return () => {
+      events.forEach((ev) => window.removeEventListener(ev, markActivity));
+      clearInterval(timer);
+    };
+  }, [currentUser?.id, institution?.idle_timeout_minutes, onLogout]);
+
+  // 3. Muat ringkasan presence awal + fallback polling 20 detik
+  useEffect(() => {
+    if (!currentUser?.id) return undefined;
+    loadPresenceSummary();
+    const timer = setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        loadPresenceSummary();
+      }
+    }, 20000);
+    return () => clearInterval(timer);
+  }, [currentUser?.id, loadPresenceSummary]);
+
+  // 4. Deteksi akun peserta baru yang terblokir (LOCKED) -> tampilkan banner notifikasi + bunyikan suara
+  useEffect(() => {
+    const lockedList = (attempts || []).filter((a) => a.status === 'LOCKED');
+    const currentLockedKeys = new Set(
+      lockedList.map((a) => String(a.id || `${a.student_id}:${a.exam_session_id}`))
+    );
+
+    if (knownLockedAttemptIdsRef.current === null) {
+      knownLockedAttemptIdsRef.current = currentLockedKeys;
+      return;
+    }
+
+    const newlyLocked = lockedList.filter(
+      (a) => !knownLockedAttemptIdsRef.current.has(String(a.id || `${a.student_id}:${a.exam_session_id}`))
+    );
+    knownLockedAttemptIdsRef.current = currentLockedKeys;
+
+    if (lockedList.length === 0) {
+      setLockedAlertBanner(null);
+      return;
+    }
+
+    if (newlyLocked.length > 0) {
+      const latest = newlyLocked[0];
+      const stu = (users || []).find(
+        (u) => String(u.id) === String(latest.student_id) || (latest.student_nisn && u.nisn === latest.student_nisn)
+      );
+      const ex = (exams || []).find((e) => String(e.id) === String(latest.exam_session_id));
+      const studentLabel = stu?.nama || latest.student_name || latest.student_nisn || 'Peserta Ujian';
+      const examLabel = ex?.subject || ex?.title || 'Sesi Ujian';
+
+      setLockedAlertBanner({
+        count: lockedList.length,
+        newCount: newlyLocked.length,
+        latestStudentName: studentLabel,
+        latestExamTitle: examLabel,
+        examId: ex?.id || latest.exam_session_id || null,
+        triggeredAt: new Date().toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit', second: '2-digit' }),
+      });
+
+      showNotification(
+        `Akun terblokir: ${studentLabel} (${examLabel}). Total ${lockedList.length} peserta terkunci.`,
+        'error'
+      );
+      playAdminLockAlertSound();
+    }
+  }, [attempts, users, exams, playAdminLockAlertSound]);
 
   const handleCheckForUpdates = async () => {
     setShowUpdatePanel(true);
@@ -1990,6 +2177,8 @@ export default function AdminDashboard({ currentUser, onLogout }) {
             setGmapsInput(freshInst.gmaps_url);
           }
         }
+      } else if (event === 'presence_updated') {
+        loadPresenceSummary();
       } else if (event === 'berita_acara_updated') {
         setBeritaAcaraConfig(storageService.getBeritaAcaraConfig());
       } else if (event === 'app_mode_updated') {
@@ -1997,6 +2186,14 @@ export default function AdminDashboard({ currentUser, onLogout }) {
       } else if (activeTabRef.current === 'proctor') {
         // Pembaruan aktivitas pengerjaan peserta & ujian (hanya jika di tab proctor)
         refreshMonitoringData(false);
+      } else if (
+        event === 'attempt_updated' ||
+        event === 'student_locked' ||
+        event === 'proctor_unlocked' ||
+        event === 'proctor_reset_work'
+      ) {
+        // Tetap perbarui state attempts di tab lain agar notifikasi & suara akun terblokir muncul seketika
+        setAttempts([...storageService.getAttempts()]);
       }
     };
 
@@ -2858,12 +3055,14 @@ export default function AdminDashboard({ currentUser, onLogout }) {
     showNotification('File QR Code PNG berhasil diunduh.');
   };
 
-  // Helper Buka Modal Tambah Soal (Token Mulai & Selesai 6 Digit Otomatis & Default Mulai Hari Ini 07:30 Selesai Sesuai Durasi)
+  // Helper Buka Modal Tambah Soal (Generator 6 Huruf Besar A-Z, Manual Maks 10 Huruf Besar)
   const handleOpenAddExamModal = () => {
     const def = getDefaultExamTimes(90);
     setEditingExam(null);
     setExamTokenValue('');
     setFinishTokenValue('');
+    setExamAutoShowStartToken(true);
+    setExamFinishLeadOverride('');
     setExamDuration(90);
     setExamStartTime(def.startTime);
     setExamEndTime(def.endTime);
@@ -2871,11 +3070,17 @@ export default function AdminDashboard({ currentUser, onLogout }) {
     setShowExamModal(true);
   };
 
-  // Helper Buka Modal Edit Soal (Normalisasi Token Mulai & Selesai 6 Digit & Pertahankan/Sinkron Jam)
+  // Helper Buka Modal Edit Soal (Pertahankan token lama bila tidak diubah; muat opsi tampil token & override waktu rilis)
   const handleOpenEditExamModal = (exam) => {
     setEditingExam(exam);
-    setExamTokenValue(exam.exam_token ? formatExamToken(exam.exam_token) : '');
-    setFinishTokenValue(exam.finish_token ? formatExamToken(exam.finish_token) : '');
+    setExamTokenValue(exam.exam_token ? String(exam.exam_token).trim() : '');
+    setFinishTokenValue(exam.finish_token ? String(exam.finish_token).trim() : '');
+    setExamAutoShowStartToken(exam.auto_show_start_token !== false);
+    setExamFinishLeadOverride(
+      exam.finish_token_lead_minutes !== undefined && exam.finish_token_lead_minutes !== null
+        ? String(exam.finish_token_lead_minutes)
+        : ''
+    );
     const dur = parseInt(exam.duration_minutes, 10) || 90;
     setExamDuration(dur);
     const def = getDefaultExamTimes(dur);
@@ -2887,15 +3092,28 @@ export default function AdminDashboard({ currentUser, onLogout }) {
     setShowExamModal(true);
   };
 
-  // Handler Simpan / Edit Ujian (Standar Token Mulai & Selesai 6 Digit Huruf Besar)
+  // Handler Simpan / Edit Ujian (Token wajib huruf besar A-Z maks 10 karakter; kompatibel token lama bila tidak diubah)
   const handleSaveExamSubmit = (e) => {
     e.preventDefault();
     const form = e.target;
     const isArchived = Boolean(form.is_archived?.checked);
-    const rawToken = (examTokenValue || form.exam_token?.value || '').trim();
-    const rawFinish = (finishTokenValue || form.finish_token?.value || '').trim();
-    const token = rawToken ? formatExamToken(rawToken) : '';
-    const finishToken = rawFinish ? formatExamToken(rawFinish) : '';
+    const rawToken = (examTokenValue || form.exam_token?.value || '').trim().toUpperCase();
+    const rawFinish = (finishTokenValue || form.finish_token?.value || '').trim().toUpperCase();
+    const unchangedLegacyExam = Boolean(editingExam && rawToken === String(editingExam.exam_token || '').trim().toUpperCase());
+    const unchangedLegacyFinish = Boolean(editingExam && rawFinish === String(editingExam.finish_token || '').trim().toUpperCase());
+
+    if (rawToken !== '' && !unchangedLegacyExam && !/^[A-Z]{1,10}$/.test(rawToken)) {
+      showNotification('Token mulai wajib berupa huruf besar (A-Z) maksimal 10 karakter tanpa angka/simbol.', 'error');
+      return;
+    }
+    if (rawFinish !== '' && !unchangedLegacyFinish && !/^[A-Z]{1,10}$/.test(rawFinish)) {
+      showNotification('Token selesai wajib berupa huruf besar (A-Z) maksimal 10 karakter tanpa angka/simbol.', 'error');
+      return;
+    }
+
+    const token = rawToken;
+    const finishToken = rawFinish;
+    const leadOverride = examFinishLeadOverride === '' ? null : Math.max(0, parseInt(examFinishLeadOverride, 10) || 0);
 
     const finalDuration = parseInt(examDuration || form.duration_minutes?.value, 10) || 90;
     const finalStartTime = examStartTime || form.start_time?.value || getDefaultExamTimes(finalDuration).startTime;
@@ -2915,6 +3133,8 @@ export default function AdminDashboard({ currentUser, onLogout }) {
       respon_base_url: form.respon_base_url?.value?.trim() || '',
       exam_token: token,
       finish_token: finishToken,
+      auto_show_start_token: examAutoShowStartToken,
+      finish_token_lead_minutes: leadOverride,
       start_time: finalStartTime,
       end_time: finalEndTime,
       duration_minutes: finalDuration,
@@ -2934,6 +3154,45 @@ export default function AdminDashboard({ currentUser, onLogout }) {
         ? 'Soal berhasil disimpan ke Bank Soal (Arsip).'
         : `Sesi ujian GForm berhasil disimpan${token ? ` (Token Mulai: ${token}` : ''}${finishToken ? `, Token Selesai: ${finishToken})` : token ? ')' : ''}`
     );
+  };
+
+  // Handler Aksi Massal Bank Soal (Tahap 3: Arsip/Pulihkan/Hapus Massal)
+  const handleBulkExamAction = (action) => {
+    if (selectedExamIds.length === 0) {
+      showNotification('Pilih minimal 1 soal terlebih dahulu.', 'error');
+      return;
+    }
+    const labels = {
+      archive: { title: `Arsipkan ${selectedExamIds.length} Soal Terpilih?`, confirm: `Ya, Arsipkan (${selectedExamIds.length})`, variant: 'warning', icon: Archive, desc: 'Soal terpilih akan dipindahkan ke Bank Soal (Arsip) dan disembunyikan dari beranda peserta.' },
+      restore: { title: `Aktifkan Kembali ${selectedExamIds.length} Soal?`, confirm: `Ya, Aktifkan (${selectedExamIds.length})`, variant: 'info', icon: ArchiveRestore, desc: 'Soal terpilih akan dipulihkan ke Sesi Ujian Aktif.' },
+      delete: { title: `Hapus Permanen ${selectedExamIds.length} Soal?`, confirm: `Ya, Hapus (${selectedExamIds.length})`, variant: 'danger', icon: Trash2, desc: 'Soal terpilih beserta riwayat pengerjaan dan presensinya akan dihapus permanen.' },
+    };
+    const cfg = labels[action];
+    if (!cfg) return;
+
+    openConfirm({
+      title: cfg.title,
+      message: <p className="text-xs text-zinc-600 leading-relaxed">{cfg.desc}</p>,
+      confirmText: cfg.confirm,
+      cancelText: 'Batal',
+      variant: cfg.variant,
+      icon: cfg.icon,
+      onConfirm: async () => {
+        setIsBulkExamBusy(true);
+        try {
+          const res = await storageService.bulkExamSessionsAction(action, selectedExamIds);
+          if (res.success) {
+            setSelectedExamIds([]);
+            refreshData();
+            showNotification(`Berhasil memproses ${res.count} sesi soal.`);
+          } else {
+            showNotification(res.message || 'Gagal menjalankan aksi massal soal di server.', 'error');
+          }
+        } finally {
+          setIsBulkExamBusy(false);
+        }
+      },
+    });
   };
 
   // Handler Arsipkan Ujian ke Bank Soal (Konfirmasi Modern)
@@ -4690,6 +4949,44 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
     });
   }, [users]);
 
+  // Statistik Bank Soal Tahap 3: Total, Aktif, Arsip, Hari Ini, Terjadwal, Selesai
+  const examStats = React.useMemo(() => {
+    const now = new Date();
+    const nowMs = now.getTime();
+    const todayKey = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+    let active = 0;
+    let archived = 0;
+    let today = 0;
+    let scheduled = 0;
+    let finished = 0;
+    exams.forEach((e) => {
+      if (e.is_archived) {
+        archived += 1;
+        return;
+      }
+      if (e.is_active) active += 1;
+      const startMs = e.start_time ? Date.parse(e.start_time) : NaN;
+      const endMs = e.end_time ? Date.parse(e.end_time) : NaN;
+      if (e.start_time && String(e.start_time).slice(0, 10) === todayKey) today += 1;
+      if (!Number.isNaN(endMs) && nowMs > endMs) finished += 1;
+      else if (!Number.isNaN(startMs) && nowMs < startMs) scheduled += 1;
+    });
+    return { total: exams.length, active, archived, today, scheduled, finished };
+  }, [exams]);
+
+  const availableExamGrades = React.useMemo(() => {
+    const set = new Set();
+    if (Array.isArray(institution?.allowed_grades)) {
+      institution.allowed_grades.forEach((g) => set.add(String(g)));
+    }
+    exams.forEach((e) => {
+      if (e.grade_level !== undefined && e.grade_level !== null && String(e.grade_level) !== '') {
+        set.add(String(e.grade_level));
+      }
+    });
+    return [...set].sort((a, b) => Number(a) - Number(b));
+  }, [exams, institution?.allowed_grades]);
+
   // Hitung jumlah sesi aktif vs bank soal
   const activeExamsCount = exams.filter((e) => !e.is_archived).length;
   const bankExamsCount = exams.filter((e) => e.is_archived).length;
@@ -4701,8 +4998,8 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
       if (examSubTab === 'active' && isArchived) return false;
       if (examSubTab === 'bank' && !isArchived) return false;
 
-      // 2. Filter kelompok sesi ujian
-      if (selectedSessionGroup !== 'ALL' && e.session_group !== selectedSessionGroup) {
+      // 2. Filter tingkat (Tahap 3: ganti filter tabel soal menjadi tingkat tanpa menghapus data session_group)
+      if (selectedExamGradeFilter !== 'ALL' && String(e.grade_level ?? '') !== String(selectedExamGradeFilter)) {
         return false;
       }
 
@@ -5084,6 +5381,70 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
           className={`p-6 sm:p-8 w-full mx-auto space-y-6 transition-all duration-300 ${sidebarCollapsed ? 'max-w-full' : 'max-w-7xl'
             }`}
         >
+          {/* Banner Notifikasi + Suara Real-Time saat Ada Akun Peserta Terblokir (LOCKED) */}
+          {lockedAlertBanner && (
+            <div
+              role="alert"
+              className="bg-rose-50 border-2 border-rose-300 rounded-2xl p-4 shadow-sm flex flex-col sm:flex-row sm:items-center justify-between gap-3 animate-in fade-in slide-in-from-top-2 duration-200"
+            >
+              <div className="flex items-start sm:items-center gap-3 min-w-0">
+                <div className="w-10 h-10 rounded-xl bg-rose-600 text-white flex items-center justify-center shrink-0 shadow-xs animate-pulse">
+                  <ShieldAlert className="w-5 h-5" />
+                </div>
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <span className="text-xs font-bold text-rose-900 uppercase tracking-wide">
+                      Peringatan: Akun Peserta Terblokir!
+                    </span>
+                    <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-600 text-white">
+                      {lockedAlertBanner.count} Terkunci
+                    </span>
+                    <span className="text-[10px] font-mono text-rose-600">
+                      {lockedAlertBanner.triggeredAt}
+                    </span>
+                  </div>
+                  <p className="text-xs text-rose-800 mt-0.5 truncate">
+                    <strong>{lockedAlertBanner.latestStudentName}</strong> terblokir pada sesi{' '}
+                    <strong>{lockedAlertBanner.latestExamTitle}</strong>. Segera periksa dan buka kunci jika diperlukan.
+                  </p>
+                </div>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setIsLockSoundMuted((prev) => !prev)}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-white border border-rose-200 text-rose-800 hover:bg-rose-100 transition-colors cursor-pointer"
+                  title={isLockSoundMuted ? 'Aktifkan suara peringatan akun terblokir' : 'Bisukan suara peringatan'}
+                >
+                  {isLockSoundMuted ? <VolumeX className="w-3.5 h-3.5" /> : <Volume2 className="w-3.5 h-3.5" />}
+                  <span className="hidden sm:inline">{isLockSoundMuted ? 'Suara Mati' : 'Suara Aktif'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (lockedAlertBanner.examId) {
+                      setSelectedProctorExamId(lockedAlertBanner.examId);
+                    }
+                    setActiveTab('proctor');
+                    setProctorSubView('monitor');
+                    setMonitorStatusFilter('terkunci');
+                  }}
+                  className="px-3 py-1.5 rounded-lg text-xs font-bold bg-rose-600 hover:bg-rose-700 text-white shadow-xs transition-colors cursor-pointer"
+                >
+                  Buka Kontrol Pengawas
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setLockedAlertBanner(null)}
+                  className="p-1.5 rounded-lg text-rose-500 hover:text-rose-800 hover:bg-rose-100 transition-colors cursor-pointer"
+                  title="Tutup peringatan"
+                  aria-label="Tutup peringatan akun terblokir"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+          )}
           {/* Popup Rekomendasi Tampilan (Hanya Tampil di Resolusi HP / Layar Sempit, Bisa Di-Close, Tidak Tampil di Desktop) */}
           {showMobileDevicePopup && (
             <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center p-4 bg-black/50 backdrop-blur-xs md:hidden animate-in fade-in duration-200">
@@ -5204,8 +5565,14 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                   <div className="text-2xl font-bold text-zinc-900 font-mono-num">
                     {users.filter((u) => u.role === 'student').length}
                   </div>
-                  <div className="text-[11px] text-emerald-600 font-medium mt-1">
-                    {users.filter((u) => u.role === 'student' && u.is_active).length} peserta status aktif
+                  <div className="text-[11px] text-zinc-500 font-medium mt-1 flex items-center justify-between gap-2 flex-wrap">
+                    <span className="text-emerald-700">
+                      {users.filter((u) => u.role === 'student' && u.is_active !== false).length} aktif
+                    </span>
+                    <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 font-semibold">
+                      <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse"></span>
+                      {presenceSummary.uniqueOnlineStudents || 0} online unik
+                    </span>
                   </div>
                 </div>
 
@@ -5319,11 +5686,39 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
           {/* TAB 2: SESI UJIAN GFORM & BANK SOAL */}
           {activeTab === 'exams' && (
             <div className="space-y-4">
+              {/* Statistik Bank Soal (Tahap 3: Total, Aktif, Arsip, Hari Ini, Terjadwal, Selesai) */}
+              <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
+                <div className="bg-white border border-zinc-200/80 rounded-xl p-3 shadow-2xs">
+                  <div className="text-[10px] font-semibold uppercase tracking-wide text-zinc-500">Total Soal</div>
+                  <div className="text-lg font-black text-zinc-900 font-mono mt-0.5">{examStats.total}</div>
+                </div>
+                <div className="bg-emerald-50/70 border border-emerald-200/80 rounded-xl p-3 shadow-2xs">
+                  <div className="text-[10px] font-semibold uppercase tracking-wide text-emerald-700">Aktif</div>
+                  <div className="text-lg font-black text-emerald-800 font-mono mt-0.5">{examStats.active}</div>
+                </div>
+                <div className="bg-amber-50/70 border border-amber-200/80 rounded-xl p-3 shadow-2xs">
+                  <div className="text-[10px] font-semibold uppercase tracking-wide text-amber-700">Arsip</div>
+                  <div className="text-lg font-black text-amber-800 font-mono mt-0.5">{examStats.archived}</div>
+                </div>
+                <div className="bg-blue-50/70 border border-blue-200/80 rounded-xl p-3 shadow-2xs">
+                  <div className="text-[10px] font-semibold uppercase tracking-wide text-blue-700">Hari Ini</div>
+                  <div className="text-lg font-black text-blue-800 font-mono mt-0.5">{examStats.today}</div>
+                </div>
+                <div className="bg-indigo-50/70 border border-indigo-200/80 rounded-xl p-3 shadow-2xs">
+                  <div className="text-[10px] font-semibold uppercase tracking-wide text-indigo-700">Terjadwal</div>
+                  <div className="text-lg font-black text-indigo-800 font-mono mt-0.5">{examStats.scheduled}</div>
+                </div>
+                <div className="bg-zinc-50 border border-zinc-200/80 rounded-xl p-3 shadow-2xs">
+                  <div className="text-[10px] font-semibold uppercase tracking-wide text-zinc-600">Selesai</div>
+                  <div className="text-lg font-black text-zinc-800 font-mono mt-0.5">{examStats.finished}</div>
+                </div>
+              </div>
+
               {/* Sub-Navigasi: Sesi Ujian Aktif vs Bank Soal (Arsip) */}
               <div className="flex items-center justify-between border-b border-zinc-200/80 pb-3">
                 <div className="flex items-center gap-2">
                   <button
-                    onClick={() => setExamSubTab('active')}
+                    onClick={() => { setExamSubTab('active'); setSelectedExamIds([]); }}
                     className={`inline-flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-semibold transition-all cursor-pointer ${examSubTab === 'active'
                       ? 'bg-zinc-900 text-white shadow-xs'
                       : 'bg-zinc-100 text-zinc-600 hover:bg-zinc-200/80'
@@ -5342,7 +5737,7 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                   </button>
 
                   <button
-                    onClick={() => setExamSubTab('bank')}
+                    onClick={() => { setExamSubTab('bank'); setSelectedExamIds([]); }}
                     className={`inline-flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-semibold transition-all cursor-pointer ${examSubTab === 'bank'
                       ? 'bg-zinc-900 text-white shadow-xs'
                       : 'bg-zinc-100 text-zinc-600 hover:bg-zinc-200/80'
@@ -5370,7 +5765,7 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                 </button>
               </div>
 
-              {/* Baris Filter & Pencarian */}
+              {/* Baris Filter Tingkat & Pencarian */}
               <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3">
                 <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-3 flex-1">
                   <div className="relative flex-1 max-w-sm">
@@ -5379,38 +5774,86 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                       type="text"
                       value={examSearch}
                       onChange={(e) => setExamSearch(e.target.value)}
-                      placeholder="Cari judul ujian, mapel, atau token..."
+                      placeholder="Cari judul ujian, mapel, kelompok, atau token..."
                       className="w-full pl-9 pr-3 py-2 text-xs border border-zinc-300 rounded-xl bg-white focus:outline-none focus:ring-2 focus:ring-zinc-900"
                     />
                   </div>
 
-                  {/* Filter Kelompok Sesi Ujian */}
+                  {/* Filter Tingkat (Tahap 3) */}
                   <div className="flex items-center gap-2">
                     <Filter className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
                     <select
-                      value={selectedSessionGroup}
-                      onChange={(e) => setSelectedSessionGroup(e.target.value)}
+                      value={selectedExamGradeFilter}
+                      onChange={(e) => setSelectedExamGradeFilter(e.target.value)}
                       className="text-xs py-2 px-3 border border-zinc-300 rounded-xl bg-white text-zinc-700 focus:outline-none focus:ring-2 focus:ring-zinc-900"
                     >
-                      <option value="ALL">Semua Kelompok Sesi</option>
-                      {EXAM_SESSION_GROUPS.map((group) => (
-                        <option key={group} value={group}>
-                          {group}
+                      <option value="ALL">Semua Tingkat</option>
+                      {availableExamGrades.map((g) => (
+                        <option key={g} value={g}>
+                          {getGradeLabel(g)}
                         </option>
                       ))}
                     </select>
                   </div>
                 </div>
 
-                {selectedSessionGroup !== 'ALL' && (
+                {selectedExamGradeFilter !== 'ALL' && (
                   <button
-                    onClick={() => setSelectedSessionGroup('ALL')}
-                    className="text-xs text-blue-600 hover:underline shrink-0"
+                    onClick={() => setSelectedExamGradeFilter('ALL')}
+                    className="text-xs text-blue-600 hover:underline shrink-0 cursor-pointer"
                   >
-                    Reset Filter Kelompok
+                    Reset Filter Tingkat
                   </button>
                 )}
               </div>
+
+              {/* Action Bar Massal Bank Soal (Tahap 3: Arsip/Pulihkan/Hapus Massal) */}
+              {selectedExamIds.length > 0 && (
+                <div className="flex flex-wrap items-center justify-between gap-2 bg-zinc-900 text-white rounded-xl px-3.5 py-2.5 shadow-sm">
+                  <div className="flex items-center gap-2.5 text-xs">
+                    <span className="font-semibold">{selectedExamIds.length} soal dipilih</span>
+                    <button
+                      type="button"
+                      onClick={() => setSelectedExamIds([])}
+                      className="text-[11px] text-zinc-400 hover:text-white underline cursor-pointer"
+                    >
+                      Batal pilih
+                    </button>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {examSubTab === 'bank' ? (
+                      <button
+                        type="button"
+                        disabled={isBulkExamBusy}
+                        onClick={() => handleBulkExamAction('restore')}
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-medium cursor-pointer disabled:opacity-50"
+                      >
+                        <ArchiveRestore className="w-3.5 h-3.5" />
+                        <span>Aktifkan Massal</span>
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={isBulkExamBusy}
+                        onClick={() => handleBulkExamAction('archive')}
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-500 text-white text-[11px] font-medium cursor-pointer disabled:opacity-50"
+                      >
+                        <Archive className="w-3.5 h-3.5" />
+                        <span>Arsipkan Massal</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      disabled={isBulkExamBusy}
+                      onClick={() => handleBulkExamAction('delete')}
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-[11px] font-medium cursor-pointer disabled:opacity-50"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      <span>Hapus Massal</span>
+                    </button>
+                  </div>
+                </div>
+              )}
 
               {/* Banner Info jika berada di Bank Soal */}
               {examSubTab === 'bank' && (
@@ -5428,6 +5871,18 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                   <table className="w-full text-left text-xs">
                     <thead>
                       <tr className="bg-zinc-50/70 border-b border-zinc-200/80 text-zinc-500 font-medium">
+                        <th className="py-3.5 px-3 text-center w-10">
+                          <input
+                            type="checkbox"
+                            aria-label="Pilih semua soal"
+                            checked={filteredExams.length > 0 && filteredExams.every((e) => selectedExamIds.includes(e.id))}
+                            onChange={(e) => {
+                              if (e.target.checked) setSelectedExamIds(filteredExams.map((x) => x.id));
+                              else setSelectedExamIds([]);
+                            }}
+                            className="w-3.5 h-3.5 rounded border-zinc-300 text-zinc-900 focus:ring-zinc-900 cursor-pointer"
+                          />
+                        </th>
                         {/* Kolom 1: Tingkatan (Paling Depan Tabel) */}
                         <th
                           onClick={() => handleExamSort('grade_level')}
@@ -5510,7 +5965,7 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                     <tbody className="divide-y divide-zinc-100">
                       {filteredExams.length === 0 ? (
                         <tr>
-                          <td colSpan="8" className="text-center py-12 text-zinc-400 text-xs">
+                          <td colSpan="9" className="text-center py-12 text-zinc-400 text-xs">
                             {examSubTab === 'bank'
                               ? 'Tidak ada soal yang diarsipkan di Bank Soal.'
                               : 'Tidak ada sesi ujian aktif yang cocok dengan filter.'}
@@ -5518,7 +5973,20 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                         </tr>
                       ) : (
                         filteredExams.map((exam) => (
-                          <tr key={exam.id} className="hover:bg-zinc-50/80 transition-colors">
+                          <tr key={exam.id} className={`hover:bg-zinc-50/80 transition-colors ${selectedExamIds.includes(exam.id) ? 'bg-indigo-50/40' : ''}`}>
+                            {/* Checkbox */}
+                            <td className="py-3.5 px-3 text-center">
+                              <input
+                                type="checkbox"
+                                aria-label={`Pilih soal ${exam.title}`}
+                                checked={selectedExamIds.includes(exam.id)}
+                                onChange={(e) => {
+                                  if (e.target.checked) setSelectedExamIds((prev) => [...new Set([...prev, exam.id])]);
+                                  else setSelectedExamIds((prev) => prev.filter((id) => id !== exam.id));
+                                }}
+                                className="w-3.5 h-3.5 rounded border-zinc-300 text-zinc-900 focus:ring-zinc-900 cursor-pointer"
+                              />
+                            </td>
                             {/* Kolom 1: Tingkatan (Paling Depan Tabel) */}
                             <td className="py-3.5 px-4 whitespace-nowrap">
                               <span className="inline-flex items-center gap-1.5 text-[11px] font-bold px-2.5 py-1 rounded-lg bg-zinc-100 text-zinc-700 border border-zinc-200/90 shadow-2xs">
@@ -5715,30 +6183,9 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                               )}
                             </td>
 
-                            {/* Kolom Aksi Center Text */}
+                            {/* Kolom Aksi Center Text (Tahap 3: QR soal & reset perangkat dihapus dari aksi tabel soal) */}
                             <td className="py-3.5 px-4 text-center">
                               <div className="flex items-center justify-center gap-1.5">
-                                {/* Tombol Generate & Download QR Code Ujian */}
-                                <button
-                                  onClick={() => generateQrCard(exam)}
-                                  className="p-1.5 text-zinc-600 hover:text-zinc-900 hover:bg-zinc-100 rounded-lg transition-colors border border-zinc-200/80 shadow-2xs cursor-pointer"
-                                  title="Generate & Download QR Code Ujian"
-                                >
-                                  <QrCode className="w-4 h-4 text-zinc-700" />
-                                </button>
-
-                                {/* Tombol Pintas Kontrol & Reset Status Peserta Mapel Ini */}
-                                <button
-                                  onClick={() => {
-                                    setSelectedResetExamId(exam.id);
-                                    setActiveTab('reset-exam');
-                                  }}
-                                  className="p-1.5 text-blue-600 hover:text-blue-800 bg-blue-50/70 hover:bg-blue-100 rounded-lg transition-colors border border-blue-200/80 shadow-2xs cursor-pointer"
-                                  title="Reset login perangkat & status pengerjaan peserta mapel ini"
-                                >
-                                  <RotateCcw className="w-4 h-4" />
-                                </button>
-
                                 {/* Tombol Edit */}
                                 <button
                                   onClick={() => handleOpenEditExamModal(exam)}
@@ -5783,52 +6230,6 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                     </tbody>
                   </table>
                 </div>
-
-                {/* Pagination Footer (30 peserta per halaman) */}
-                {filteredUsers.length > USERS_PER_PAGE && (
-                  <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-3 border-t border-zinc-200/80 bg-zinc-50/60 text-xs">
-                    <div className="text-zinc-500">
-                      Menampilkan <strong className="text-zinc-800">{(safeUserPage - 1) * USERS_PER_PAGE + 1}–{Math.min(safeUserPage * USERS_PER_PAGE, filteredUsers.length)}</strong> dari <strong className="text-zinc-800">{filteredUsers.length}</strong> peserta
-                    </div>
-                    <div className="flex items-center gap-1.5">
-                      <button
-                        type="button"
-                        disabled={safeUserPage <= 1}
-                        onClick={() => setUserPage(1)}
-                        className="px-2.5 py-1 rounded-lg border border-zinc-300 bg-white text-zinc-700 hover:bg-zinc-100 disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed"
-                      >
-                        Awal
-                      </button>
-                      <button
-                        type="button"
-                        disabled={safeUserPage <= 1}
-                        onClick={() => setUserPage((p) => Math.max(1, p - 1))}
-                        className="px-2.5 py-1 rounded-lg border border-zinc-300 bg-white text-zinc-700 hover:bg-zinc-100 disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed"
-                      >
-                        Sebelumnya
-                      </button>
-                      <span className="px-2.5 py-1 font-mono font-semibold text-zinc-800">
-                        {safeUserPage} / {totalUserPages}
-                      </span>
-                      <button
-                        type="button"
-                        disabled={safeUserPage >= totalUserPages}
-                        onClick={() => setUserPage((p) => Math.min(totalUserPages, p + 1))}
-                        className="px-2.5 py-1 rounded-lg border border-zinc-300 bg-white text-zinc-700 hover:bg-zinc-100 disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed"
-                      >
-                        Berikutnya
-                      </button>
-                      <button
-                        type="button"
-                        disabled={safeUserPage >= totalUserPages}
-                        onClick={() => setUserPage(totalUserPages)}
-                        className="px-2.5 py-1 rounded-lg border border-zinc-300 bg-white text-zinc-700 hover:bg-zinc-100 disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed"
-                      >
-                        Akhir
-                      </button>
-                    </div>
-                  </div>
-                )}
               </div>
             </div>
           )}
@@ -6531,9 +6932,9 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                   const currentExam = currentProctorExam;
                   const targetGrade = Number(currentExam?.grade_level || 0);
 
-                  // 1. Peserta yang satu tingkat dengan sesi ujian yang sedang dipantau
+                  // 1. Peserta aktif yang satu tingkat dengan sesi ujian yang sedang dipantau (akun nonaktif disembunyikan)
                   const sameGradeStudents = (users || [])
-                    .filter((u) => u.role === 'student' && Number(u.tingkat) === targetGrade)
+                    .filter((u) => u.role === 'student' && u.is_active !== false && Number(u.tingkat) === targetGrade)
                     .sort((a, b) => {
                       const rombelA = String(a.kelas || '').toLowerCase();
                       const rombelB = String(b.kelas || '').toLowerCase();
@@ -6590,7 +6991,7 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                     const violationCount = attempt?.violation_count || 0;
                     const timeSpentSeconds = attempt?.time_spent_seconds || 0;
                     const noUjian = cleanNomorUjian(stu.nomor_ujian, stu.nisn);
-                    const isOnline = Boolean(stu.active_device_id);
+                    const isOnline = onlineStudentSet.has(String(stu.id));
 
                     return {
                       student: stu,
@@ -6604,8 +7005,9 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                     };
                   });
 
-                  // 4. Hitung statistik ringkas (Jumlah Peserta Mengerjakan, Keluar, dan Belum)
+                  // 4. Hitung statistik ringkas (Jumlah Peserta Online Unik, Mengerjakan, Keluar, dan Belum)
                   const totalCount = monitorRows.length;
+                  const onlineCount = monitorRows.filter((r) => r.isOnline).length;
                   const mengerjakanCount = monitorRows.filter((r) => r.status === 'mengerjakan').length;
                   const keluarCount = monitorRows.filter((r) => r.status === 'keluar').length;
                   const belumCount = monitorRows.filter((r) => r.status === 'belum').length;
@@ -7040,6 +7442,16 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                               <span>Total:</span>
                               <span className="font-mono font-bold">{totalCount}</span>
                             </button>
+
+                            {/* Indikator Online Unik (Berbasis Presence Heartbeat) */}
+                            <span
+                              className="px-2.5 py-1 rounded-lg font-medium bg-emerald-50 text-emerald-700 border border-emerald-200 flex items-center gap-1.5"
+                              title="Jumlah akun peserta unik yang aktif online (multi-tab dihitung 1)"
+                            >
+                              <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse"></span>
+                              <span>Online Unik:</span>
+                              <span className="font-mono font-bold">{onlineCount}</span>
+                            </span>
 
                             {/* Sedang Mengerjakan */}
                             <button
@@ -9246,9 +9658,16 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                         {/* Ringkasan Statistik Peserta Saat Ini */}
                         {(() => {
                           const examStudents = users.filter(
-                            (u) => u.role === 'student' && (!detailExamData.grade_level || Number(u.tingkat) === Number(detailExamData.grade_level) || Number(detailExamData.grade_level) === 0)
+                            (u) =>
+                              u.role === 'student' &&
+                              u.is_active !== false &&
+                              (!detailExamData.grade_level || Number(u.tingkat) === Number(detailExamData.grade_level) || Number(detailExamData.grade_level) === 0)
                           );
-                          const examAtts = attempts.filter((a) => a.exam_session_id === detailExamData.id);
+                          const activeStudentIds = new Set(examStudents.map((u) => String(u.id)));
+                          const onlineUniqueCount = examStudents.filter((u) => onlineStudentSet.has(String(u.id))).length;
+                          const examAtts = attempts.filter(
+                            (a) => a.exam_session_id === detailExamData.id && activeStudentIds.has(String(a.student_id))
+                          );
                           const completed = examAtts.filter((a) => a.status === 'COMPLETED').length;
                           const inProgress = examAtts.filter((a) => a.status === 'IN_PROGRESS').length;
                           const locked = examAtts.filter((a) => a.status === 'LOCKED').length;
@@ -9256,12 +9675,18 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
 
                           return (
                             <div className="p-4 bg-zinc-50 border border-zinc-200 rounded-xl space-y-2.5">
-                              <div className="text-xs font-bold text-zinc-800 flex items-center justify-between">
+                              <div className="text-xs font-bold text-zinc-800 flex items-center justify-between gap-2 flex-wrap">
                                 <span className="flex items-center gap-1.5">
                                   <Users className="w-3.5 h-3.5 text-blue-600" />
                                   <span>Statistik Peserta Mapel Ini ({getGradeLabel(detailExamData.grade_level)}):</span>
                                 </span>
-                                <span className="font-mono text-zinc-900 font-bold">{examStudents.length} Terdaftar</span>
+                                <div className="flex items-center gap-2">
+                                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 text-[11px] font-semibold">
+                                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse"></span>
+                                    {onlineUniqueCount} Online Unik
+                                  </span>
+                                  <span className="font-mono text-zinc-900 font-bold">{examStudents.length} Aktif</span>
+                                </div>
                               </div>
                               <div className="grid grid-cols-4 gap-2 text-center">
                                 <div className="p-2 bg-white border border-zinc-200 rounded-lg">
@@ -11201,15 +11626,17 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                       <div className="relative">
                         <input
                           type="number"
-                          min="1"
+                          min="0"
                           max="60"
                           value={institution.finish_token_lead_minutes ?? 10}
-                          onChange={(e) =>
+                          onChange={(e) => {
+                            const raw = e.target.value;
+                            const num = raw === '' ? 0 : Math.max(0, parseInt(raw, 10) || 0);
                             setInstitution({
                               ...institution,
-                              finish_token_lead_minutes: parseInt(e.target.value, 10) || 0,
-                            })
-                          }
+                              finish_token_lead_minutes: num,
+                            });
+                          }}
                           className="w-full px-3.5 py-2.5 border border-zinc-300 rounded-xl text-sm focus:ring-2 focus:ring-zinc-900 focus:outline-none pr-16"
                           placeholder="Contoh: 5"
                         />
@@ -15188,74 +15615,125 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                 </div>
               </div>
 
-              {/* Blok Token Mulai & Token Selesai Ujian */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 p-3.5 bg-zinc-50 border border-zinc-200/90 rounded-xl">
-                {/* 1. Token Mulai (Masuk) */}
-                <div>
-                  <div className="flex items-center justify-between mb-1">
-                    <label className="text-xs font-bold text-zinc-800 flex items-center gap-1.5">
-                      <KeyRound className="w-3.5 h-3.5 text-blue-600" />
-                      <span>Token Mulai (Masuk)</span>
-                      <span className="text-[10px] text-zinc-400 font-normal">(Opsional)</span>
-                    </label>
-                    <button
-                      type="button"
-                      onClick={() => setExamTokenValue(generateRandomToken6())}
-                      className="text-[10px] text-blue-600 hover:text-blue-800 font-medium hover:underline inline-flex items-center gap-0.5 cursor-pointer"
-                      title="Generate 6 Karakter Huruf Besar Acak"
-                    >
-                      <RefreshCw className="w-2.5 h-2.5" />
-                      <span>Acak</span>
-                    </button>
+              {/* Blok Token Mulai & Token Selesai Ujian (Wajib Huruf Besar A-Z, Generator 6, Manual Maks 10) */}
+              <div className="space-y-3 p-3.5 bg-zinc-50 border border-zinc-200/90 rounded-xl">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  {/* 1. Token Mulai (Masuk) */}
+                  <div>
+                    <div className="flex items-center justify-between mb-1">
+                      <label className="text-xs font-bold text-zinc-800 flex items-center gap-1.5">
+                        <KeyRound className="w-3.5 h-3.5 text-blue-600" />
+                        <span>Token Mulai (Masuk)</span>
+                        <span className="text-[10px] text-zinc-400 font-normal">(Opsional)</span>
+                      </label>
+                      <button
+                        type="button"
+                        onClick={() => setExamTokenValue(generateRandomToken6())}
+                        className="text-[10px] text-blue-600 hover:text-blue-800 font-medium hover:underline inline-flex items-center gap-0.5 cursor-pointer"
+                        title="Generate 6 Huruf Besar Acak (A-Z)"
+                      >
+                        <RefreshCw className="w-2.5 h-2.5" />
+                        <span>Acak (6 Huruf)</span>
+                      </button>
+                    </div>
+                    <input
+                      type="text"
+                      name="exam_token"
+                      maxLength={10}
+                      value={examTokenValue}
+                      onChange={(e) =>
+                        setExamTokenValue(
+                          e.target.value.toUpperCase().replace(/[^A-Z]/g, '').slice(0, 10)
+                        )
+                      }
+                      placeholder="Maks 10 huruf besar (A-Z)"
+                      className="w-full px-3 py-2 bg-white border border-zinc-300 rounded-lg font-mono font-bold tracking-widest uppercase focus:ring-2 focus:ring-blue-600 focus:outline-none text-zinc-900 text-sm placeholder:text-zinc-400 placeholder:font-normal placeholder:tracking-normal placeholder:text-xs"
+                    />
+                    <p className="text-[10px] text-zinc-500 mt-1">Huruf besar A–Z, manual maks 10 karakter atau Acak 6 huruf</p>
                   </div>
-                  <input
-                    type="text"
-                    name="exam_token"
-                    maxLength={6}
-                    value={examTokenValue}
-                    onChange={(e) =>
-                      setExamTokenValue(
-                        e.target.value.toUpperCase().replace(/[^A-Z]/g, '').slice(0, 6)
-                      )
-                    }
-                    placeholder="Klik 'Acak' atau kosongkan"
-                    className="w-full px-3 py-2 bg-white border border-zinc-300 rounded-lg font-mono font-bold tracking-widest uppercase focus:ring-2 focus:ring-blue-600 focus:outline-none text-zinc-900 text-sm placeholder:text-zinc-400 placeholder:font-normal placeholder:tracking-normal placeholder:text-xs"
-                  />
-                  <p className="text-[10px] text-zinc-500 mt-1">Kosongkan jika tanpa token, atau klik Acak (A-Z)</p>
+
+                  {/* 2. Token Selesai (Submit) */}
+                  <div>
+                    <div className="flex items-center justify-between mb-1">
+                      <label className="text-xs font-bold text-zinc-800 flex items-center gap-1.5">
+                        <KeyRound className="w-3.5 h-3.5 text-amber-600" />
+                        <span>Token Selesai (Submit)</span>
+                        <span className="text-[10px] text-zinc-400 font-normal">(Opsional)</span>
+                      </label>
+                      <button
+                        type="button"
+                        onClick={() => setFinishTokenValue(generateRandomToken6())}
+                        className="text-[10px] text-amber-600 hover:text-amber-800 font-medium hover:underline inline-flex items-center gap-0.5 cursor-pointer"
+                        title="Generate 6 Huruf Besar Acak (A-Z)"
+                      >
+                        <RefreshCw className="w-2.5 h-2.5" />
+                        <span>Acak (6 Huruf)</span>
+                      </button>
+                    </div>
+                    <input
+                      type="text"
+                      name="finish_token"
+                      maxLength={10}
+                      value={finishTokenValue}
+                      onChange={(e) =>
+                        setFinishTokenValue(
+                          e.target.value.toUpperCase().replace(/[^A-Z]/g, '').slice(0, 10)
+                        )
+                      }
+                      placeholder="Maks 10 huruf besar (A-Z)"
+                      className="w-full px-3 py-2 bg-white border border-zinc-300 rounded-lg font-mono font-bold tracking-widest uppercase focus:ring-2 focus:ring-amber-500 focus:outline-none text-zinc-900 text-sm placeholder:text-zinc-400 placeholder:font-normal placeholder:tracking-normal placeholder:text-xs"
+                    />
+                    <p className="text-[10px] text-zinc-500 mt-1">Dirilis otomatis dari server saat mendekati akhir ujian</p>
+                  </div>
                 </div>
 
-                {/* 2. Token Selesai (Submit) */}
-                <div>
-                  <div className="flex items-center justify-between mb-1">
-                    <label className="text-xs font-bold text-zinc-800 flex items-center gap-1.5">
-                      <KeyRound className="w-3.5 h-3.5 text-amber-600" />
-                      <span>Token Selesai (Submit)</span>
-                      <span className="text-[10px] text-zinc-400 font-normal">(Opsional)</span>
+                {/* Opsi Distribusi Token Mulai & Override Waktu Rilis Token Selesai (Tahap 3) */}
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2.5 border-t border-zinc-200/80">
+                  <div className="space-y-1">
+                    <label className="text-[11px] font-semibold text-zinc-700 block">Distribusi Token Mulai</label>
+                    <label className="flex items-center gap-2 text-[11px] text-zinc-700 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={examAutoShowStartToken}
+                        onChange={(e) => setExamAutoShowStartToken(e.target.checked)}
+                        className="w-3.5 h-3.5 rounded border-zinc-300 text-zinc-900 focus:ring-zinc-900"
+                      />
+                      <span>Tampilkan token mulai otomatis ke peserta</span>
                     </label>
-                    <button
-                      type="button"
-                      onClick={() => setFinishTokenValue(generateRandomToken6())}
-                      className="text-[10px] text-amber-600 hover:text-amber-800 font-medium hover:underline inline-flex items-center gap-0.5 cursor-pointer"
-                      title="Generate 6 Karakter Huruf Besar Acak"
-                    >
-                      <RefreshCw className="w-2.5 h-2.5" />
-                      <span>Acak</span>
-                    </button>
+                    <p className="text-[10px] text-zinc-500 leading-snug">
+                      {examAutoShowStartToken
+                        ? 'Token mulai terlihat di popup persiapan, peserta tetap wajib menginputkannya.'
+                        : 'Token mulai disembunyikan dari daftar soal peserta & dibagikan manual oleh pengawas.'}
+                    </p>
                   </div>
-                  <input
-                    type="text"
-                    name="finish_token"
-                    maxLength={6}
-                    value={finishTokenValue}
-                    onChange={(e) =>
-                      setFinishTokenValue(
-                        e.target.value.toUpperCase().replace(/[^A-Z]/g, '').slice(0, 6)
-                      )
-                    }
-                    placeholder="Klik 'Acak' atau kosongkan"
-                    className="w-full px-3 py-2 bg-white border border-zinc-300 rounded-lg font-mono font-bold tracking-widest uppercase focus:ring-2 focus:ring-amber-500 focus:outline-none text-zinc-900 text-sm placeholder:text-zinc-400 placeholder:font-normal placeholder:tracking-normal placeholder:text-xs"
-                  />
-                  <p className="text-[10px] text-zinc-500 mt-1">Kosongkan jika tanpa token, atau klik Acak (A-Z)</p>
+
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between">
+                      <label className="text-[11px] font-semibold text-zinc-700">Rilis Token Selesai (Menit)</label>
+                      <label className="inline-flex items-center gap-1 text-[10px] text-blue-700 font-medium cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={examFinishLeadOverride === ''}
+                          onChange={(e) => {
+                            if (e.target.checked) setExamFinishLeadOverride('');
+                            else setExamFinishLeadOverride(String(institution?.finish_token_lead_minutes ?? 10));
+                          }}
+                          className="w-3 h-3 rounded border-zinc-300 text-blue-600"
+                        />
+                        <span>Gunakan bawaan ({institution?.finish_token_lead_minutes ?? 10} mnt)</span>
+                      </label>
+                    </div>
+                    <input
+                      type="number"
+                      min="0"
+                      max="180"
+                      disabled={examFinishLeadOverride === ''}
+                      value={examFinishLeadOverride === '' ? (institution?.finish_token_lead_minutes ?? 10) : examFinishLeadOverride}
+                      onChange={(e) => setExamFinishLeadOverride(e.target.value === '' ? '0' : String(Math.max(0, parseInt(e.target.value, 10) || 0)))}
+                      className="w-full px-3 py-1.5 bg-white disabled:bg-zinc-100 disabled:text-zinc-500 border border-zinc-300 rounded-lg font-mono text-xs focus:ring-2 focus:ring-zinc-900 focus:outline-none"
+                    />
+                    <p className="text-[10px] text-zinc-500">Nilai 0 menit = token selesai rilis tepat saat waktu habis.</p>
+                  </div>
                 </div>
               </div>
 
@@ -15269,16 +15747,16 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                     <button
                       type="button"
                       onClick={() => {
-                        const def = getDefaultExamTimes(examDuration);
-                        setExamStartTime(def.startTime);
-                        setExamEndTime(def.endTime);
-                        showNotification('Waktu mulai diset ke hari ini jam 07:30', 'info');
+                        const nowLocal = formatToDateTimeLocal(new Date());
+                        setExamStartTime(nowLocal);
+                        setExamEndTime(calculateEndTime(nowLocal, examDuration));
+                        showNotification(`Waktu mulai diset ke Sekarang (${nowLocal.replace('T', ' ')})`, 'info');
                       }}
-                      className="text-[10px] text-blue-600 hover:text-blue-800 font-medium hover:underline inline-flex items-center gap-0.5 cursor-pointer"
-                      title="Set Waktu Mulai ke Hari Ini now() Jam 07:30"
+                      className="text-[10px] text-blue-600 hover:text-blue-800 font-semibold hover:underline inline-flex items-center gap-0.5 cursor-pointer"
+                      title="Isi waktu mulai dengan waktu saat ini dan hitung waktu selesai otomatis sesuai durasi"
                     >
                       <Clock className="w-2.5 h-2.5" />
-                      <span>Hari Ini 07:30</span>
+                      <span>Sekarang</span>
                     </button>
                   </div>
                   <input
@@ -15295,7 +15773,7 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                     }}
                     className="w-full px-3 py-2 border border-zinc-300 rounded-lg text-[11px] font-mono focus:ring-2 focus:ring-zinc-900 focus:outline-none"
                   />
-                  <p className="text-[10px] text-zinc-400 mt-1">Default hari ini jam 07:30</p>
+                  <p className="text-[10px] text-zinc-400 mt-1">Klik "Sekarang" untuk mulai saat ini (+{examDuration} mnt)</p>
                 </div>
 
                 <div>

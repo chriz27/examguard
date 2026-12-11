@@ -151,7 +151,9 @@ export function getGradeLabel(gradeNumber) {
 }
 
 /**
- * Standar Token Ujian ExamGuard: Tepat 6 karakter huruf besar (A-Z) tanpa angka
+ * Standar Token Ujian ExamGuard:
+ * - Generator otomatis: 6 huruf besar (A-Z)
+ * - Input manual: maksimal 10 huruf besar (A-Z)
  */
 export function generateRandomToken6() {
   const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ';
@@ -162,9 +164,9 @@ export function generateRandomToken6() {
   return token;
 }
 
-export function formatExamToken(raw) {
+export function formatExamToken(raw, maxLen = 10) {
   if (!raw) return '';
-  return String(raw).toUpperCase().replace(/[^A-Z]/g, '').slice(0, 6);
+  return String(raw).toUpperCase().replace(/[^A-Z]/g, '').slice(0, maxLen);
 }
 
 

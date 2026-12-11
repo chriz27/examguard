@@ -166,7 +166,7 @@ function examGuardSQLitePlugin() {
         return sendJson(res, 200, {
           institution:       callerRole === 'admin' ? inst : (inst ? { ...inst, google_client_secret: '', recaptcha_secret_key: '', ngrok_authtoken: '' } : null),
           users:             dbApi.getUsers(),
-          examSessions:      dbApi.getExamSessions(),
+          examSessions:      dbApi.getExamSessions(callerRole),
           attempts:          dbApi.getAttempts(),
           attendance:        dbApi.getAttendance(),
           appModeConfig:     dbApi.getAppModeConfig(),
@@ -326,12 +326,21 @@ function examGuardSQLitePlugin() {
 
       // ── /api/db/exam-sessions ────────────────────────────────────────────
       if (url === '/api/db/exam-sessions' && method === 'GET') {
-        return sendJson(res, 200, dbApi.getExamSessions());
+        return sendJson(res, 200, dbApi.getExamSessions(callerRole));
       }
       if (url === '/api/db/exam-sessions' && method === 'POST') {
-        const exam = dbApi.saveExamSession(body);
-        broadcast('sessions_updated', { exam });
-        return sendJson(res, 200, { success: true, exam });
+        try {
+          const exam = dbApi.saveExamSession(body);
+          broadcast('sessions_updated', { exam });
+          return sendJson(res, 200, { success: true, exam });
+        } catch (err) {
+          return sendJson(res, err.statusCode || 400, { success: false, error: err.message, message: err.message });
+        }
+      }
+      if (url === '/api/db/exam-sessions/bulk' && method === 'POST') {
+        const r = dbApi.bulkExamSessionsAction(body.action, body.examIds || []);
+        if (r.success) broadcast('sessions_updated', { action: r.action, count: r.count });
+        return sendJson(res, r.success ? 200 : 400, r);
       }
 
       const examMatch = url.match(/^\/api\/db\/exam-sessions\/([^/]+)(\/.*)?$/);
@@ -340,9 +349,14 @@ function examGuardSQLitePlugin() {
         const sub = examMatch[2] || '';
 
         if (method === 'GET') {
+          if (sub === '/finish-token') {
+            const params = new URL(req.url, 'http://localhost').searchParams;
+            const studentId = params.get('student_id') || (req.headers && req.headers['x-user-id']) || '';
+            return sendJson(res, 200, dbApi.getFinishTokenForStudent(examId, studentId));
+          }
           const exam = dbApi.getExamSessionById(examId);
           if (!exam) return sendJson(res, 404, { error: 'Sesi ujian tidak ditemukan.' });
-          return sendJson(res, 200, exam);
+          return sendJson(res, 200, dbApi.sanitizeExamSessionForRole(exam, callerRole));
         }
         if (method === 'PUT') {
           if (sub === '/archive') {
@@ -360,9 +374,13 @@ function examGuardSQLitePlugin() {
             broadcast('sessions_updated', { exam });
             return sendJson(res, 200, { success: true, exam });
           }
-          const exam = dbApi.saveExamSession({ id: examId, ...body });
-          broadcast('sessions_updated', { exam });
-          return sendJson(res, 200, { success: true, exam });
+          try {
+            const exam = dbApi.saveExamSession({ id: examId, ...body });
+            broadcast('sessions_updated', { exam });
+            return sendJson(res, 200, { success: true, exam });
+          } catch (err) {
+            return sendJson(res, err.statusCode || 400, { success: false, error: err.message, message: err.message });
+          }
         }
         if (method === 'DELETE') {
           // CASCADE DELETE di SQLite otomatis hapus attempts & attendance
@@ -535,6 +553,33 @@ function examGuardSQLitePlugin() {
           broadcast('logs_cleared', {});
           return sendJson(res, 200, { success: true });
         }
+      }
+
+      // ── /api/db/presence (Tahap 4: Presence & Server Idle Expiry) ────────
+      if (url === '/api/db/presence' && method === 'GET') {
+        return sendJson(res, 200, dbApi.getPresenceSummary());
+      }
+      if (url === '/api/db/presence/ping' && method === 'POST') {
+        const r = dbApi.pingPresence({
+          userId: body.userId || body.user_id,
+          role: body.role || callerRole || 'student',
+          sessionKey: body.sessionKey || body.session_key,
+          currentView: body.currentView || body.current_view || 'portal',
+          examSessionId: body.examSessionId || body.exam_session_id || null,
+          lastActivityAt: body.lastActivityAt || body.last_activity_at || Date.now(),
+        });
+        const summary = dbApi.getPresenceSummary();
+        broadcast('presence_updated', { presence: summary });
+        return sendJson(res, r.expired ? 401 : (r.success ? 200 : 400), { ...r, presence: summary });
+      }
+      if (url === '/api/db/presence/logout' && method === 'POST') {
+        dbApi.removePresence({
+          userId: body.userId || body.user_id || null,
+          sessionKey: body.sessionKey || body.session_key || null,
+        });
+        const summary = dbApi.getPresenceSummary();
+        broadcast('presence_updated', { presence: summary });
+        return sendJson(res, 200, { success: true, presence: summary });
       }
 
       // ── /api/db/broadcast (Siaran Cepat Peserta & Pengawas) ──────────────

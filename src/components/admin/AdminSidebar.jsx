@@ -240,7 +240,9 @@ export default function AdminSidebar({
               {item.badge ? (
                 <span
                   className={`text-[10px] font-semibold px-1.5 py-0.5 rounded-full ${
-                    isActive ? 'bg-zinc-800 text-zinc-300' : 'bg-rose-50 text-rose-600 border border-rose-200/60'
+                    isActive
+                      ? 'bg-rose-600 text-white border border-rose-500 shadow-xs'
+                      : 'bg-rose-50 text-rose-600 border border-rose-200/60'
                   }`}
                 >
                   {item.badge}

@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { createPortal } from 'react-dom';
+import { startPresenceLoop } from '../../utils/presenceClient';
 import {
   Shield,
   Clock,
@@ -1035,13 +1036,29 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
   const [showTokenPopup, setShowTokenPopup] = useState(false);
   const [hasOpenedStartTokenHint, setHasOpenedStartTokenHint] = useState(false);
   const [hasOpenedFinishTokenHint, setHasOpenedFinishTokenHint] = useState(false);
+  const [startTokenInput, setStartTokenInput] = useState('');
+  const [startTokenError, setStartTokenError] = useState('');
 
-  // Minta token selesai ke server; baru dikirim saat jendela rilis tiba
+  // Helper Tahap 3: Waktu rilis token selesai efektif (per soal override > default instansi; nilai 0 tetap 0)
+  const getEffectiveFinishLeadMinutes = (examObj, instObj) => {
+    if (examObj && examObj.finish_token_lead_minutes !== undefined && examObj.finish_token_lead_minutes !== null && String(examObj.finish_token_lead_minutes) !== '') {
+      return Math.max(0, Number(examObj.finish_token_lead_minutes));
+    }
+    if (instObj && instObj.finish_token_lead_minutes !== undefined && instObj.finish_token_lead_minutes !== null && String(instObj.finish_token_lead_minutes) !== '') {
+      return Math.max(0, Number(instObj.finish_token_lead_minutes));
+    }
+    return 10;
+  };
+
+  // Minta token selesai ke server; baru dikirim saat jendela rilis tiba (berdasarkan waktu server)
   useEffect(() => {
-    if (currentStage !== 'exam' || !activeExam?.id || activeExam.finish_token) return;
+    if (currentStage !== 'exam' || !activeExam?.id || activeExam.finish_token || !currentUser?.id) return;
+    if (activeExam.has_finish_token === false) return;
     const check = async () => {
       try {
-        const res = await fetch(`/api/db/exam-sessions/${encodeURIComponent(activeExam.id)}/finish-token`);
+        const res = await fetch(
+          `/api/db/exam-sessions/${encodeURIComponent(activeExam.id)}/finish-token?student_id=${encodeURIComponent(currentUser.id)}`
+        );
         const data = res.ok ? await res.json() : null;
         if (data?.token) setActiveExam((prev) => (prev ? { ...prev, finish_token: data.token } : prev));
       } catch { /* coba lagi */ }
@@ -1049,7 +1066,7 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
     check();
     const timer = setInterval(check, 30000);
     return () => clearInterval(timer);
-  }, [currentStage, activeExam?.id, activeExam?.finish_token]);
+  }, [currentStage, activeExam?.id, activeExam?.finish_token, activeExam?.has_finish_token, currentUser?.id]);
 
   // Auto-dismiss balon panduan token setelah 20 detik agar tidak menghalangi jika diabaikan peserta
   useEffect(() => {
@@ -1063,7 +1080,7 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
 
   useEffect(() => {
     if (currentStage === 'exam' && !hasOpenedFinishTokenHint) {
-      const leadMinutes = Number(institution?.finish_token_lead_minutes || 10);
+      const leadMinutes = getEffectiveFinishLeadMinutes(activeExam, institution);
       const isFinishTokenActive = Boolean(activeExam?.finish_token) && remainingSeconds <= leadMinutes * 60;
       if (isFinishTokenActive) {
         const timer = setTimeout(() => {
@@ -1105,59 +1122,92 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
     }
   }, [isLocked, currentStage]);
 
-  // 2. Idle Timeout Monitor
+  // 2. Presence Heartbeat & Idle Timeout Monitor (Tahap 4: default 15 menit peserta, bebas false-logout saat sedang ujian iframe)
+  const currentStageRef = useRef(currentStage);
+  const activeExamRef = useRef(activeExam);
+  const idleLogoutTriggeredRef = useRef(false);
+
   useEffect(() => {
-    const timeoutMs = (institution?.idle_timeout_minutes || 30) * 60 * 1000;
+    currentStageRef.current = currentStage;
+  }, [currentStage]);
+
+  useEffect(() => {
+    activeExamRef.current = activeExam;
+  }, [activeExam]);
+
+  const performImmediateIdleLogout = React.useCallback(() => {
+    if (idleLogoutTriggeredRef.current) return;
+    idleLogoutTriggeredRef.current = true;
+    try {
+      if (document.fullscreenElement || document.webkitFullscreenElement || document.mozFullScreenElement || document.msFullscreenElement) {
+        if (document.exitFullscreen) {
+          document.exitFullscreen().catch(() => { });
+        } else if (document.webkitExitFullscreen) {
+          document.webkitExitFullscreen().catch(() => { });
+        } else if (document.mozCancelFullScreen) {
+          document.mozCancelFullScreen().catch(() => { });
+        } else if (document.msExitFullscreen) {
+          document.msExitFullscreen().catch(() => { });
+        }
+      }
+    } catch { }
+    try {
+      sessionStorage.removeItem(`examguard_gps_bypassed_${currentUser?.id}`);
+      setGpsPinBypassed(false);
+    } catch { }
+    onLogout();
+  }, [currentUser?.id, onLogout]);
+
+  // 2a. Presence heartbeat unik ke server (multi-tab dihitung 1, cleanup saat logout/tutup tab)
+  useEffect(() => {
+    if (!currentUser?.id) return undefined;
+    idleLogoutTriggeredRef.current = false;
+    const stopLoop = startPresenceLoop({
+      user: currentUser,
+      getContext: () => ({
+        currentView: currentStageRef.current === 'exam' ? 'exam' : 'portal',
+        examSessionId: activeExamRef.current?.id || null,
+      }),
+      onExpired: () => {
+        // Jangan pernah memutus peserta yang sedang mengerjakan Google Form iframe
+        if (currentStageRef.current === 'exam') return;
+        performImmediateIdleLogout();
+      },
+    });
+    return () => stopLoop();
+  }, [currentUser?.id, currentUser?.role, performImmediateIdleLogout]);
+
+  // 2b. Idle Timeout Monitor peserta (default 15 menit, langsung logout tanpa menunggu klik popup)
+  useEffect(() => {
+    const timeoutMinutes = Math.max(1, Number(institution?.student_idle_timeout_minutes) || 15);
+    const timeoutMs = timeoutMinutes * 60 * 1000;
+    lastActivityRef.current = Date.now();
+    idleLogoutTriggeredRef.current = false;
 
     const handleUserActivity = () => {
       lastActivityRef.current = Date.now();
     };
 
-    window.addEventListener('mousemove', handleUserActivity);
-    window.addEventListener('keydown', handleUserActivity);
-    window.addEventListener('click', handleUserActivity);
-    window.addEventListener('scroll', handleUserActivity);
+    const activityEvents = ['mousemove', 'keydown', 'click', 'scroll', 'touchstart'];
+    activityEvents.forEach((ev) => window.addEventListener(ev, handleUserActivity, { passive: true }));
 
     const idleChecker = setInterval(() => {
+      // Saat di halaman pengerjaan ujian (iframe Google Form cross-origin), aktivitas kursor/ketik tidak terdeteksi parent window -> lewati idle logout
+      if (currentStageRef.current === 'exam') {
+        lastActivityRef.current = Date.now();
+        return;
+      }
       const elapsed = Date.now() - lastActivityRef.current;
       if (elapsed >= timeoutMs) {
-        openAlert({
-          title: 'Sesi Telah Berakhir',
-          message: `Sesi Anda keluar secara otomatis karena tidak ada aktivitas selama ${institution.idle_timeout_minutes} menit. Silakan login kembali.`,
-          variant: 'warning',
-          icon: LogOut,
-          onConfirm: () => {
-            try {
-              if (document.fullscreenElement || document.webkitFullscreenElement || document.mozFullScreenElement || document.msFullscreenElement) {
-                if (document.exitFullscreen) {
-                  document.exitFullscreen().catch(() => { });
-                } else if (document.webkitExitFullscreen) {
-                  document.webkitExitFullscreen().catch(() => { });
-                } else if (document.mozCancelFullScreen) {
-                  document.mozCancelFullScreen().catch(() => { });
-                } else if (document.msExitFullscreen) {
-                  document.msExitFullscreen().catch(() => { });
-                }
-              }
-            } catch { }
-            try {
-              sessionStorage.removeItem(`examguard_gps_bypassed_${currentUser?.id}`);
-              setGpsPinBypassed(false);
-            } catch { }
-            onLogout();
-          },
-        });
+        performImmediateIdleLogout();
       }
     }, 10000);
 
     return () => {
-      window.removeEventListener('mousemove', handleUserActivity);
-      window.removeEventListener('keydown', handleUserActivity);
-      window.removeEventListener('click', handleUserActivity);
-      window.removeEventListener('scroll', handleUserActivity);
+      activityEvents.forEach((ev) => window.removeEventListener(ev, handleUserActivity));
       clearInterval(idleChecker);
     };
-  }, [institution, onLogout]);
+  }, [institution?.student_idle_timeout_minutes, performImmediateIdleLogout]);
 
   // 3. Load Exams, Attempts & Attendance for this Student (Sinkron dari Cache Memori & Server)
   const reloadData = (freshData = null) => {
@@ -2701,19 +2751,30 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
       console.warn('AudioContext user gesture unlock:', e);
     }
 
-    // 3. Validasi & mulai ujian melalui aksi server khusus (Tahap 2: cek jadwal/status/waktu mulai dari server)
+    // 3. Validasi & mulai ujian melalui aksi server khusus (Tahap 2 & 3: cek token mulai, jadwal, status, waktu mulai dari server)
+    const requiresStartToken = Boolean(selectedExam.has_exam_token || selectedExam.exam_token);
+    const cleanedStartToken = String(startTokenInput || '').trim().toUpperCase();
+    if (requiresStartToken && !cleanedStartToken) {
+      setStartTokenError('Masukkan Token Mulai ujian terlebih dahulu.');
+      return;
+    }
+
+    setStartTokenError('');
     setIsStartingExam(true);
     try {
       const startRes = await storageService.startExamAttempt(currentUser.id, selectedExam.id, {
+        examToken: cleanedStartToken,
         bypassSchedule: appModeConfig?.app_mode === 'simulation',
       });
       if (!startRes || !startRes.success || !startRes.attempt) {
         reloadData();
+        const errMsg = startRes?.message || 'Tidak dapat memulai ujian. Periksa token atau hubungi pengawas.';
+        if (requiresStartToken && startRes?.status === 403 && /token/i.test(errMsg)) {
+          setStartTokenError(errMsg);
+          return;
+        }
         setShowWarningModal(false);
-        showNotification(
-          startRes?.message || 'Tidak dapat memulai ujian. Periksa status sesi atau hubungi pengawas.',
-          'error'
-        );
+        showNotification(errMsg, 'error');
         return;
       }
 
@@ -2721,13 +2782,18 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
       const initialTimeSpent = updatedAttempt.time_spent_seconds || 0;
       const remaining = Math.max(0, (selectedExam.duration_minutes || 60) * 60 - initialTimeSpent);
 
-      setActiveExam(selectedExam);
+      setActiveExam({
+        ...selectedExam,
+        exam_token: selectedExam.exam_token || cleanedStartToken,
+      });
       setActiveAttempt(updatedAttempt);
       setRemainingSeconds(remaining);
       setIsTimeExpired(remaining <= 0);
       setIsLocked(updatedAttempt.status === 'LOCKED');
       setLockReason(updatedAttempt.status === 'LOCKED' ? (updatedAttempt.last_violation_reason || '') : '');
       setShowWarningModal(false);
+      setStartTokenInput('');
+      setStartTokenError('');
       setShowViolationWarningModal(false);
       setShowTokenPopup(false);
       setHasOpenedStartTokenHint(false);
@@ -5729,13 +5795,13 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
                   <strong className="text-zinc-900 font-semibold">{selectedExam.duration_minutes} Menit</strong>. Mohon cermati seluruh petunjuk di bawah sebelum memulai.
                 </p>
 
-                {/* Box Standar Token 6 Digit */}
-                {Boolean(selectedExam.exam_token) && (
+                {/* Box Token Mulai (Jika Ditampilkan Otomatis) & Input Wajib Token Mulai (Tahap 3) */}
+                {Boolean(selectedExam.auto_show_start_token !== false && selectedExam.exam_token) && (
                   <div className="p-3 bg-zinc-900 text-white rounded-xl flex items-center justify-between shadow-xs">
                     <div>
                       <div className="text-[10px] text-zinc-400 font-semibold uppercase tracking-wider flex items-center gap-1.5">
                         <KeyRound className="w-3.5 h-3.5 text-emerald-400" />
-                        <span>Token Ujian (6 Digit)</span>
+                        <span>Token Mulai Ujian</span>
                       </div>
                       <div className="font-mono font-bold text-lg tracking-widest text-emerald-400 mt-0.5">
                         {selectedExam.exam_token}
@@ -5758,6 +5824,42 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
                         </>
                       )}
                     </button>
+                  </div>
+                )}
+
+                {Boolean(selectedExam.has_exam_token || selectedExam.exam_token) && (
+                  <div className="p-3.5 bg-blue-50/70 border border-blue-200 rounded-xl space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <label className="text-xs font-bold text-blue-950 flex items-center gap-1.5">
+                        <KeyRound className="w-3.5 h-3.5 text-blue-600" />
+                        <span>Masukkan Token Mulai Ujian <span className="text-rose-600">*</span></span>
+                      </label>
+                      {selectedExam.auto_show_start_token === false && (
+                        <span className="text-[10px] font-semibold px-2 py-0.5 rounded bg-amber-100 text-amber-800 border border-amber-200">
+                          Dibagikan Pengawas
+                        </span>
+                      )}
+                    </div>
+                    <input
+                      type="text"
+                      maxLength={10}
+                      value={startTokenInput}
+                      onChange={(e) => {
+                        setStartTokenInput(e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 10));
+                        if (startTokenError) setStartTokenError('');
+                      }}
+                      placeholder="Ketik token mulai (huruf besar A-Z)..."
+                      className="w-full px-3 py-2 bg-white border border-blue-300 rounded-lg font-mono font-bold tracking-widest uppercase text-sm text-zinc-900 focus:ring-2 focus:ring-blue-600 focus:outline-none"
+                    />
+                    {startTokenError && (
+                      <p className="text-[11px] font-semibold text-rose-600 flex items-center gap-1">
+                        <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                        <span>{startTokenError}</span>
+                      </p>
+                    )}
+                    <p className="text-[10px] text-blue-800/80">
+                      Token divalidasi langsung oleh server sebelum soal dibuka.
+                    </p>
                   </div>
                 )}
 
@@ -5831,21 +5933,25 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
               <div className="flex gap-2.5 p-4 sm:p-5 pt-3 border-t border-zinc-100 shrink-0">
                 <button
                   type="button"
-                  onClick={() => setShowWarningModal(false)}
+                  onClick={() => {
+                    setShowWarningModal(false);
+                    setStartTokenInput('');
+                    setStartTokenError('');
+                  }}
                   className="flex-1 py-2.5 rounded-xl border border-zinc-300 text-xs font-medium text-zinc-600 hover:bg-zinc-50 cursor-pointer transition-colors"
                 >
                   Batal
                 </button>
                 <button
                   type="button"
-                  disabled={!agreedToRules}
+                  disabled={!agreedToRules || isStartingExam || ((selectedExam.has_exam_token || selectedExam.exam_token) && !startTokenInput.trim())}
                   onClick={handleConfirmStartExam}
-                  className={`flex-1 py-2.5 rounded-xl text-xs font-semibold shadow-xs transition-all ${agreedToRules
+                  className={`flex-1 py-2.5 rounded-xl text-xs font-semibold shadow-xs transition-all ${agreedToRules && !isStartingExam && (!(selectedExam.has_exam_token || selectedExam.exam_token) || startTokenInput.trim())
                     ? 'bg-zinc-900 hover:bg-zinc-800 text-white cursor-pointer active:scale-[0.99]'
                     : 'bg-zinc-200 text-zinc-400 cursor-not-allowed'
                     }`}
                 >
-                  Buka Soal & Fullscreen
+                  {isStartingExam ? 'Memvalidasi Server...' : 'Buka Soal & Fullscreen'}
                 </button>
               </div>
             </div>
@@ -6487,7 +6593,7 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
           {/* Tombol Ringkas TOKEN [icon mata] dengan Balon Panduan Mengarah ke Bawah dari tombol */}
           <div className="relative shrink-0">
             {(() => {
-              const leadMinutes = Number(institution?.finish_token_lead_minutes || 10);
+              const leadMinutes = getEffectiveFinishLeadMinutes(activeExam, institution);
               const isFinishTokenActive = Boolean(activeExam?.finish_token) && remainingSeconds <= leadMinutes * 60;
 
               return (
@@ -6925,12 +7031,12 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
               </p>
             </div>
 
-            {/* 2. KOTAK TOKEN SELESAI (MERAH / COUNTDOWN TERHIDE) */}
-            {Boolean(activeExam?.finish_token) ? (
+            {/* 2. KOTAK TOKEN SELESAI (MERAH / COUNTDOWN TERHIDE — RILIS BERDASAR SERVER) */}
+            {Boolean(activeExam?.has_finish_token || activeExam?.finish_token) ? (
               (() => {
-                const leadMinutes = Number(institution?.finish_token_lead_minutes || 10);
+                const leadMinutes = getEffectiveFinishLeadMinutes(activeExam, institution);
                 const leadSeconds = leadMinutes * 60;
-                const isFinishReady = remainingSeconds <= leadSeconds;
+                const isFinishReady = Boolean(activeExam?.finish_token) && remainingSeconds <= leadSeconds;
                 const secondsUntilRelease = Math.max(0, remainingSeconds - leadSeconds);
 
                 return (
@@ -7060,7 +7166,7 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
                     <span>Ketentuan Token Selesai:</span>
                   </div>
                   <p className="text-[11px] text-zinc-500 leading-relaxed">
-                    Token selesai hanya diterbitkan pada bilah atas (navbar) saat waktu rilis tiba ({institution?.finish_token_lead_minutes || 10} menit sebelum ujian berakhir). Peserta wajib mengikuti ujian sesuai durasi pelaksanaan.
+                    Token selesai hanya diterbitkan saat waktu rilis tiba ({getEffectiveFinishLeadMinutes(activeExam, institution)} menit sebelum ujian berakhir). Peserta wajib mengikuti ujian sesuai durasi pelaksanaan.
                   </p>
                 </div>
               )}

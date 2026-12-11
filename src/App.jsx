@@ -1,5 +1,6 @@
 import React, { useState, useEffect, Suspense, lazy, Component } from 'react';
 import { serverLogout } from './utils/auth';
+import { sendPresenceLogout } from './utils/presenceClient';
 import { storageService, subscribeSync } from './services/storageService';
 import LoginPortal from './pages/auth/LoginPortal';
 import BroadcastRibbon from './components/common/BroadcastRibbon';
@@ -143,6 +144,7 @@ export default function App() {
   };
 
   const handleLogout = () => {
+    sendPresenceLogout(currentUser?.id || null);
     serverLogout();
     storageService.clearCacheOnAuthChange();
     // Keluar dari mode Fullscreen peramban saat logout

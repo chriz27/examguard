@@ -150,15 +150,15 @@ try {
     grade_level: testStudent.tingkat,
     is_active: true,
     is_archived: false,
-    exam_token: '123456',
-    finish_token: '654321',
+    exam_token: 'UJIANK',
+    finish_token: 'SELESA',
     duration_minutes: 60,
   });
 
   let firstStartedAt = null;
 
   runTest('startExamAttempt memulai sesi dengan waktu mulai server & attempt_revision = 1', () => {
-    const r = dbApi.startExamAttempt(testStudent.id, testExam.id);
+    const r = dbApi.startExamAttempt(testStudent.id, testExam.id, { examToken: 'UJIANK' });
     assert.equal(r.success, true);
     assert.equal(r.attempt.status, 'IN_PROGRESS');
     assert.equal(r.attempt.attempt_revision, 1);
@@ -187,7 +187,7 @@ try {
   });
 
   runTest('startExamAttempt ditolak (409) setelah COMPLETED sebelum direset pengawas', () => {
-    const r = dbApi.startExamAttempt(testStudent.id, testExam.id);
+    const r = dbApi.startExamAttempt(testStudent.id, testExam.id, { examToken: 'UJIANK' });
     assert.equal(r.success, false);
     assert.equal(r.statusCode, 409);
   });
@@ -217,7 +217,7 @@ try {
   });
 
   runTest('Mulai ulang setelah reset menetapkan started_at baru & status IN_PROGRESS pada rev=2', () => {
-    const r = dbApi.startExamAttempt(testStudent.id, testExam.id);
+    const r = dbApi.startExamAttempt(testStudent.id, testExam.id, { examToken: 'UJIANK' });
     assert.equal(r.success, true);
     assert.equal(r.resumed, false);
     assert.equal(r.attempt.status, 'IN_PROGRESS');
@@ -227,7 +227,7 @@ try {
 
   runTest('proctorResetStudentWork mempertahankan presensi manual (SAKIT)', () => {
     const stu2 = dbApi.getUserByNisn('0010000002');
-    dbApi.startExamAttempt(stu2.id, testExam.id);
+    dbApi.startExamAttempt(stu2.id, testExam.id, { examToken: 'UJIANK' });
     dbApi.updateAttendance(testExam.id, stu2.id, { status: 'SAKIT', keterangan: 'Surat Dokter' }, 'Proktor');
     dbApi.proctorResetStudentWork(stu2.id, testExam.id, testExam.title);
     const att = dbApi.getAttendance(testExam.id).find((a) => a.student_id === stu2.id);

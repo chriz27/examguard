@@ -1136,8 +1136,22 @@ export const storageService = {
 
   saveExamSession(data) {
     const id = data.id || generateUUID();
-    const token = data.exam_token ? formatExamToken(data.exam_token) : '';
     const existingIdx = (_cache.examSessions || []).findIndex(e => e.id === id);
+    const existing = existingIdx >= 0 ? _cache.examSessions[existingIdx] : null;
+    const rawExamToken = data.exam_token !== undefined ? String(data.exam_token || '').trim().toUpperCase() : (existing?.exam_token || '');
+    const rawFinishToken = data.finish_token !== undefined ? String(data.finish_token || '').trim().toUpperCase() : (existing?.finish_token || '');
+    const token = (existing && rawExamToken === existing.exam_token) ? rawExamToken : formatExamToken(rawExamToken, 10);
+    const finishToken = (existing && rawFinishToken === existing.finish_token) ? rawFinishToken : formatExamToken(rawFinishToken, 10);
+
+    let leadOverride = existing ? (existing.finish_token_lead_minutes ?? null) : null;
+    if (data.finish_token_lead_minutes !== undefined) {
+      if (data.finish_token_lead_minutes === null || String(data.finish_token_lead_minutes).trim() === '') {
+        leadOverride = null;
+      } else {
+        const parsed = parseInt(String(data.finish_token_lead_minutes), 10);
+        leadOverride = Number.isNaN(parsed) ? null : Math.max(0, parsed);
+      }
+    }
 
     const examData = {
       id,
@@ -1151,11 +1165,15 @@ export const storageService = {
       gform_base_url: convertGoogleFormUrl(data.gform_base_url || ''),
       respon_base_url: data.respon_base_url || '',
       exam_token: token,
-      finish_token: data.finish_token ? formatExamToken(data.finish_token) : '',
+      finish_token: finishToken,
+      has_exam_token: Boolean(token),
+      has_finish_token: Boolean(finishToken),
+      auto_show_start_token: data.auto_show_start_token !== undefined ? Boolean(data.auto_show_start_token) : (existing ? existing.auto_show_start_token !== false : true),
+      finish_token_lead_minutes: leadOverride,
       start_time: data.start_time || '',
       end_time: data.end_time || '',
       duration_minutes: parseInt(data.duration_minutes, 10) || 60,
-      created_at: existingIdx >= 0 ? _cache.examSessions[existingIdx].created_at : new Date().toISOString(),
+      created_at: existing ? existing.created_at : new Date().toISOString(),
       updated_at: new Date().toISOString(),
     };
 
@@ -1175,6 +1193,31 @@ export const storageService = {
 
     dbService.saveExamSession(examData).catch(err => console.error('[ExamGuard Storage] Sync error saveExamSession:', err));
     return examData;
+  },
+
+  async bulkExamSessionsAction(action, examIds) {
+    try {
+      const result = await dbService.bulkExamSessionsAction(action, examIds);
+      if (!result || !result.success) {
+        return { success: false, message: result?.message || 'Aksi massal soal gagal di server.' };
+      }
+      if (Array.isArray(result.examSessions)) {
+        _cache.examSessions = result.examSessions;
+        try { localStorage.setItem('examguard_exam_sessions', JSON.stringify(_cache.examSessions)); } catch { }
+      }
+      if (action === 'delete') {
+        const removed = new Set(examIds);
+        _cache.attempts = (_cache.attempts || []).filter(a => !removed.has(a.exam_session_id));
+        _cache.attendance = (_cache.attendance || []).filter(a => !removed.has(a.exam_session_id));
+        try {
+          localStorage.setItem('examguard_attempts', JSON.stringify(_cache.attempts));
+          localStorage.setItem('examguard_attendance', JSON.stringify(_cache.attendance));
+        } catch { }
+      }
+      return result;
+    } catch (error) {
+      return { success: false, message: error.message || 'Gagal memproses aksi massal soal di server.' };
+    }
   },
 
   deleteExamSession(id) {

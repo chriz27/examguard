@@ -430,6 +430,35 @@ try {
   rawDb.exec(`ALTER TABLE student_attempts ADD COLUMN last_completed_at TEXT;`);
 } catch (_) {}
 
+// Migration Stage 3: auto_show_start_token & override finish_token_lead_minutes per soal
+try {
+  rawDb.exec(`ALTER TABLE exam_sessions ADD COLUMN auto_show_start_token INTEGER NOT NULL DEFAULT 1;`);
+} catch (_) {}
+try {
+  rawDb.exec(`ALTER TABLE exam_sessions ADD COLUMN finish_token_lead_minutes INTEGER DEFAULT NULL;`);
+} catch (_) {}
+
+// Migration Stage 4: student_idle_timeout_minutes (default 15m) & tabel user_presence
+try {
+  rawDb.exec(`ALTER TABLE institution ADD COLUMN student_idle_timeout_minutes INTEGER NOT NULL DEFAULT 15;`);
+} catch (_) {}
+try {
+  rawDb.exec(`
+    CREATE TABLE IF NOT EXISTS user_presence (
+      session_key      TEXT PRIMARY KEY,
+      user_id          TEXT NOT NULL,
+      role             TEXT NOT NULL DEFAULT 'student',
+      current_view     TEXT NOT NULL DEFAULT 'portal',
+      exam_session_id  TEXT DEFAULT NULL,
+      last_heartbeat_at INTEGER NOT NULL,
+      last_activity_at  INTEGER NOT NULL,
+      updated_at       TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+    CREATE INDEX IF NOT EXISTS idx_presence_user ON user_presence(user_id);
+    CREATE INDEX IF NOT EXISTS idx_presence_hb   ON user_presence(last_heartbeat_at);
+  `);
+} catch (_) {}
+
 // ─── Seed Data Default ────────────────────────────────────────────────────────
 function seedDefaultData() {
   // Pastikan semua peserta memiliki login_token unik otomatis
@@ -513,7 +542,8 @@ function rowToInstitution(r) {
     logo_url: r.logo_url || null,
     education_level: r.education_level,
     allowed_grades: parseJson(r.allowed_grades, [10, 11, 12]),
-    idle_timeout_minutes: r.idle_timeout_minutes,
+    idle_timeout_minutes: (r.idle_timeout_minutes !== undefined && r.idle_timeout_minutes !== null && r.idle_timeout_minutes !== '') ? Math.max(1, Number(r.idle_timeout_minutes)) : 30,
+    student_idle_timeout_minutes: (r.student_idle_timeout_minutes !== undefined && r.student_idle_timeout_minutes !== null && r.student_idle_timeout_minutes !== '') ? Math.max(1, Number(r.student_idle_timeout_minutes)) : 15,
     gps_enabled: intToBool(r.gps_enabled),
     center_lat: r.center_lat,
     center_lng: r.center_lng,
@@ -529,7 +559,7 @@ function rowToInstitution(r) {
     recaptcha_version: r.recaptcha_version,
     lock_device_enabled: r.lock_device_enabled !== 0,
     ngrok_authtoken: r.ngrok_authtoken || '',
-    finish_token_lead_minutes: r.finish_token_lead_minutes,
+    finish_token_lead_minutes: (r.finish_token_lead_minutes !== undefined && r.finish_token_lead_minutes !== null && r.finish_token_lead_minutes !== '') ? Math.max(0, Number(r.finish_token_lead_minutes)) : 10,
     browser_permissions: parseJson(r.browser_permissions, {}),
     google_oauth_verified: intToBool(r.google_oauth_verified),
     google_oauth_verified_email: r.google_oauth_verified_email || '',
@@ -588,6 +618,10 @@ function rowToExamSession(r) {
     start_time: r.start_time,
     end_time: r.end_time,
     duration_minutes: r.duration_minutes,
+    auto_show_start_token: r.auto_show_start_token !== 0,
+    finish_token_lead_minutes: (r.finish_token_lead_minutes !== undefined && r.finish_token_lead_minutes !== null && r.finish_token_lead_minutes !== '') ? Math.max(0, Number(r.finish_token_lead_minutes)) : null,
+    has_exam_token: Boolean(r.exam_token && String(r.exam_token).trim() !== ''),
+    has_finish_token: Boolean(r.finish_token && String(r.finish_token).trim() !== ''),
     score_max: Number(r.score_max !== undefined && r.score_max !== null ? r.score_max : 100),
     score_weight: Number(r.score_weight !== undefined && r.score_weight !== null ? r.score_weight : 100),
     score_formula: r.score_formula || 'linear',
@@ -759,10 +793,12 @@ const stmts = {
   insertExamSession: db.prepare(`
     INSERT INTO exam_sessions (id,subject,title,session_group,description,grade_level,
       is_active,is_archived,gform_base_url,respon_base_url,exam_token,finish_token,
-      start_time,end_time,duration_minutes,score_max,score_weight,score_formula,score_status,created_at,updated_at)
+      start_time,end_time,duration_minutes,auto_show_start_token,finish_token_lead_minutes,
+      score_max,score_weight,score_formula,score_status,created_at,updated_at)
     VALUES (@id,@subject,@title,@session_group,@description,@grade_level,
       @is_active,@is_archived,@gform_base_url,@respon_base_url,@exam_token,@finish_token,
-      @start_time,@end_time,@duration_minutes,@score_max,@score_weight,@score_formula,@score_status,@created_at,@updated_at)
+      @start_time,@end_time,@duration_minutes,@auto_show_start_token,@finish_token_lead_minutes,
+      @score_max,@score_weight,@score_formula,@score_status,@created_at,@updated_at)
   `),
   updateExamSession: db.prepare(`
     UPDATE exam_sessions SET
@@ -771,6 +807,7 @@ const stmts = {
       gform_base_url=@gform_base_url,respon_base_url=@respon_base_url,
       exam_token=@exam_token,finish_token=@finish_token,
       start_time=@start_time,end_time=@end_time,duration_minutes=@duration_minutes,
+      auto_show_start_token=@auto_show_start_token,finish_token_lead_minutes=@finish_token_lead_minutes,
       score_max=@score_max,score_weight=@score_weight,score_formula=@score_formula,score_status=@score_status,
       updated_at=@updated_at
     WHERE id=@id
@@ -980,7 +1017,7 @@ const dbApi = {
       logo_url: data.logo_url !== undefined ? data.logo_url : (current.logo_url || null),
       education_level: safeStr(data.education_level, current.education_level || 'SMA'),
       allowed_grades: ag,
-      idle_timeout_minutes: data.idle_timeout_minutes !== undefined ? data.idle_timeout_minutes : (current.idle_timeout_minutes || 30),
+      idle_timeout_minutes: data.idle_timeout_minutes !== undefined ? Math.max(1, parseInt(data.idle_timeout_minutes, 10) || 30) : (current.idle_timeout_minutes || 30),
       gps_enabled: boolToInt(data.gps_enabled !== undefined ? data.gps_enabled : current.gps_enabled),
       center_lat: data.center_lat !== undefined ? data.center_lat : (current.center_lat || -6.2088),
       center_lng: data.center_lng !== undefined ? data.center_lng : (current.center_lng || 106.8456),
@@ -994,7 +1031,9 @@ const dbApi = {
       recaptcha_site_key: safeStr(data.recaptcha_site_key, current.recaptcha_site_key || ''),
       recaptcha_secret_key: safeStr(data.recaptcha_secret_key, current.recaptcha_secret_key || ''),
       recaptcha_version: safeStr(data.recaptcha_version, current.recaptcha_version || 'v2'),
-      finish_token_lead_minutes: data.finish_token_lead_minutes !== undefined ? data.finish_token_lead_minutes : (current.finish_token_lead_minutes || 10),
+      finish_token_lead_minutes: (data.finish_token_lead_minutes !== undefined && data.finish_token_lead_minutes !== null && String(data.finish_token_lead_minutes).trim() !== '')
+        ? Math.max(0, parseInt(data.finish_token_lead_minutes, 10) || 0)
+        : (current.finish_token_lead_minutes !== undefined && current.finish_token_lead_minutes !== null ? Number(current.finish_token_lead_minutes) : 10),
       browser_permissions: bp,
       google_oauth_verified: boolToInt(data.google_oauth_verified !== undefined ? data.google_oauth_verified : current.google_oauth_verified),
       google_oauth_verified_email: safeStr(data.google_oauth_verified_email, current.google_oauth_verified_email || ''),
@@ -1005,6 +1044,10 @@ const dbApi = {
       max_violations: Number(data.max_violations !== undefined ? data.max_violations : (current.max_violations || 3)),
       updated_at: now,
     });
+    if (data.student_idle_timeout_minutes !== undefined) {
+      const sIdle = Math.max(1, parseInt(data.student_idle_timeout_minutes, 10) || 15);
+      db.prepare("UPDATE institution SET student_idle_timeout_minutes = ? WHERE id = 'singleton'").run(sIdle);
+    }
     return this.getInstitution();
   },
 
@@ -1383,8 +1426,21 @@ const dbApi = {
   },
 
   // ── Exam Sessions ─────────────────────────────────────────────────────────
-  getExamSessions() {
-    return stmts.getAllExamSessions.all().map(rowToExamSession);
+  sanitizeExamSessionForRole(exam, callerRole = null) {
+    if (!exam) return null;
+    if (callerRole === 'admin' || callerRole === 'proctor') return exam;
+    const hideStart = exam.auto_show_start_token === false;
+    return {
+      ...exam,
+      exam_token: hideStart ? '' : exam.exam_token,
+      finish_token: '',
+    };
+  },
+
+  getExamSessions(callerRole = 'admin') {
+    const list = stmts.getAllExamSessions.all().map(rowToExamSession);
+    if (callerRole === 'admin' || callerRole === 'proctor') return list;
+    return list.map((e) => this.sanitizeExamSessionForRole(e, callerRole));
   },
 
   getActiveExamSessions() {
@@ -1403,6 +1459,40 @@ const dbApi = {
     const now = new Date().toISOString();
     const id = data.id || generateUUID();
     const existing = this.getExamSessionById(id);
+
+    // Validasi Token Tahap 3 (Catatan Pengguna: Wajib HURUF BESAR A-Z, maks 10 karakter;
+    // token lama pada ujian aktif tidak dimigrasi otomatis jika tidak diubah).
+    const rawExamToken = data.exam_token !== undefined ? safeStr(data.exam_token, '').trim().toUpperCase() : (existing?.exam_token || '');
+    const rawFinishToken = data.finish_token !== undefined ? safeStr(data.finish_token, '').trim().toUpperCase() : (existing?.finish_token || '');
+    const isUnchangedLegacyExamToken = Boolean(existing && rawExamToken === existing.exam_token);
+    const isUnchangedLegacyFinishToken = Boolean(existing && rawFinishToken === existing.finish_token);
+
+    if (rawExamToken !== '' && !isUnchangedLegacyExamToken && !/^[A-Z]{1,10}$/.test(rawExamToken)) {
+      const err = new Error('Token mulai wajib berupa huruf besar (A-Z) maksimal 10 karakter tanpa angka/simbol.');
+      err.statusCode = 422;
+      throw err;
+    }
+    if (rawFinishToken !== '' && !isUnchangedLegacyFinishToken && !/^[A-Z]{1,10}$/.test(rawFinishToken)) {
+      const err = new Error('Token selesai wajib berupa huruf besar (A-Z) maksimal 10 karakter tanpa angka/simbol.');
+      err.statusCode = 422;
+      throw err;
+    }
+
+    // Override finish_token_lead_minutes per soal: null = Gunakan bawaan, 0 = tetap 0
+    let leadOverride = existing ? existing.finish_token_lead_minutes : null;
+    if (data.finish_token_lead_minutes !== undefined) {
+      if (data.finish_token_lead_minutes === null || String(data.finish_token_lead_minutes).trim() === '') {
+        leadOverride = null;
+      } else {
+        const parsedLead = parseInt(String(data.finish_token_lead_minutes), 10);
+        leadOverride = Number.isNaN(parsedLead) ? null : Math.max(0, parsedLead);
+      }
+    }
+
+    const autoShowStart = data.auto_show_start_token !== undefined
+      ? Boolean(data.auto_show_start_token)
+      : (existing ? existing.auto_show_start_token !== false : true);
+
     const payload = {
       id,
       subject: safeStr(data.subject, 'Mata Pelajaran Umum').trim(),
@@ -1414,11 +1504,13 @@ const dbApi = {
       is_archived: boolToInt(data.is_archived || false),
       gform_base_url: safeStr(data.gform_base_url, '').trim(),
       respon_base_url: safeStr(data.respon_base_url, '').trim(),
-      exam_token: safeStr(data.exam_token, '').toUpperCase().trim(),
-      finish_token: safeStr(data.finish_token, '').toUpperCase().trim(),
+      exam_token: rawExamToken,
+      finish_token: rawFinishToken,
       start_time: safeStr(data.start_time, '').trim(),
       end_time: safeStr(data.end_time, '').trim(),
       duration_minutes: parseInt(data.duration_minutes, 10) || 60,
+      auto_show_start_token: boolToInt(autoShowStart),
+      finish_token_lead_minutes: leadOverride,
       score_max: Number(data.score_max !== undefined && data.score_max !== null ? data.score_max : (existing?.score_max || 100)),
       score_weight: Number(data.score_weight !== undefined && data.score_weight !== null ? data.score_weight : (existing?.score_weight || 100)),
       score_formula: safeStr(data.score_formula, existing?.score_formula || 'linear').trim(),
@@ -1433,6 +1525,79 @@ const dbApi = {
       stmts.insertExamSession.run(payload);
     }
     return this.getExamSessionById(id);
+  },
+
+  bulkExamSessionsAction(action, examIds = []) {
+    const validActions = ['archive', 'restore', 'delete'];
+    if (!validActions.includes(action)) {
+      return { success: false, message: `Aksi massal soal tidak dikenal: ${action}` };
+    }
+    const uniqueIds = [...new Set((Array.isArray(examIds) ? examIds : []).map((id) => String(id || '').trim()).filter(Boolean))];
+    if (uniqueIds.length === 0) {
+      return { success: false, message: 'Tidak ada soal yang dipilih.' };
+    }
+    const tx = db.transaction((ids) => {
+      let count = 0;
+      for (const eid of ids) {
+        const exam = this.getExamSessionById(eid);
+        if (!exam) continue;
+        if (action === 'archive') {
+          this.archiveExamSession(eid);
+          count += 1;
+        } else if (action === 'restore') {
+          this.restoreExamFromArchive(eid);
+          count += 1;
+        } else if (action === 'delete') {
+          this.deleteExamSession(eid);
+          count += 1;
+        }
+      }
+      return count;
+    });
+    const count = tx(uniqueIds);
+    return { success: true, action, count, examSessions: this.getExamSessions('admin') };
+  },
+
+  // Tahap 3: Rilis token selesai berdasar waktu server (mendukung override per soal & nilai 0 menit)
+  getFinishTokenForStudent(examSessionId, studentId) {
+    const exam = this.getExamSessionById(examSessionId);
+    if (!exam || !exam.finish_token) {
+      return { token: '', released: false, leadMinutes: 0, remainingSeconds: null };
+    }
+    const inst = this.getInstitution();
+    const defaultLead = (inst && inst.finish_token_lead_minutes !== undefined && inst.finish_token_lead_minutes !== null)
+      ? Math.max(0, Number(inst.finish_token_lead_minutes))
+      : 10;
+    const effectiveLead = (exam.finish_token_lead_minutes !== undefined && exam.finish_token_lead_minutes !== null)
+      ? Math.max(0, Number(exam.finish_token_lead_minutes))
+      : defaultLead;
+
+    const attempt = studentId ? this.getAttempt(studentId, examSessionId) : null;
+    if (!attempt || !['IN_PROGRESS', 'UNLOCKED'].includes(attempt.status)) {
+      return { token: '', released: false, leadMinutes: effectiveLead, remainingSeconds: null };
+    }
+
+    const durationSec = Math.max(1, Number(exam.duration_minutes) || 60) * 60;
+    const startedMs = attempt.started_at ? Date.parse(attempt.started_at) : NaN;
+    const elapsedByClock = !Number.isNaN(startedMs) ? Math.max(0, Math.floor((Date.now() - startedMs) / 1000)) : 0;
+    const elapsed = Math.max(elapsedByClock, Number(attempt.time_spent_seconds) || 0);
+    let remainingSec = Math.max(0, durationSec - elapsed);
+
+    if (exam.end_time) {
+      const endMs = Date.parse(exam.end_time);
+      if (!Number.isNaN(endMs)) {
+        const untilEnd = Math.max(0, Math.floor((endMs - Date.now()) / 1000));
+        remainingSec = Math.min(remainingSec, untilEnd);
+      }
+    }
+
+    const released = remainingSec <= effectiveLead * 60;
+    return {
+      token: released ? exam.finish_token : '',
+      released,
+      leadMinutes: effectiveLead,
+      remainingSeconds: remainingSec,
+    };
   },
 
   deleteExamSession(id) {
@@ -1624,10 +1789,15 @@ const dbApi = {
       }
     }
 
-    // Validasi token mulai jika dikirimkan secara eksplisit
-    if (options.examToken !== undefined && options.examToken !== null && String(options.examToken).trim() !== '' && exam.exam_token) {
-      if (String(options.examToken).trim().toUpperCase() !== String(exam.exam_token).trim().toUpperCase()) {
-        return { success: false, statusCode: 403, message: 'Token mulai ujian tidak sesuai.' };
+    // Validasi token mulai di server (Tahap 3: jika soal memiliki token mulai, wajib cocok dan menolak token ujian lain)
+    const expectedExamToken = safeStr(exam.exam_token, '').trim();
+    if (expectedExamToken !== '' && !options.skipTokenCheck) {
+      const providedToken = safeStr(options.examToken, '').trim();
+      if (!providedToken) {
+        return { success: false, statusCode: 403, message: 'Token mulai ujian wajib dimasukkan sebelum membuka soal.' };
+      }
+      if (providedToken.toUpperCase() !== expectedExamToken.toUpperCase()) {
+        return { success: false, statusCode: 403, message: 'Token mulai ujian salah atau milik sesi ujian lain.' };
       }
     }
 
@@ -2276,6 +2446,140 @@ const dbApi = {
   deleteScoresBySession(examSessionId) {
     stmts.deleteScoresBySession.run(examSessionId);
     return true;
+  },
+
+  // ── Presence & Server Idle Expiry (Tahap 4) ───────────────────────────────
+  // Heartbeat otomatis (~20s ber-jitter) terpisah dari last_activity_at (interaksi nyata).
+  // Offline threshold = 75 detik; tab ganda dideduplikasi berdasarkan user_id.
+  pingPresence({ userId, role = 'student', sessionKey, currentView = 'portal', examSessionId = null, lastActivityAt = null, nowMs = Date.now() }) {
+    if (!userId || !sessionKey) {
+      return { success: false, message: 'userId dan sessionKey wajib diisi.' };
+    }
+    const inst = this.getInstitution() || {};
+    const staffIdleMin = Math.max(1, Number(inst.idle_timeout_minutes) || 30);
+    const studentIdleMin = Math.max(1, Number(inst.student_idle_timeout_minutes) || 15);
+    const limitMinutes = role === 'student' ? studentIdleMin : staffIdleMin;
+    const limitMs = limitMinutes * 60 * 1000;
+
+    let parsedActivity = Number(lastActivityAt);
+    if (!Number.isFinite(parsedActivity) || parsedActivity <= 0) {
+      if (typeof lastActivityAt === 'string' && lastActivityAt.trim()) {
+        const ms = Date.parse(lastActivityAt);
+        parsedActivity = Number.isFinite(ms) ? ms : 0;
+      } else {
+        parsedActivity = 0;
+      }
+    }
+    const activityTs = parsedActivity > 0 ? parsedActivity : nowMs;
+    const view = String(currentView || 'portal');
+
+    // Kebijakan idle terpisah pada halaman soal (iframe Google Form lintas-domain):
+    // jangan tandai idle saat peserta sedang membuka halaman soal ('exam').
+    if (view !== 'exam' && (nowMs - activityTs) >= limitMs) {
+      db.prepare('DELETE FROM user_presence WHERE session_key = ?').run(String(sessionKey));
+      return {
+        success: false,
+        expired: true,
+        reason: 'idle_timeout',
+        idleLimitMinutes: limitMinutes,
+        message: `Sesi berakhir otomatis karena tidak ada aktivitas selama ${limitMinutes} menit.`,
+      };
+    }
+
+    const nowIso = new Date(nowMs).toISOString();
+    db.prepare(`
+      INSERT INTO user_presence (session_key, user_id, role, current_view, exam_session_id, last_heartbeat_at, last_activity_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(session_key) DO UPDATE SET
+        user_id = excluded.user_id,
+        role = excluded.role,
+        current_view = excluded.current_view,
+        exam_session_id = excluded.exam_session_id,
+        last_heartbeat_at = excluded.last_heartbeat_at,
+        last_activity_at = excluded.last_activity_at,
+        updated_at = excluded.updated_at
+    `).run(String(sessionKey), String(userId), String(role), view, examSessionId || null, nowMs, activityTs, nowIso);
+
+    return { success: true, expired: false, idleLimitMinutes: limitMinutes, serverTime: nowMs };
+  },
+
+  removePresence({ userId = null, sessionKey = null } = {}) {
+    if (sessionKey) {
+      db.prepare('DELETE FROM user_presence WHERE session_key = ?').run(String(sessionKey));
+    } else if (userId) {
+      db.prepare('DELETE FROM user_presence WHERE user_id = ?').run(String(userId));
+    }
+    return { success: true };
+  },
+
+  getPresenceSummary({ nowMs = Date.now(), offlineThresholdSec = 75 } = {}) {
+    const cutoff = nowMs - (offlineThresholdSec * 1000);
+    // Bersihkan sesi yang sudah lewat batas offline (75 detik)
+    db.prepare('DELETE FROM user_presence WHERE last_heartbeat_at < ?').run(cutoff);
+    // Hanya hitung akun yang masih ada & berstatus aktif (akun nonaktif dikecualikan)
+    const rows = db.prepare(`
+      SELECT p.*
+      FROM user_presence p
+      INNER JOIN users u ON u.id = p.user_id
+      WHERE p.last_heartbeat_at >= ?
+        AND (u.is_active IS NULL OR u.is_active != 0)
+    `).all(cutoff);
+
+    const byUser = {};
+    const onlineStudentIds = new Set();
+    const onlineInExamIds = new Set();
+    const onlineByExam = {};
+
+    for (const r of rows) {
+      const uid = String(r.user_id);
+      const prev = byUser[uid];
+      const isExamView = r.current_view === 'exam';
+      if (!prev) {
+        byUser[uid] = {
+          user_id: uid,
+          role: r.role,
+          current_view: r.current_view,
+          exam_session_id: r.exam_session_id || null,
+          last_heartbeat_at: r.last_heartbeat_at,
+          last_activity_at: r.last_activity_at,
+          tab_count: 1,
+        };
+      } else {
+        prev.tab_count += 1;
+        prev.last_heartbeat_at = Math.max(prev.last_heartbeat_at, r.last_heartbeat_at);
+        prev.last_activity_at = Math.max(prev.last_activity_at, r.last_activity_at);
+        if (isExamView) {
+          prev.current_view = 'exam';
+          if (r.exam_session_id) prev.exam_session_id = r.exam_session_id;
+        }
+      }
+
+      if (r.role === 'student') {
+        onlineStudentIds.add(uid);
+        if (isExamView) {
+          onlineInExamIds.add(uid);
+          if (r.exam_session_id) {
+            if (!onlineByExam[r.exam_session_id]) onlineByExam[r.exam_session_id] = new Set();
+            onlineByExam[r.exam_session_id].add(uid);
+          }
+        }
+      }
+    }
+
+    const byExamSerialized = {};
+    for (const [eid, set] of Object.entries(onlineByExam)) {
+      byExamSerialized[eid] = [...set];
+    }
+
+    return {
+      serverTime: nowMs,
+      offlineThresholdSeconds: offlineThresholdSec,
+      uniqueOnlineStudents: onlineStudentIds.size,
+      onlineStudentIds: [...onlineStudentIds],
+      onlineInExamIds: [...onlineInExamIds],
+      onlineByExam: byExamSerialized,
+      users: byUser,
+    };
   },
 
   // ── Full System Data (Backup/Restore) ─────────────────────────────────────

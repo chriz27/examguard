@@ -341,6 +341,35 @@ function initDatabaseSchema(PDO $pdo) {
         $pdo->exec("ALTER TABLE student_attempts ADD COLUMN last_completed_at TEXT");
     } catch (Exception $e) {}
 
+    // Migration Stage 3: auto_show_start_token & override finish_token_lead_minutes per soal
+    try {
+        $pdo->exec("ALTER TABLE exam_sessions ADD COLUMN auto_show_start_token INTEGER NOT NULL DEFAULT 1");
+    } catch (Exception $e) {}
+    try {
+        $pdo->exec("ALTER TABLE exam_sessions ADD COLUMN finish_token_lead_minutes INTEGER DEFAULT NULL");
+    } catch (Exception $e) {}
+
+    // Migration Stage 4: student_idle_timeout_minutes & tabel user_presence
+    try {
+        $pdo->exec("ALTER TABLE institution ADD COLUMN student_idle_timeout_minutes INTEGER NOT NULL DEFAULT 15");
+    } catch (Exception $e) {}
+    try {
+        $pdo->exec("
+            CREATE TABLE IF NOT EXISTS user_presence (
+                session_key TEXT PRIMARY KEY,
+                user_id TEXT NOT NULL,
+                role TEXT NOT NULL DEFAULT 'student',
+                current_view TEXT NOT NULL DEFAULT 'portal',
+                exam_session_id TEXT DEFAULT NULL,
+                last_heartbeat_at INTEGER NOT NULL,
+                last_activity_at INTEGER NOT NULL,
+                updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+            CREATE INDEX IF NOT EXISTS idx_presence_user ON user_presence(user_id);
+            CREATE INDEX IF NOT EXISTS idx_presence_hb ON user_presence(last_heartbeat_at);
+        ");
+    } catch (Exception $e) {}
+
     // Default admin jika tabel user kosong
     $userCount = $pdo->query("SELECT count(*) as cnt FROM users")->fetch()['cnt'];
     if ($userCount == 0) {
@@ -384,7 +413,8 @@ function rowToInstitution($r) {
         'logo_url' => $r['logo_url'],
         'education_level' => $r['education_level'],
         'allowed_grades' => parseJsonArray($r['allowed_grades'], [10, 11, 12]),
-        'idle_timeout_minutes' => (int)$r['idle_timeout_minutes'],
+        'idle_timeout_minutes' => (isset($r['idle_timeout_minutes']) && $r['idle_timeout_minutes'] !== '') ? max(1, (int)$r['idle_timeout_minutes']) : 30,
+        'student_idle_timeout_minutes' => (isset($r['student_idle_timeout_minutes']) && $r['student_idle_timeout_minutes'] !== '') ? max(1, (int)$r['student_idle_timeout_minutes']) : 15,
         'gps_enabled' => intToBool($r['gps_enabled']),
         'center_lat' => (float)$r['center_lat'],
         'center_lng' => (float)$r['center_lng'],
@@ -398,7 +428,7 @@ function rowToInstitution($r) {
         'recaptcha_site_key' => $r['recaptcha_site_key'] ?? '',
         'recaptcha_secret_key' => (($GLOBALS['callerRole'] ?? null) === 'admin') ? ($r['recaptcha_secret_key'] ?? '') : '',
         'recaptcha_version' => $r['recaptcha_version'] ?? 'v2',
-        'finish_token_lead_minutes' => (int)$r['finish_token_lead_minutes'],
+        'finish_token_lead_minutes' => (isset($r['finish_token_lead_minutes']) && $r['finish_token_lead_minutes'] !== '') ? max(0, (int)$r['finish_token_lead_minutes']) : 10,
         'browser_permissions' => parseJsonArray($r['browser_permissions'], []),
         'google_oauth_verified' => intToBool($r['google_oauth_verified'] ?? 0),
         'google_oauth_verified_email' => $r['google_oauth_verified_email'] ?? '',
@@ -459,6 +489,10 @@ function rowToExamSession($r) {
         'start_time' => $r['start_time'] ?? '',
         'end_time' => $r['end_time'] ?? '',
         'duration_minutes' => (int)($r['duration_minutes'] ?? 60),
+        'auto_show_start_token' => !isset($r['auto_show_start_token']) || intToBool($r['auto_show_start_token']),
+        'finish_token_lead_minutes' => (isset($r['finish_token_lead_minutes']) && $r['finish_token_lead_minutes'] !== '') ? max(0, (int)$r['finish_token_lead_minutes']) : null,
+        'has_exam_token' => trim((string)($r['exam_token'] ?? '')) !== '',
+        'has_finish_token' => trim((string)($r['finish_token'] ?? '')) !== '',
         'score_max' => (float)($r['score_max'] ?? 100),
         'score_weight' => (float)($r['score_weight'] ?? 100),
         'score_formula' => $r['score_formula'] ?? 'linear',
@@ -733,6 +767,9 @@ function scopeData($d) {
     if ($callerRole === 'admin' || $callerRole === 'proctor' || !is_array($d)) return $d;
     foreach ($d as $k => $v) $d[$k] = scopeData($v);
     if (array_key_exists('finish_token', $d)) $d['finish_token'] = '';
+    if (array_key_exists('exam_token', $d) && array_key_exists('auto_show_start_token', $d) && $d['auto_show_start_token'] === false) {
+        $d['exam_token'] = '';
+    }
     if (array_key_exists('password', $d)) $d['password'] = '';
     foreach (['users' => 'id', 'attempts' => 'student_id', 'student_attempts' => 'student_id', 'attendance' => 'student_id'] as $list => $col) {
         if (isset($d[$list]) && is_array($d[$list])) {
@@ -794,7 +831,7 @@ try {
 
     if (!$allowed && $callerRole === 'proctor') {
         $allowed = ($isGet && $endpoint !== 'backup')
-            || in_array($s0, ['attempts', 'attendance', 'berita-acara', 'broadcast', 'bypass-pin'], true)
+            || in_array($s0, ['attempts', 'attendance', 'berita-acara', 'broadcast', 'bypass-pin', 'presence'], true)
             || ($endpoint === 'logs' && $method === 'POST')
             || ($endpoint === 'users/bulk' && $method === 'POST' && ($body['action'] ?? '') !== 'delete')
             || ($s0 === 'users' && in_array($s2, ['toggle-active', 'toggle-verified', 'reset-device', 'reset-password', 'reset-sso', 'reset-token'], true));
@@ -807,6 +844,10 @@ try {
                 || (($s0 === 'users' || $s0 === 'attempts') && $self)
                 || ($s0 === 'scores' && $s1 === 'student' && $s2 === $callerId)
                 || ($s0 === 'exam-sessions' && $s2 === 'finish-token');
+        } elseif ($method === 'POST' && in_array($endpoint, ['presence/ping', 'presence/logout'], true)) {
+            $allowed = true;
+            $body['userId'] = $callerId;
+            $body['role'] = 'student';
         } elseif ($method === 'POST' && $s0 === 'attempts' && $self && in_array($sub, ['start', 'finish'], true)) {
             $allowed = true;
         } elseif ($method === 'POST' && ($endpoint === 'attempts' || $endpoint === 'attendance')) {
@@ -848,15 +889,41 @@ try {
         sendJson(['error' => 'Akses ditolak.'], $callerRole ? 403 : 401);
     }
 
-    // Token selesai hanya dikirim saat jendela rilis tiba (dihitung dari jam server)
+    // Token selesai hanya dikirim saat jendela rilis tiba (dihitung dari jam server; dukung override per soal & 0 menit)
     if ($s0 === 'exam-sessions' && $s2 === 'finish-token' && $isGet) {
-        $lead = (int)($pdo->query("SELECT finish_token_lead_minutes FROM institution LIMIT 1")->fetchColumn() ?: 10);
-        $st = $pdo->prepare("SELECT e.finish_token FROM exam_sessions e JOIN student_attempts a ON a.exam_session_id = e.id
-            WHERE e.id = ? AND a.student_id = ? AND a.status IN ('IN_PROGRESS','UNLOCKED')
-            AND e.duration_minutes * 60 - (strftime('%s','now') - strftime('%s', a.started_at)) <= ?");
-        $st->execute([$s1, $callerId, $lead * 60]);
-        // Dikirim langsung agar tidak ikut disaring scopeData
-        echo json_encode(['token' => (string)($st->fetchColumn() ?: '')]);
+        $instLeadRaw = $pdo->query("SELECT finish_token_lead_minutes FROM institution LIMIT 1")->fetchColumn();
+        $defaultLead = ($instLeadRaw !== false && $instLeadRaw !== null && $instLeadRaw !== '') ? max(0, (int)$instLeadRaw) : 10;
+
+        $st = $pdo->prepare("SELECT e.finish_token, e.duration_minutes, e.end_time, e.finish_token_lead_minutes, a.started_at, a.time_spent_seconds
+            FROM exam_sessions e JOIN student_attempts a ON a.exam_session_id = e.id
+            WHERE e.id = ? AND a.student_id = ? AND a.status IN ('IN_PROGRESS','UNLOCKED')");
+        $st->execute([$s1, $callerId]);
+        $rowFt = $st->fetch();
+        if (!$rowFt || trim((string)$rowFt['finish_token']) === '') {
+            echo json_encode(['token' => '', 'released' => false, 'leadMinutes' => $defaultLead, 'remainingSeconds' => null]);
+            exit;
+        }
+        $effectiveLead = ($rowFt['finish_token_lead_minutes'] !== null && $rowFt['finish_token_lead_minutes'] !== '')
+            ? max(0, (int)$rowFt['finish_token_lead_minutes'])
+            : $defaultLead;
+        $durationSec = max(1, (int)($rowFt['duration_minutes'] ?? 60)) * 60;
+        $startedTs = !empty($rowFt['started_at']) ? strtotime($rowFt['started_at']) : false;
+        $elapsedByClock = $startedTs !== false ? max(0, time() - $startedTs) : 0;
+        $elapsed = max($elapsedByClock, (int)($rowFt['time_spent_seconds'] ?? 0));
+        $remainingSec = max(0, $durationSec - $elapsed);
+        if (!empty($rowFt['end_time'])) {
+            $endTs = strtotime($rowFt['end_time']);
+            if ($endTs !== false) {
+                $remainingSec = min($remainingSec, max(0, $endTs - time()));
+            }
+        }
+        $released = $remainingSec <= ($effectiveLead * 60);
+        echo json_encode([
+            'token' => $released ? (string)$rowFt['finish_token'] : '',
+            'released' => $released,
+            'leadMinutes' => $effectiveLead,
+            'remainingSeconds' => $remainingSec,
+        ]);
         exit;
     }
 
@@ -997,6 +1064,10 @@ try {
                 ':google_sheets_api_key' => isset($body['google_sheets_api_key']) ? $body['google_sheets_api_key'] : null,
                 ':max_violations' => isset($body['max_violations']) ? (int)$body['max_violations'] : null,
             ]);
+            if (isset($body['student_idle_timeout_minutes'])) {
+                $pdo->prepare("UPDATE institution SET student_idle_timeout_minutes = ? WHERE id = 'singleton'")
+                    ->execute([max(1, (int)$body['student_idle_timeout_minutes'])]);
+            }
 
             $row = $pdo->query("SELECT * FROM institution WHERE id = 'singleton'")->fetch();
             sendJson(rowToInstitution($row));
@@ -1424,9 +1495,34 @@ try {
         $isArchived = isset($body['is_archived']) ? ($body['is_archived'] ? 1 : 0) : 0;
         $isActive = isset($body['is_active']) ? ($body['is_active'] ? 1 : 0) : 1;
 
-        $checkStmt = $pdo->prepare("SELECT id FROM exam_sessions WHERE id = ?");
+        $checkStmt = $pdo->prepare("SELECT * FROM exam_sessions WHERE id = ?");
         $checkStmt->execute([$id]);
         $existing = $checkStmt->fetch();
+
+        $rawExamToken = array_key_exists('exam_token', $body) ? strtoupper(trim((string)$body['exam_token'])) : ($existing['exam_token'] ?? '');
+        $rawFinishToken = array_key_exists('finish_token', $body) ? strtoupper(trim((string)$body['finish_token'])) : ($existing['finish_token'] ?? '');
+        $unchangedExamToken = $existing && $rawExamToken === (string)$existing['exam_token'];
+        $unchangedFinishToken = $existing && $rawFinishToken === (string)$existing['finish_token'];
+
+        if ($rawExamToken !== '' && !$unchangedExamToken && !preg_match('/^[A-Z]{1,10}$/', $rawExamToken)) {
+            sendJson(['success' => false, 'error' => 'Token mulai wajib berupa huruf besar (A-Z) maksimal 10 karakter tanpa angka/simbol.', 'message' => 'Token mulai wajib berupa huruf besar (A-Z) maksimal 10 karakter tanpa angka/simbol.'], 422);
+        }
+        if ($rawFinishToken !== '' && !$unchangedFinishToken && !preg_match('/^[A-Z]{1,10}$/', $rawFinishToken)) {
+            sendJson(['success' => false, 'error' => 'Token selesai wajib berupa huruf besar (A-Z) maksimal 10 karakter tanpa angka/simbol.', 'message' => 'Token selesai wajib berupa huruf besar (A-Z) maksimal 10 karakter tanpa angka/simbol.'], 422);
+        }
+
+        $autoShowStart = array_key_exists('auto_show_start_token', $body)
+            ? ($body['auto_show_start_token'] ? 1 : 0)
+            : ($existing && isset($existing['auto_show_start_token']) ? (int)$existing['auto_show_start_token'] : 1);
+
+        $leadOverride = $existing && array_key_exists('finish_token_lead_minutes', $existing) ? $existing['finish_token_lead_minutes'] : null;
+        if (array_key_exists('finish_token_lead_minutes', $body)) {
+            if ($body['finish_token_lead_minutes'] === null || trim((string)$body['finish_token_lead_minutes']) === '') {
+                $leadOverride = null;
+            } else {
+                $leadOverride = max(0, (int)$body['finish_token_lead_minutes']);
+            }
+        }
 
         if ($existing) {
             $stmt = $pdo->prepare("UPDATE exam_sessions SET
@@ -1444,6 +1540,8 @@ try {
                 start_time = :start_time,
                 end_time = :end_time,
                 duration_minutes = :duration_minutes,
+                auto_show_start_token = :auto_show_start_token,
+                finish_token_lead_minutes = :finish_token_lead_minutes,
                 score_max = :score_max,
                 score_weight = :score_weight,
                 score_formula = :score_formula,
@@ -1454,10 +1552,12 @@ try {
             $stmt = $pdo->prepare("INSERT INTO exam_sessions (
                 id, subject, title, session_group, description, grade_level, is_active, is_archived,
                 gform_base_url, respon_base_url, exam_token, finish_token, start_time, end_time, duration_minutes,
+                auto_show_start_token, finish_token_lead_minutes,
                 score_max, score_weight, score_formula, score_status, created_at, updated_at
             ) VALUES (
                 :id, :subject, :title, :session_group, :description, :grade_level, :is_active, :is_archived,
                 :gform_base_url, :respon_base_url, :exam_token, :finish_token, :start_time, :end_time, :duration_minutes,
+                :auto_show_start_token, :finish_token_lead_minutes,
                 :score_max, :score_weight, :score_formula, :score_status, datetime('now'), datetime('now')
             )");
         }
@@ -1473,11 +1573,13 @@ try {
             ':is_archived' => $isArchived,
             ':gform_base_url' => $body['gform_base_url'] ?? '',
             ':respon_base_url' => $body['respon_base_url'] ?? '',
-            ':exam_token' => $body['exam_token'] ?? '',
-            ':finish_token' => $body['finish_token'] ?? '',
+            ':exam_token' => $rawExamToken,
+            ':finish_token' => $rawFinishToken,
             ':start_time' => $body['start_time'] ?? '',
             ':end_time' => $body['end_time'] ?? '',
             ':duration_minutes' => (int)($body['duration_minutes'] ?? 60),
+            ':auto_show_start_token' => $autoShowStart,
+            ':finish_token_lead_minutes' => $leadOverride,
             ':score_max' => (float)($body['score_max'] ?? ($existing['score_max'] ?? 100)),
             ':score_weight' => (float)($body['score_weight'] ?? ($existing['score_weight'] ?? 100)),
             ':score_formula' => $body['score_formula'] ?? ($existing['score_formula'] ?? 'linear'),
@@ -1486,6 +1588,34 @@ try {
 
         $saved = $pdo->query("SELECT * FROM exam_sessions WHERE id = " . $pdo->quote($id))->fetch();
         sendJson(['success' => true, 'exam' => rowToExamSession($saved)]);
+    }
+
+    if ($endpoint === 'exam-sessions/bulk' && $method === 'POST') {
+        $action = (string)($body['action'] ?? '');
+        $examIds = array_values(array_unique(array_filter(array_map(fn($x) => trim((string)$x), is_array($body['examIds'] ?? null) ? $body['examIds'] : []))));
+        if (!in_array($action, ['archive', 'restore', 'delete'], true) || count($examIds) === 0) {
+            sendJson(['success' => false, 'message' => 'Aksi massal atau daftar soal tidak valid.'], 400);
+        }
+        $pdo->beginTransaction();
+        $count = 0;
+        foreach ($examIds as $eid) {
+            if ($action === 'archive') {
+                $st = $pdo->prepare("UPDATE exam_sessions SET is_archived = 1, is_active = 0, updated_at = datetime('now') WHERE id = ?");
+                $st->execute([$eid]);
+                $count += $st->rowCount();
+            } elseif ($action === 'restore') {
+                $st = $pdo->prepare("UPDATE exam_sessions SET is_archived = 0, is_active = 1, updated_at = datetime('now') WHERE id = ?");
+                $st->execute([$eid]);
+                $count += $st->rowCount();
+            } elseif ($action === 'delete') {
+                $st = $pdo->prepare("DELETE FROM exam_sessions WHERE id = ?");
+                $st->execute([$eid]);
+                $count += $st->rowCount();
+            }
+        }
+        $pdo->commit();
+        $rows = array_map('rowToExamSession', $pdo->query("SELECT * FROM exam_sessions ORDER BY created_at DESC")->fetchAll());
+        sendJson(['success' => true, 'action' => $action, 'count' => $count, 'examSessions' => $rows]);
     }
 
     if (count($segments) >= 2 && $segments[0] === 'exam-sessions') {
@@ -1536,6 +1666,28 @@ try {
                     sendJson(['error' => 'Sesi ujian tidak ditemukan.'], 404);
                 }
 
+                $newExamToken = array_key_exists('exam_token', $body) ? strtoupper(trim((string)$body['exam_token'])) : ($cur['exam_token'] ?? '');
+                $newFinishToken = array_key_exists('finish_token', $body) ? strtoupper(trim((string)$body['finish_token'])) : ($cur['finish_token'] ?? '');
+                if ($newExamToken !== '' && $newExamToken !== (string)($cur['exam_token'] ?? '') && !preg_match('/^[A-Z]{1,10}$/', $newExamToken)) {
+                    sendJson(['success' => false, 'error' => 'Token mulai wajib berupa huruf besar (A-Z) maksimal 10 karakter tanpa angka/simbol.', 'message' => 'Token mulai wajib berupa huruf besar (A-Z) maksimal 10 karakter tanpa angka/simbol.'], 422);
+                }
+                if ($newFinishToken !== '' && $newFinishToken !== (string)($cur['finish_token'] ?? '') && !preg_match('/^[A-Z]{1,10}$/', $newFinishToken)) {
+                    sendJson(['success' => false, 'error' => 'Token selesai wajib berupa huruf besar (A-Z) maksimal 10 karakter tanpa angka/simbol.', 'message' => 'Token selesai wajib berupa huruf besar (A-Z) maksimal 10 karakter tanpa angka/simbol.'], 422);
+                }
+
+                $autoShowStart = array_key_exists('auto_show_start_token', $body)
+                    ? ($body['auto_show_start_token'] ? 1 : 0)
+                    : (isset($cur['auto_show_start_token']) ? (int)$cur['auto_show_start_token'] : 1);
+
+                $leadOverride = array_key_exists('finish_token_lead_minutes', $cur) ? $cur['finish_token_lead_minutes'] : null;
+                if (array_key_exists('finish_token_lead_minutes', $body)) {
+                    if ($body['finish_token_lead_minutes'] === null || trim((string)$body['finish_token_lead_minutes']) === '') {
+                        $leadOverride = null;
+                    } else {
+                        $leadOverride = max(0, (int)$body['finish_token_lead_minutes']);
+                    }
+                }
+
                 $stmt = $pdo->prepare("UPDATE exam_sessions SET 
                     subject = :subject,
                     title = :title,
@@ -1551,6 +1703,8 @@ try {
                     start_time = :start_time,
                     end_time = :end_time,
                     duration_minutes = :duration_minutes,
+                    auto_show_start_token = :auto_show_start_token,
+                    finish_token_lead_minutes = :finish_token_lead_minutes,
                     updated_at = datetime('now')
                 WHERE id = :id");
 
@@ -1565,11 +1719,13 @@ try {
                     ':is_archived' => array_key_exists('is_archived', $body) ? ($body['is_archived'] ? 1 : 0) : (int)$cur['is_archived'],
                     ':gform_base_url' => array_key_exists('gform_base_url', $body) ? trim((string)$body['gform_base_url']) : ($cur['gform_base_url'] ?? ''),
                     ':respon_base_url' => array_key_exists('respon_base_url', $body) ? trim((string)$body['respon_base_url']) : ($cur['respon_base_url'] ?? ''),
-                    ':exam_token' => array_key_exists('exam_token', $body) ? trim((string)$body['exam_token']) : ($cur['exam_token'] ?? ''),
-                    ':finish_token' => array_key_exists('finish_token', $body) ? trim((string)$body['finish_token']) : ($cur['finish_token'] ?? ''),
+                    ':exam_token' => $newExamToken,
+                    ':finish_token' => $newFinishToken,
                     ':start_time' => array_key_exists('start_time', $body) ? trim((string)$body['start_time']) : ($cur['start_time'] ?? ''),
                     ':end_time' => array_key_exists('end_time', $body) ? trim((string)$body['end_time']) : ($cur['end_time'] ?? ''),
                     ':duration_minutes' => array_key_exists('duration_minutes', $body) ? (int)$body['duration_minutes'] : (int)$cur['duration_minutes'],
+                    ':auto_show_start_token' => $autoShowStart,
+                    ':finish_token_lead_minutes' => $leadOverride,
                 ]);
 
                 $ex = $pdo->query("SELECT * FROM exam_sessions WHERE id = " . $pdo->quote($examId))->fetch();
@@ -1726,9 +1882,15 @@ try {
                 }
             }
 
-            $reqToken = trim((string)($body['examToken'] ?? ($body['exam_token'] ?? '')));
-            if ($reqToken !== '' && !empty($exam['exam_token']) && strtoupper($reqToken) !== strtoupper(trim((string)$exam['exam_token']))) {
-                sendJson(['success' => false, 'message' => 'Token mulai ujian tidak sesuai.'], 403);
+            $expectedToken = trim((string)($exam['exam_token'] ?? ''));
+            if ($expectedToken !== '' && empty($body['skipTokenCheck'])) {
+                $reqToken = trim((string)($body['examToken'] ?? ($body['exam_token'] ?? '')));
+                if ($reqToken === '') {
+                    sendJson(['success' => false, 'message' => 'Token mulai ujian wajib dimasukkan sebelum membuka soal.'], 403);
+                }
+                if (strtoupper($reqToken) !== strtoupper($expectedToken)) {
+                    sendJson(['success' => false, 'message' => 'Token mulai ujian salah atau milik sesi ujian lain.'], 403);
+                }
             }
 
             $nowIso = gmdate('Y-m-d\TH:i:s.000\Z');
@@ -2118,6 +2280,132 @@ try {
             $pdo->exec("DELETE FROM system_error_logs");
             sendJson(['success' => true]);
         }
+    }
+
+    // ── /presence (Tahap 4: Presence Unik & Kedaluwarsa Idle di Server) ────
+    $buildPresenceSummary = function () use ($pdo) {
+        $nowMs = (int)round(microtime(true) * 1000);
+        $offlineThresholdSec = 75;
+        $cutoff = $nowMs - ($offlineThresholdSec * 1000);
+        $pdo->prepare("DELETE FROM user_presence WHERE last_heartbeat_at < ?")->execute([$cutoff]);
+        $st = $pdo->prepare("
+            SELECT p.*
+            FROM user_presence p
+            INNER JOIN users u ON u.id = p.user_id
+            WHERE p.last_heartbeat_at >= ?
+              AND (u.is_active IS NULL OR u.is_active != 0)
+        ");
+        $st->execute([$cutoff]);
+        $rows = $st->fetchAll();
+
+        $byUser = [];
+        $onlineStudentIds = [];
+        $onlineInExamIds = [];
+        $onlineByExam = [];
+
+        foreach ($rows as $r) {
+            $uid = (string)$r['user_id'];
+            $isExamView = ($r['current_view'] ?? '') === 'exam';
+            if (!isset($byUser[$uid])) {
+                $byUser[$uid] = [
+                    'user_id' => $uid,
+                    'role' => $r['role'],
+                    'current_view' => $r['current_view'],
+                    'exam_session_id' => $r['exam_session_id'] ?: null,
+                    'last_heartbeat_at' => (int)$r['last_heartbeat_at'],
+                    'last_activity_at' => (int)$r['last_activity_at'],
+                    'tab_count' => 1,
+                ];
+            } else {
+                $byUser[$uid]['tab_count'] += 1;
+                $byUser[$uid]['last_heartbeat_at'] = max($byUser[$uid]['last_heartbeat_at'], (int)$r['last_heartbeat_at']);
+                $byUser[$uid]['last_activity_at'] = max($byUser[$uid]['last_activity_at'], (int)$r['last_activity_at']);
+                if ($isExamView) {
+                    $byUser[$uid]['current_view'] = 'exam';
+                    if (!empty($r['exam_session_id'])) $byUser[$uid]['exam_session_id'] = $r['exam_session_id'];
+                }
+            }
+            if ($r['role'] === 'student') {
+                $onlineStudentIds[$uid] = true;
+                if ($isExamView) {
+                    $onlineInExamIds[$uid] = true;
+                    if (!empty($r['exam_session_id'])) {
+                        $onlineByExam[$r['exam_session_id']][$uid] = true;
+                    }
+                }
+            }
+        }
+        $byExamOut = [];
+        foreach ($onlineByExam as $eid => $map) {
+            $byExamOut[$eid] = array_keys($map);
+        }
+        return [
+            'serverTime' => $nowMs,
+            'offlineThresholdSeconds' => $offlineThresholdSec,
+            'uniqueOnlineStudents' => count($onlineStudentIds),
+            'onlineStudentIds' => array_keys($onlineStudentIds),
+            'onlineInExamIds' => array_keys($onlineInExamIds),
+            'onlineByExam' => $byExamOut,
+            'users' => $byUser,
+        ];
+    };
+
+    if ($endpoint === 'presence' && $method === 'GET') {
+        sendJson($buildPresenceSummary());
+    }
+    if ($endpoint === 'presence/ping' && $method === 'POST') {
+        $uid = trim((string)($body['userId'] ?? ($body['user_id'] ?? ($callerId ?? ''))));
+        $sKey = trim((string)($body['sessionKey'] ?? ($body['session_key'] ?? '')));
+        $role = trim((string)($body['role'] ?? ($callerRole ?? 'student')));
+        $view = trim((string)($body['currentView'] ?? ($body['current_view'] ?? 'portal')));
+        $examId = $body['examSessionId'] ?? ($body['exam_session_id'] ?? null);
+        if ($uid === '' || $sKey === '') {
+            sendJson(['success' => false, 'message' => 'userId dan sessionKey wajib diisi.'], 400);
+        }
+        $nowMs = (int)round(microtime(true) * 1000);
+        $instRow = $pdo->query("SELECT idle_timeout_minutes, student_idle_timeout_minutes FROM institution WHERE id = 'singleton'")->fetch();
+        $staffIdle = max(1, (int)($instRow['idle_timeout_minutes'] ?? 30));
+        $studentIdle = max(1, (int)($instRow['student_idle_timeout_minutes'] ?? 15));
+        $limitMin = $role === 'student' ? $studentIdle : $staffIdle;
+        $actTs = (int)($body['lastActivityAt'] ?? ($body['last_activity_at'] ?? $nowMs));
+        if ($actTs <= 0) $actTs = $nowMs;
+
+        // Pisahkan kebijakan idle halaman soal (iframe Google Form lintas-domain)
+        if ($view !== 'exam' && ($nowMs - $actTs) >= ($limitMin * 60 * 1000)) {
+            $pdo->prepare("DELETE FROM user_presence WHERE session_key = ?")->execute([$sKey]);
+            if ($authToken !== '') {
+                $pdo->prepare("DELETE FROM auth_sessions WHERE token_hash = ?")->execute([hash('sha256', $authToken)]);
+            }
+            sendJson([
+                'success' => false,
+                'expired' => true,
+                'reason' => 'idle_timeout',
+                'idleLimitMinutes' => $limitMin,
+                'message' => "Sesi berakhir otomatis karena tidak ada aktivitas selama {$limitMin} menit.",
+            ], 401);
+        }
+
+        $pdo->prepare("INSERT INTO user_presence (session_key, user_id, role, current_view, exam_session_id, last_heartbeat_at, last_activity_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, datetime('now'))
+            ON CONFLICT(session_key) DO UPDATE SET
+                user_id = excluded.user_id,
+                role = excluded.role,
+                current_view = excluded.current_view,
+                exam_session_id = excluded.exam_session_id,
+                last_heartbeat_at = excluded.last_heartbeat_at,
+                last_activity_at = excluded.last_activity_at,
+                updated_at = datetime('now')")->execute([$sKey, $uid, $role, $view, $examId ?: null, $nowMs, $actTs]);
+        sendJson(['success' => true, 'expired' => false, 'idleLimitMinutes' => $limitMin, 'serverTime' => $nowMs]);
+    }
+    if ($endpoint === 'presence/logout' && $method === 'POST') {
+        $uid = trim((string)($body['userId'] ?? ($body['user_id'] ?? ($callerId ?? ''))));
+        $sKey = trim((string)($body['sessionKey'] ?? ($body['session_key'] ?? '')));
+        if ($sKey !== '') {
+            $pdo->prepare("DELETE FROM user_presence WHERE session_key = ?")->execute([$sKey]);
+        } elseif ($uid !== '') {
+            $pdo->prepare("DELETE FROM user_presence WHERE user_id = ?")->execute([$uid]);
+        }
+        sendJson(['success' => true]);
     }
 
     // ── /broadcast (Siaran Cepat Peserta & Pengawas) ───────────
