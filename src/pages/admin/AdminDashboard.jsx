@@ -682,6 +682,8 @@ export default function AdminDashboard({ currentUser, onLogout }) {
 
   // Modals
   const [showExamModal, setShowExamModal] = useState(false);
+  const [showOAuthGuideModal, setShowOAuthGuideModal] = useState(false);
+  const [testingFraudVerifyFile, setTestingFraudVerifyFile] = useState(false);
   const [editingExam, setEditingExam] = useState(null);
   const [examDuration, setExamDuration] = useState(90);
   const [examStartTime, setExamStartTime] = useState('');
@@ -2602,83 +2604,245 @@ export default function AdminDashboard({ currentUser, onLogout }) {
     }
   };
 
+  const handleUploadGoogleOAuthJson = (e) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    if (!file.name.toLowerCase().endsWith('.json')) {
+      showNotification('File tidak valid! Wajib mengunggah file .json hasil unduhan dari Google Cloud Console.', 'error');
+      return;
+    }
+    if (file.size > 256 * 1024) {
+      showNotification('Ukuran file JSON terlalu besar (maksimal 256 KB). Pastikan file berasal dari Google Cloud Console.', 'error');
+      return;
+    }
+
+    const reader = new FileReader();
+    reader.onload = () => {
+      try {
+        const parsed = JSON.parse(String(reader.result || ''));
+        const webObj = parsed?.web || parsed?.installed;
+        if (!webObj || typeof webObj !== 'object') {
+          throw new Error('Struktur JSON bukan kredensial OAuth Google yang sah (tidak ditemukan objek "web").');
+        }
+        if (!parsed?.web && parsed?.installed) {
+          throw new Error('File JSON ini bertipe Desktop/Installed App. Wajib buat OAuth Client bertipe "Web application".');
+        }
+        const clientId = String(webObj.client_id || '').trim();
+        const clientSecret = String(webObj.client_secret || '').trim();
+        if (!clientId || !clientId.endsWith('.apps.googleusercontent.com')) {
+          throw new Error('Verifikasi file gagal: client_id tidak valid (harus berakhiran .apps.googleusercontent.com).');
+        }
+        if (!clientSecret || clientSecret.length < 10) {
+          throw new Error('Verifikasi file gagal: client_secret kosong atau tidak lengkap di dalam file JSON.');
+        }
+
+        const origins = Array.isArray(webObj.javascript_origins) ? webObj.javascript_origins : [];
+        const currentOrigin = typeof window !== 'undefined' ? window.location.origin : '';
+        const originWarning = currentOrigin && origins.length > 0 && !origins.includes(currentOrigin)
+          ? ` Catatan: Origin aktif (${currentOrigin}) belum tercantum di javascript_origins file JSON.`
+          : '';
+
+        const updated = {
+          ...institution,
+          google_client_id: clientId,
+          google_client_secret: clientSecret,
+          google_oauth_enabled: false,
+          google_oauth_verified: false,
+        };
+        isInstitutionDirtyRef.current = true;
+        setInstitution(updated);
+        storageService.updateInstitution(updated);
+        dbService.updateInstitution(updated).catch(() => {});
+        showNotification(`✓ File JSON terverifikasi! Client ID & Client Secret berhasil diisi otomatis.${originWarning} Klik "Test Koneksi & Aktifkan" untuk verifikasi akun.`, 'success');
+      } catch (err) {
+        showNotification(`Gagal memverifikasi file JSON OAuth: ${err.message}`, 'error');
+      }
+    };
+    reader.onerror = () => {
+      showNotification('Gagal membaca berkas JSON dari perangkat.', 'error');
+    };
+    reader.readAsText(file);
+  };
+
+  const handleClearGoogleOAuthCredentials = () => {
+    openConfirm({
+      title: 'Hapus & Reset Client ID dan Client Secret?',
+      message: (
+        <div className="space-y-2">
+          <p>
+            Apakah Anda yakin ingin <strong>menghapus seluruh kredensial Google OAuth (Client ID &amp; Client Secret)</strong> dan menonaktifkan SSO?
+          </p>
+          <p className="text-[11px] bg-rose-50 border border-rose-200 p-2.5 rounded-xl text-rose-800">
+            Client ID, Client Secret, dan status verifikasi SSO akan dikosongkan permanen. Pastikan Anda masih menyimpan file JSON cadangan jika sewaktu-waktu ingin memasangnya kembali.
+          </p>
+        </div>
+      ),
+      confirmText: 'Ya, Hapus & Reset',
+      cancelText: 'Batal',
+      variant: 'danger',
+      icon: Trash2,
+      onConfirm: () => {
+        const updated = {
+          ...institution,
+          google_client_id: '',
+          google_client_secret: '',
+          google_oauth_enabled: false,
+          google_oauth_verified: false,
+          google_oauth_verified_email: '',
+          google_oauth_verified_at: '',
+          auth_method: institution.auth_method === 'SSO_ONLY' ? 'CREDENTIALS_ONLY' : (institution.auth_method || 'CREDENTIALS_ONLY'),
+          browser_permissions: {
+            ...(institution.browser_permissions || {}),
+            google_sso: false,
+          },
+        };
+        setInstitution(updated);
+        storageService.updateInstitution(updated);
+        dbService.updateInstitution(updated).catch(() => {});
+        refreshData();
+        showNotification('Client ID & Client Secret Google OAuth berhasil dihapus dan direset (OFF).', 'success');
+      },
+    });
+  };
+
+  const handleUploadFraudDefenseVerifyFile = (e) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    const fname = String(file.name || '').trim();
+    if (!/^[a-zA-Z0-9._-]{4,120}\.(html|txt)$/i.test(fname) || fname.includes('..')) {
+      showNotification('Nama file verifikasi tidak valid! Wajib berekstensi .html atau .txt tanpa spasi/karakter khusus (contoh: google1234567890abcdef.html).', 'error');
+      return;
+    }
+    if (file.size === 0 || file.size > 16 * 1024) {
+      showNotification('Ukuran file verifikasi harus antara 1 byte hingga 16 KB.', 'error');
+      return;
+    }
+
+    const reader = new FileReader();
+    reader.onload = () => {
+      const content = String(reader.result || '').trim();
+      if (!content) {
+        showNotification('Isi file verifikasi kosong. Pastikan Anda mengunggah file kode verifikasi resmi dari Google Cloud Console.', 'error');
+        return;
+      }
+      const updated = {
+        ...institution,
+        recaptcha_verify_filename: fname,
+        recaptcha_verify_content: content,
+      };
+      isInstitutionDirtyRef.current = true;
+      setInstitution(updated);
+      storageService.updateInstitution(updated);
+      dbService.updateInstitution(updated).catch(() => {});
+      showNotification(`✓ File verifikasi domain "${fname}" berhasil diunggah & disajikan di /${fname}.`, 'success');
+    };
+    reader.onerror = () => {
+      showNotification('Gagal membaca file verifikasi domain.', 'error');
+    };
+    reader.readAsText(file);
+  };
+
+  const handleTestFraudDefenseVerifyFile = async () => {
+    const fname = String(institution.recaptcha_verify_filename || '').trim();
+    if (!fname) {
+      showNotification('Belum ada file verifikasi domain yang diunggah.', 'error');
+      return;
+    }
+    setTestingFraudVerifyFile(true);
+    try {
+      const res = await fetch(`/${encodeURIComponent(fname)}`, { cache: 'no-store' });
+      const text = await res.text();
+      if (!res.ok) {
+        throw new Error(`HTTP ${res.status} — File /${fname} belum dapat diakses.`);
+      }
+      const expected = String(institution.recaptcha_verify_content || '').trim();
+      if (expected && text.trim() !== expected) {
+        throw new Error(`File /${fname} merespons, tetapi isinya belum cocok dengan file verifikasi tersimpan.`);
+      }
+      showNotification(`✓ File verifikasi /${fname} aktif & siap diverifikasi oleh Google Cloud Fraud Defense!`, 'success');
+    } catch (err) {
+      showNotification(`Uji akses file verifikasi gagal: ${err.message}`, 'error');
+    } finally {
+      setTestingFraudVerifyFile(false);
+    }
+  };
+
   // ========================================================
-  // GOOGLE RECAPTCHA V2 / V3 (MODE PRODUKSI RESMI TANPA BYPASS)
+  // GOOGLE CLOUD FRAUD DEFENSE (RECAPTCHA ENTERPRISE TERBARU)
   // ========================================================
   const handleTestRecaptcha = async () => {
     const siteKey = institution.recaptcha_site_key?.trim();
-    if (!siteKey) {
-      showNotification('Harap isi reCAPTCHA Site Key terlebih dahulu sebelum menguji koneksi.', 'error');
+    const projectId = institution.recaptcha_project_id?.trim();
+    const verifyFile = institution.recaptcha_verify_filename?.trim();
+    const verifyContent = institution.recaptcha_verify_content?.trim();
+
+    if (!projectId) {
+      showNotification('Harap isi Google Cloud Project ID untuk Fraud Defense terlebih dahulu.', 'error');
+      return;
+    }
+    if (!siteKey || siteKey.length < 25) {
+      showNotification('Harap isi Fraud Defense Site Key yang valid dari Google Cloud Console.', 'error');
+      return;
+    }
+    if (!verifyFile || !verifyContent) {
+      showNotification('Wajib menyertakan File Kode Khusus Verifikasi Domain (.html / .txt) sebelum mengaktifkan Fraud Defense.', 'error');
       return;
     }
 
-    if (siteKey.length < 30) {
-      showNotification('Format reCAPTCHA Site Key tidak valid. Site Key reCAPTCHA Google biasanya sepanjang 40 karakter.', 'error');
-      return;
-    }
-
-    const version = institution.recaptcha_version === 'v3' ? 'v3' : 'v2';
     setTestingRecaptcha(true);
     const start = performance.now();
     try {
-      let recaptchaReachable = false;
-      if (version === 'v3') {
-        recaptchaReachable = await new Promise((resolve) => {
-          const scriptId = 'examguard-recaptcha-v3-loader';
-          let script = document.getElementById(scriptId);
-          if (script) {
-            if (window.grecaptcha?.ready) {
-              window.grecaptcha.ready(() => resolve(true));
-              return;
-            }
-          } else {
-            script = document.createElement('script');
-            script.id = scriptId;
-            script.src = `https://www.google.com/recaptcha/api.js?render=${siteKey}`;
-            script.async = true;
-            document.head.appendChild(script);
+      const reachable = await new Promise((resolve) => {
+        const scriptId = 'examguard-fraud-defense-loader';
+        let script = document.getElementById(scriptId);
+        if (script) {
+          if (window.grecaptcha?.enterprise?.ready) {
+            window.grecaptcha.enterprise.ready(() => resolve(true));
+            return;
           }
-          script.onload = () => {
-            if (window.grecaptcha && window.grecaptcha.ready) {
-              window.grecaptcha.ready(() => resolve(true));
-            } else {
-              resolve(true);
-            }
-          };
-          script.onerror = () => resolve(false);
-        });
-      } else {
-        recaptchaReachable = await new Promise((resolve) => {
-          if (window.grecaptcha?.render) return resolve(true);
-          const s = document.createElement('script');
-          s.src = 'https://www.google.com/recaptcha/api.js?render=explicit';
-          s.async = true;
-          s.onload = () => resolve(true);
-          s.onerror = () => resolve(false);
-          document.head.appendChild(s);
-        });
-      }
+          script.remove();
+        }
+        script = document.createElement('script');
+        script.id = scriptId;
+        script.src = `https://www.google.com/recaptcha/enterprise.js?render=${encodeURIComponent(siteKey)}`;
+        script.async = true;
+        script.onload = () => {
+          if (window.grecaptcha?.enterprise?.ready) {
+            window.grecaptcha.enterprise.ready(() => resolve(true));
+          } else {
+            resolve(true);
+          }
+        };
+        script.onerror = () => resolve(false);
+        document.head.appendChild(script);
+      });
 
-      if (!recaptchaReachable) {
-        throw new Error('Tidak dapat menghubungi server Google reCAPTCHA. Pastikan komputer terhubung ke internet.');
+      if (!reachable) {
+        throw new Error('Tidak dapat menghubungi server Google Cloud Fraud Defense (recaptcha/enterprise.js). Pastikan koneksi internet & HTTPS aktif.');
       }
 
       const elapsed = Math.round(performance.now() - start);
-
-      // KONEKSI SUKSES: Otomatis AKTIF (ON) & simpan ke sistem
       const updated = {
         ...institution,
-        recaptcha_version: version,
+        recaptcha_version: 'v3',
+        recaptcha_project_id: projectId,
         recaptcha_site_key: siteKey,
         recaptcha_secret_key: (institution.recaptcha_secret_key || '').trim(),
+        recaptcha_verify_filename: verifyFile,
+        recaptcha_verify_content: verifyContent,
         recaptcha_enabled: true,
       };
       setInstitution(updated);
       storageService.updateInstitution(updated);
+      dbService.updateInstitution(updated).catch(() => {});
       refreshData();
-      showNotification(`✓ Uji koneksi Google reCAPTCHA ${version.toUpperCase()} BERHASIL (${elapsed} ms)! Proteksi robot Google otomatis AKTIF (ON).`);
+      showNotification(`✓ Google Cloud Fraud Defense BERHASIL terhubung (${elapsed} ms) & file verifikasi /${verifyFile} siap! Status AKTIF (ON).`, 'success');
     } catch (err) {
-      showNotification(`Uji koneksi reCAPTCHA gagal: ${err.message || 'Periksa Site Key atau akses internet.'}`, 'error');
+      showNotification(`Uji koneksi Fraud Defense gagal: ${err.message || 'Periksa Project ID, Site Key, atau akses internet.'}`, 'error');
     } finally {
       setTestingRecaptcha(false);
     }
@@ -2686,32 +2850,36 @@ export default function AdminDashboard({ currentUser, onLogout }) {
 
   const handleResetRecaptcha = () => {
     openConfirm({
-      title: 'Reset & Nonaktifkan Google reCAPTCHA?',
+      title: 'Reset & Nonaktifkan Google Cloud Fraud Defense?',
       message: (
         <div className="space-y-2">
           <p>
-            Apakah Anda yakin ingin <strong>mengosongkan settingan dan menonaktifkan Google reCAPTCHA</strong>?
+            Apakah Anda yakin ingin <strong>mengosongkan seluruh konfigurasi Fraud Defense</strong> (termasuk Project ID, Site Key, API Key, dan file verifikasi domain)?
           </p>
-          <p className="text-[11px] text-zinc-500 bg-amber-50 border border-amber-200 p-2.5 rounded-xl text-amber-900">
-            Site Key dan Secret Key akan dikosongkan. Sistem akan <strong>otomatis beralih ke Captcha Mandiri ExamGuard (Default)</strong> sehingga proteksi bot tetap aktif tanpa memerlukan koneksi internet.
+          <p className="text-[11px] bg-amber-50 border border-amber-200 p-2.5 rounded-xl text-amber-900">
+            Sistem akan otomatis beralih kembali ke <strong>Captcha Keamanan Mandiri ExamGuard (Default)</strong> sehingga login tetap terlindungi.
           </p>
         </div>
       ),
-      confirmText: 'Ya, Reset (Kosongkan)',
+      confirmText: 'Ya, Reset & Kosongkan',
       cancelText: 'Batal',
       variant: 'warning',
       icon: AlertTriangle,
       onConfirm: () => {
         const updated = {
           ...institution,
+          recaptcha_project_id: '',
           recaptcha_site_key: '',
           recaptcha_secret_key: '',
+          recaptcha_verify_filename: '',
+          recaptcha_verify_content: '',
           recaptcha_enabled: false,
         };
         setInstitution(updated);
         storageService.updateInstitution(updated);
+        dbService.updateInstitution(updated).catch(() => {});
         refreshData();
-        showNotification('Pengaturan Google reCAPTCHA telah dikosongkan (OFF). Sistem otomatis menggunakan Captcha Keamanan Mandiri Default.');
+        showNotification('Konfigurasi Google Cloud Fraud Defense telah direset (OFF). Sistem menggunakan Captcha Mandiri Default.');
       },
     });
   };
@@ -2721,11 +2889,7 @@ export default function AdminDashboard({ currentUser, onLogout }) {
     if (isCurrentlyActive) {
       handleResetRecaptcha();
     } else {
-      if (!institution.recaptcha_site_key?.trim()) {
-        showNotification('reCAPTCHA Site Key belum diisi. Masukkan Site Key dan klik "Test Koneksi & Aktifkan" untuk mengaktifkan.', 'error');
-      } else {
-        handleTestRecaptcha();
-      }
+      handleTestRecaptcha();
     }
   };
 
@@ -11828,23 +11992,26 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                   </div>
                 </div>
 
-                {/* FITUR 2c: MODE OFFLINE & ONLINE (AKSES SERVER & CLOUD TUNNEL) */}
+                {/* FITUR 2c: MODE OFFLINE & ONLINE (AKSES SERVER & CLOUDFLARE TUNNEL) */}
                 {(() => {
                   const currentHostname = typeof window !== 'undefined' ? window.location.hostname : '';
                   const currentOrigin = typeof window !== 'undefined' ? window.location.origin : '';
-                  const isDirectNgrokAccess = currentHostname.includes('ngrok-free.dev') || currentHostname.includes('ngrok.app') || currentHostname.includes('ngrok.io');
-                  const isNgrokActive = isDirectNgrokAccess || Boolean(tunnelStatus?.active && tunnelStatus?.public_url);
+                  const isDirectCloudflareAccess = currentHostname.includes('trycloudflare.com');
+                  const customCfUrl = (institution.tunnel_custom_url || '').trim();
+                  const isCloudflareActive = isDirectCloudflareAccess || Boolean(customCfUrl && customCfUrl.startsWith('https://')) || Boolean(tunnelStatus?.active && tunnelStatus?.public_url && !String(tunnelStatus.public_url).includes('ngrok'));
                   const isLocalEnvironment = ['localhost', '127.0.0.1'].includes(currentHostname) ||
                     currentHostname.startsWith('192.168.') ||
                     currentHostname.startsWith('10.') ||
                     currentHostname.startsWith('172.') ||
                     currentHostname.endsWith('.local') ||
                     (typeof window !== 'undefined' && (window.location.port === '5173' || window.location.port === '3000'));
-                  const isCpanelProduction = !isDirectNgrokAccess && !isLocalEnvironment;
+                  const isCpanelProduction = !isDirectCloudflareAccess && !isLocalEnvironment;
 
-                  const activeTunnelUrl = (tunnelStatus?.active && tunnelStatus?.public_url)
-                    ? tunnelStatus.public_url
-                    : (isDirectNgrokAccess ? currentOrigin : '');
+                  const activeTunnelUrl = customCfUrl
+                    ? customCfUrl
+                    : isDirectCloudflareAccess
+                      ? currentOrigin
+                      : (tunnelStatus?.active && tunnelStatus?.public_url && !String(tunnelStatus.public_url).includes('ngrok') ? tunnelStatus.public_url : '');
 
                   const localPortalUrl = getCleanPortalUrl();
 
@@ -11856,30 +12023,11 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                     setTimeout(() => setCopiedTunnelUrl(false), 2500);
                   };
 
-                  const handleCopyCommand = (cmdText) => {
-                    navigator.clipboard.writeText(cmdText);
-                    setCopiedNgrokCmd(true);
-                    showNotification('Perintah terminal berhasil disalin!', 'success');
-                    setTimeout(() => setCopiedNgrokCmd(false), 2500);
-                  };
-
-                  const handleSaveNgrokTokenOnly = (e) => {
-                    if (e) e.preventDefault();
-                    const updated = {
-                      ...institution,
-                      ngrok_authtoken: (institution.ngrok_authtoken || '').trim(),
-                    };
-                    storageService.updateInstitution(updated);
-                    dbService.updateInstitution(updated).catch(() => {});
-                    setInstitution(updated);
-                    showNotification('Authtoken Ngrok berhasil disimpan ke konfigurasi instansi.', 'success');
-                  };
-
                   return (
                     <div className={`bg-white border rounded-2xl p-6 shadow-2xs transition-all ${
                       isCpanelProduction
                         ? 'border-blue-200/90 ring-1 ring-blue-100'
-                        : isNgrokActive
+                        : isCloudflareActive
                           ? 'border-emerald-200/90 ring-1 ring-emerald-100'
                           : 'border-amber-200/90 ring-1 ring-amber-100'
                     }`}>
@@ -11893,13 +12041,13 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                           <div className={`w-11 h-11 rounded-2xl flex items-center justify-center transition-all ${
                             isCpanelProduction
                               ? 'bg-blue-50 text-blue-700 border border-blue-200 shadow-2xs'
-                              : isNgrokActive
+                              : isCloudflareActive
                                 ? 'bg-emerald-50 text-emerald-700 border border-emerald-200 shadow-2xs'
                                 : 'bg-amber-50 text-amber-700 border border-amber-200 shadow-2xs'
                           }`}>
                             {isCpanelProduction ? (
                               <Globe className="w-5 h-5" />
-                            ) : isNgrokActive ? (
+                            ) : isCloudflareActive ? (
                               <Radio className="w-5 h-5 animate-pulse" />
                             ) : (
                               <Wifi className="w-5 h-5" />
@@ -11908,17 +12056,17 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                           <div>
                             <div className="flex items-center gap-2 flex-wrap">
                               <h3 className="text-sm font-bold text-zinc-900 group-hover:text-blue-600 transition-colors">
-                                Mode Offline &amp; Online (Akses Server &amp; Cloud Tunnel)
+                                Mode Offline &amp; Online (Cloudflare Tunnel / cloudflared)
                               </h3>
                               {isCpanelProduction ? (
                                 <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[10px] font-semibold bg-blue-100 text-blue-800 border border-blue-200">
                                   <span className="w-1.5 h-1.5 rounded-full bg-blue-600" />
-                                  cPanel Hosting (Domain Publik)
+                                  Hosting / Domain Publik HTTPS
                                 </span>
-                              ) : isNgrokActive ? (
+                              ) : isCloudflareActive ? (
                                 <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-100 text-emerald-800 border border-emerald-200">
                                   <span className="w-1.5 h-1.5 rounded-full bg-emerald-600 animate-ping inline-block" />
-                                  Ngrok Online Aktif (Cloud HTTPS)
+                                  Cloudflared Online Aktif (HTTPS)
                                 </span>
                               ) : (
                                 <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[10px] font-semibold bg-amber-100 text-amber-800 border border-amber-200">
@@ -11928,25 +12076,12 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                               )}
                             </div>
                             <p className="text-xs text-zinc-500 mt-0.5">
-                              Deteksi otomatis lingkungan server (Lokal, Ngrok Cloud, atau cPanel) untuk konektivitas peserta &amp; protokol HTTPS
+                              Deploy publik HTTPS instan menggunakan <strong>cloudflared</strong> (Cloudflare Tunnel) atau domain hosting sekolah
                             </p>
                           </div>
                         </div>
 
                         <div className="flex items-center gap-2">
-                          {!isCpanelProduction && (
-                            <button
-                              type="button"
-                              onClick={() => checkTunnelStatus(true)}
-                              disabled={isCheckingTunnel}
-                              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-zinc-200 bg-white hover:bg-zinc-50 text-zinc-700 text-xs font-semibold shadow-2xs transition-all cursor-pointer disabled:opacity-50"
-                              title="Periksa koneksi tunnel Ngrok secara real-time"
-                            >
-                              <RefreshCw className={`w-3.5 h-3.5 ${isCheckingTunnel ? 'animate-spin text-blue-600' : 'text-zinc-500'}`} />
-                              <span className="hidden sm:inline">{isCheckingTunnel ? 'Memeriksa...' : 'Cek Status Tunnel'}</span>
-                            </button>
-                          )}
-
                           <button
                             type="button"
                             onClick={() => setIsOfflineOnlineCardOpen(prev => !prev)}
@@ -11961,26 +12096,18 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                       {/* Content */}
                       {isOfflineOnlineCardOpen && (
                         <div className="pt-4 space-y-5 animate-in fade-in slide-in-from-top-2 duration-200">
-                          {/* JIKA CPANEL */}
                           {isCpanelProduction ? (
                             <div className="space-y-4">
                               <div className="p-4 rounded-xl bg-blue-50/80 border border-blue-200/90 text-blue-900 space-y-2.5">
                                 <div className="flex items-center gap-2 font-bold text-xs">
                                   <Globe className="w-4 h-4 text-blue-600 shrink-0" />
-                                  <span>Aplikasi Berjalan di Server Hosting Resmi (cPanel / Dedicated Domain)</span>
+                                  <span>Aplikasi Berjalan di Domain Publik / Hosting Resmi (HTTPS)</span>
                                 </div>
                                 <p className="text-[11px] leading-relaxed text-blue-800">
-                                  ExamGuard terdeteksi aktif pada server hosting cPanel dengan domain publik: <strong className="font-mono bg-white px-1.5 py-0.5 rounded border border-blue-200">{currentOrigin}</strong>. Seluruh siswa dan proktor dapat mengakses sistem secara publik melalui alamat resmi ini dengan enkripsi sertifikat SSL/HTTPS aktif.
+                                  ExamGuard aktif pada domain publik: <strong className="font-mono bg-white px-1.5 py-0.5 rounded border border-blue-200">{currentOrigin}</strong>. Seluruh siswa dan proktor dapat mengakses langsung melalui alamat resmi ini.
                                 </p>
-                                <div className="pt-2 border-t border-blue-200/60 flex items-start sm:items-center gap-2 text-[11px] text-blue-700">
-                                  <Lock className="w-3.5 h-3.5 text-blue-600 shrink-0 mt-0.5 sm:mt-0" />
-                                  <span>
-                                    <strong>Mode Ngrok dan Mode Lokal dinonaktifkan:</strong> Karena server hosting cPanel Anda telah memiliki nama domain dan IP publik tetap, fitur cloud tunneling Ngrok dimatikan secara otomatis demi efisiensi dan keamanan data instansi.
-                                  </span>
-                                </div>
                               </div>
 
-                              {/* Tautan Domain cPanel */}
                               <div className="p-4 rounded-xl bg-zinc-50 border border-zinc-200 space-y-2">
                                 <span className="text-[10px] font-bold uppercase tracking-wider text-zinc-500">Alamat Resmi Portal Ujian Sekolah:</span>
                                 <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
@@ -12010,25 +12137,23 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                               </div>
                             </div>
                           ) : (
-                            /* JIKA LOKAL ATAU NGROK */
                             <div className="space-y-5">
                               {/* STATUS AKTIF BANNER */}
-                              {isNgrokActive ? (
+                              {isCloudflareActive ? (
                                 <div className="p-4 rounded-xl bg-emerald-50/80 border border-emerald-200/90 text-emerald-950 space-y-3">
                                   <div className="flex items-center justify-between">
                                     <div className="flex items-center gap-2">
                                       <span className="w-2.5 h-2.5 rounded-full bg-emerald-500 animate-pulse" />
-                                      <h4 className="text-xs font-bold text-emerald-900">Cloud Tunnel Ngrok Aktif (Online HTTPS)</h4>
+                                      <h4 className="text-xs font-bold text-emerald-900">Cloudflare Tunnel (cloudflared) Aktif — Online HTTPS</h4>
                                     </div>
                                     <span className="text-[10px] font-semibold px-2 py-0.5 rounded-md bg-emerald-200/70 text-emerald-800">
                                       HTTPS Terverifikasi
                                     </span>
                                   </div>
                                   <p className="text-[11px] text-emerald-800 leading-relaxed">
-                                    Aplikasi sedang online melalui tunnel cloud Ngrok. Siswa dapat mengakses ujian dari mana saja (baik via Wi-Fi sekolah maupun paket data mandiri). Protokol HTTPS menjamin izin <strong>Kamera Pengawas</strong>, <strong>Mikrofon</strong>, dan <strong>GPS Geolocation</strong> di smartphone siswa aktif 100% tanpa kendala keamanan SSL!
+                                    Aplikasi dapat diakses melalui protokol HTTPS <strong>cloudflared</strong>. Izin <strong>Kamera</strong>, <strong>Mikrofon</strong>, <strong>GPS Geolocation</strong>, dan <strong>Google OAuth 2.0</strong> berjalan penuh pada smartphone siswa.
                                   </p>
 
-                                  {/* Tautan URL Ngrok & Tombol Aksi */}
                                   <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 pt-1">
                                     <div className="flex-1 flex items-center gap-2 px-3 py-2 bg-white rounded-xl border border-emerald-300 shadow-2xs font-mono text-xs text-zinc-900 select-all overflow-x-auto">
                                       <Radio className="w-4 h-4 text-emerald-600 shrink-0" />
@@ -12075,10 +12200,9 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                                     </span>
                                   </div>
                                   <p className="text-[11px] text-amber-800 leading-relaxed">
-                                    Aplikasi saat ini hanya dapat diakses melalui jaringan Wi-Fi / LAN yang sama (misal IP: <code className="font-mono font-bold bg-amber-100/80 px-1 rounded">{localPortalUrl}</code>). Jika siswa mengalami kendala izin kamera atau GPS pada peramban Chrome mobile karena protokol HTTP lokal, Anda sangat disarankan untuk mengaktifkan Ngrok di bawah.
+                                    Aplikasi saat ini berjalan di jaringan lokal (<code className="font-mono font-bold bg-amber-100/80 px-1 rounded">{localPortalUrl}</code>). Untuk mengaktifkan HTTPS (wajib bagi GPS, Kamera, dan Google OAuth 2.0 di HP siswa), jalankan <strong>Cloudflare Tunnel (cloudflared)</strong> di bawah.
                                   </p>
 
-                                  {/* Tautan URL Lokal & Tombol Aksi */}
                                   <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 pt-1">
                                     <div className="flex-1 flex items-center gap-2 px-3 py-2 bg-white rounded-xl border border-amber-300 shadow-2xs font-mono text-xs text-zinc-900 select-all overflow-x-auto">
                                       <Wifi className="w-4 h-4 text-amber-600 shrink-0" />
@@ -12106,451 +12230,238 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                                 </div>
                               )}
 
-                              {/* ======================================================== */}
-                              {/* KUSTOMISASI CLOUD TUNNELING: NGROK & CLOUDFLARE (v1.4) */}
-                              {/* ======================================================== */}
+                              {/* KONFIGURASI CLOUDFLARE TUNNEL (CLOUDFLARED SAJA) */}
                               <div className="bg-zinc-50 border border-zinc-200/90 rounded-2xl p-5 space-y-5">
-                                {/* Pilihan Provider Tab: Ngrok vs Cloudflare */}
-                                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3.5 border-b border-zinc-200">
-                                  <div className="flex items-center gap-2">
-                                    <Radio className="w-4 h-4 text-zinc-700" />
-                                    <div>
-                                      <h4 className="text-xs font-bold text-zinc-900">Penyedia Cloud Tunnel (Online HTTPS)</h4>
-                                      <p className="text-[11px] text-zinc-500">Pilih penyedia cloud tunnel yang ingin Anda gunakan untuk koneksi peserta</p>
+                                <div className="p-4 bg-white border border-zinc-200/90 rounded-xl space-y-4 shadow-2xs">
+                                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-2.5 border-b border-zinc-100">
+                                    <div className="flex items-center gap-2">
+                                      <Globe className="w-4 h-4 text-orange-500" />
+                                      <h5 className="text-xs font-bold text-zinc-900">Deploy Online HTTPS via Cloudflare Tunnel (cloudflared)</h5>
+                                    </div>
+                                    <a
+                                      href="https://github.com/cloudflare/cloudflared/releases/latest"
+                                      target="_blank"
+                                      rel="noopener noreferrer"
+                                      className="inline-flex items-center gap-1 text-[11px] font-medium text-orange-600 hover:text-orange-700 hover:underline cursor-pointer"
+                                    >
+                                      <span>Unduh cloudflared (Windows)</span>
+                                      <ExternalLink className="w-3 h-3" />
+                                    </a>
+                                  </div>
+
+                                  {/* Mode Selector */}
+                                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                                    <div
+                                      onClick={() => {
+                                        const updated = { ...institution, tunnel_provider: 'cloudflare', cloudflare_mode: 'quick' };
+                                        setInstitution(updated);
+                                        storageService.updateInstitution(updated);
+                                        dbService.updateInstitution(updated).catch(() => {});
+                                      }}
+                                      className={`p-3.5 rounded-xl border cursor-pointer transition-all ${
+                                        (institution.cloudflare_mode || 'quick') === 'quick'
+                                          ? 'border-orange-500 bg-orange-50/50 ring-1 ring-orange-400'
+                                          : 'border-zinc-200 bg-zinc-50/50 hover:bg-zinc-50'
+                                      }`}
+                                    >
+                                      <div className="flex items-center gap-2 mb-1">
+                                        <input
+                                          type="radio"
+                                          name="cf_mode"
+                                          checked={(institution.cloudflare_mode || 'quick') === 'quick'}
+                                          onChange={() => {}}
+                                          className="text-orange-600 focus:ring-orange-500"
+                                        />
+                                        <span className="text-xs font-bold text-zinc-900">1. Quick Tunnel (Tanpa Akun)</span>
+                                      </div>
+                                      <p className="text-[11px] text-zinc-500 leading-relaxed pl-5">
+                                        Instan &amp; gratis tanpa perlu akun Cloudflare. Menghasilkan domain unik publik otomatis: <code className="text-orange-700 bg-orange-100/60 px-1 rounded">*.trycloudflare.com</code>.
+                                      </p>
+                                    </div>
+
+                                    <div
+                                      onClick={() => {
+                                        const updated = { ...institution, tunnel_provider: 'cloudflare', cloudflare_mode: 'token' };
+                                        setInstitution(updated);
+                                        storageService.updateInstitution(updated);
+                                        dbService.updateInstitution(updated).catch(() => {});
+                                      }}
+                                      className={`p-3.5 rounded-xl border cursor-pointer transition-all ${
+                                        institution.cloudflare_mode === 'token'
+                                          ? 'border-orange-500 bg-orange-50/50 ring-1 ring-orange-400'
+                                          : 'border-zinc-200 bg-zinc-50/50 hover:bg-zinc-50'
+                                      }`}
+                                    >
+                                      <div className="flex items-center gap-2 mb-1">
+                                        <input
+                                          type="radio"
+                                          name="cf_mode"
+                                          checked={institution.cloudflare_mode === 'token'}
+                                          onChange={() => {}}
+                                          className="text-orange-600 focus:ring-orange-500"
+                                        />
+                                        <span className="text-xs font-bold text-zinc-900">2. Named Tunnel (Zero Trust)</span>
+                                      </div>
+                                      <p className="text-[11px] text-zinc-500 leading-relaxed pl-5">
+                                        Gunakan token tunnel resmi untuk menghubungkan domain sekolah permanen (contoh: <code className="text-zinc-800 bg-zinc-200/60 px-1 rounded">ujian.sekolah.sch.id</code>).
+                                      </p>
                                     </div>
                                   </div>
 
-                                  <div className="flex items-center bg-zinc-200/80 p-1 rounded-xl shrink-0 self-start sm:self-auto">
-                                    <button
-                                      type="button"
-                                      onClick={() => {
-                                        const updated = { ...institution, tunnel_provider: 'ngrok' };
-                                        setInstitution(updated);
-                                        storageService.updateInstitution(updated);
-                                        dbService.updateInstitution(updated).catch(() => {});
-                                      }}
-                                      className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer ${
-                                        (institution.tunnel_provider || 'ngrok') === 'ngrok'
-                                          ? 'bg-zinc-900 text-white shadow-2xs'
-                                          : 'text-zinc-600 hover:text-zinc-900'
-                                      }`}
-                                    >
-                                      <span>Ngrok</span>
-                                    </button>
+                                  {/* Named Tunnel Form (Jika Mode Token) */}
+                                  {institution.cloudflare_mode === 'token' && (
+                                    <div className="p-3.5 bg-zinc-50 border border-zinc-200 rounded-xl space-y-3">
+                                      <div className="flex items-center justify-between">
+                                        <span className="text-xs font-bold text-zinc-800">Kredensial Zero Trust Tunnel:</span>
+                                        <a
+                                          href="https://one.dash.cloudflare.com/"
+                                          target="_blank"
+                                          rel="noopener noreferrer"
+                                          className="text-[11px] font-medium text-blue-600 hover:underline flex items-center gap-1"
+                                        >
+                                          <span>Dashboard Zero Trust</span>
+                                          <ExternalLink className="w-3 h-3" />
+                                        </a>
+                                      </div>
 
-                                    <button
-                                      type="button"
-                                      onClick={() => {
-                                        const updated = { ...institution, tunnel_provider: 'cloudflare' };
-                                        setInstitution(updated);
-                                        storageService.updateInstitution(updated);
-                                        dbService.updateInstitution(updated).catch(() => {});
-                                      }}
-                                      className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer ${
-                                        institution.tunnel_provider === 'cloudflare'
-                                          ? 'bg-zinc-900 text-white shadow-2xs'
-                                          : 'text-zinc-600 hover:text-zinc-900'
-                                      }`}
-                                    >
-                                      <span>Cloudflare</span>
-                                    </button>
+                                      <div className="space-y-1">
+                                        <label className="block text-xs font-medium text-zinc-700">Cloudflare Tunnel Token:</label>
+                                        <div className="relative">
+                                          <input
+                                            type={showCloudflareToken ? 'text' : 'password'}
+                                            value={institution.cloudflare_token || ''}
+                                            onChange={(e) => {
+                                              isInstitutionDirtyRef.current = true;
+                                              setInstitution({ ...institution, cloudflare_token: e.target.value.trim() });
+                                            }}
+                                            placeholder="Contoh: eyJhIjoiM2RhMD... (Token dari Cloudflare Zero Trust)"
+                                            className="w-full px-3 py-2 rounded-xl border border-zinc-300 text-xs font-mono focus:outline-none focus:ring-2 focus:ring-orange-500/20 focus:border-orange-500 bg-white pr-10"
+                                          />
+                                          <button
+                                            type="button"
+                                            onClick={() => setShowCloudflareToken(prev => !prev)}
+                                            className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-zinc-400 hover:text-zinc-600 cursor-pointer"
+                                          >
+                                            {showCloudflareToken ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                                          </button>
+                                        </div>
+                                      </div>
+
+                                      <div className="space-y-1">
+                                        <label className="block text-xs font-medium text-zinc-700">Domain Publik Sekolah:</label>
+                                        <input
+                                          type="text"
+                                          value={institution.cloudflare_domain || ''}
+                                          onChange={(e) => {
+                                            isInstitutionDirtyRef.current = true;
+                                            setInstitution({ ...institution, cloudflare_domain: e.target.value.trim() });
+                                          }}
+                                          placeholder="Contoh: ujian.sman1.sch.id"
+                                          className="w-full px-3 py-2 rounded-xl border border-zinc-300 text-xs font-mono focus:outline-none focus:ring-2 focus:ring-orange-500/20 focus:border-orange-500 bg-white"
+                                        />
+                                      </div>
+                                    </div>
+                                  )}
+
+                                  {/* Perintah CLI Cloudflare */}
+                                  <div className="bg-zinc-900 text-zinc-100 p-3 rounded-xl font-mono text-[11px] space-y-1.5">
+                                    <div className="flex items-center justify-between text-zinc-400">
+                                      <span># Jalankan perintah ini di Command Prompt / PowerShell server:</span>
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          const cmd = institution.cloudflare_mode === 'token'
+                                            ? `cloudflared tunnel run --token ${(institution.cloudflare_token || '').trim() || '<TOKEN_CLOUDFLARE>'}`
+                                            : 'cloudflared tunnel --url http://localhost:5173';
+                                          navigator.clipboard.writeText(cmd);
+                                          setCopiedCloudflareCmd(true);
+                                          showNotification('Perintah cloudflared berhasil disalin!', 'success');
+                                          setTimeout(() => setCopiedCloudflareCmd(false), 2000);
+                                        }}
+                                        className="text-zinc-300 hover:text-white flex items-center gap-1 text-[10px] cursor-pointer"
+                                      >
+                                        {copiedCloudflareCmd ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
+                                        <span>{copiedCloudflareCmd ? 'Tersalin' : 'Salin Perintah'}</span>
+                                      </button>
+                                    </div>
+                                    <div className="text-orange-400 select-all overflow-x-auto">
+                                      {institution.cloudflare_mode === 'token'
+                                        ? `cloudflared tunnel run --token ${(institution.cloudflare_token || '').trim() || '<TOKEN_CLOUDFLARE>'}`
+                                        : 'cloudflared tunnel --url http://localhost:5173'}
+                                    </div>
+                                  </div>
+
+                                  {/* Sinkronisasi URL Aktif Cloudflare */}
+                                  <div className="p-3.5 bg-orange-50/70 border border-orange-200/80 rounded-xl space-y-2">
+                                    <div className="flex items-center gap-1.5">
+                                      <Link2 className="w-3.5 h-3.5 text-orange-700" />
+                                      <span className="text-xs font-bold text-orange-950">Tautkan URL Aktif Cloudflared (HTTPS) ke QR Code &amp; Portal Siswa:</span>
+                                    </div>
+                                    <p className="text-[11px] text-orange-900 leading-relaxed">
+                                      Salin tautan HTTPS dari terminal <code className="bg-white/80 px-1 py-0.5 rounded border border-orange-200 text-orange-950 font-mono">cloudflared</code> (misal: <code className="bg-white/80 px-1 py-0.5 rounded border border-orange-200 text-orange-950 font-mono">https://xxxx.trycloudflare.com</code>, tanpa tanda <code className="font-mono">/</code> di akhir) lalu klik <strong>Terapkan URL</strong>.
+                                    </p>
+                                    <div className="flex gap-2">
+                                      <input
+                                        type="text"
+                                        value={institution.tunnel_custom_url || ''}
+                                        onChange={(e) => {
+                                          isInstitutionDirtyRef.current = true;
+                                          setInstitution({ ...institution, tunnel_custom_url: e.target.value.trim().replace(/\/+$/, '') });
+                                        }}
+                                        placeholder="Contoh: https://exam-school.trycloudflare.com"
+                                        className="flex-1 px-3 py-2 rounded-xl border border-orange-300 text-xs font-mono bg-white focus:outline-none focus:ring-2 focus:ring-orange-500/20 focus:border-orange-500"
+                                      />
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          const cleanUrl = (institution.tunnel_custom_url || '').trim().replace(/\/+$/, '');
+                                          const updated = {
+                                            ...institution,
+                                            tunnel_provider: 'cloudflare',
+                                            tunnel_custom_url: cleanUrl,
+                                          };
+                                          storageService.updateInstitution(updated);
+                                          dbService.updateInstitution(updated).catch(() => {});
+                                          setInstitution(updated);
+                                          showNotification('URL Cloudflared berhasil diterapkan ke QR Code & Portal Siswa!', 'success');
+                                        }}
+                                        className="px-4 py-2 bg-orange-600 hover:bg-orange-700 text-white rounded-xl text-xs font-semibold shadow-2xs cursor-pointer transition-all shrink-0"
+                                      >
+                                        Terapkan URL
+                                      </button>
+                                      {Boolean(institution.tunnel_custom_url) && (
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            const updated = { ...institution, tunnel_custom_url: '' };
+                                            storageService.updateInstitution(updated);
+                                            dbService.updateInstitution(updated).catch(() => {});
+                                            setInstitution(updated);
+                                            showNotification('URL kustom Cloudflared berhasil direset.', 'info');
+                                          }}
+                                          className="px-3 py-2 bg-zinc-200 hover:bg-zinc-300 text-zinc-700 rounded-xl text-xs font-medium cursor-pointer transition-all shrink-0"
+                                          title="Reset tautan kustom"
+                                        >
+                                          Reset
+                                        </button>
+                                      )}
+                                    </div>
                                   </div>
                                 </div>
 
-                                {/* ======================================================== */}
-                                {/* TAB 1: NGROK SETTINGS (AUTHTOKEN + START ENDPOINT) */}
-                                {/* ======================================================== */}
-                                {(institution.tunnel_provider || 'ngrok') === 'ngrok' && (
-                                  <div className="space-y-5 animate-in fade-in duration-200">
-                                    {/* Langkah 1: Add Your Authtoken */}
-                                    <div className="p-4 bg-white border border-zinc-200/90 rounded-xl space-y-3 shadow-2xs">
-                                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-2.5 border-b border-zinc-100">
-                                        <div className="flex items-center gap-2">
-                                          <span className="w-5 h-5 rounded-full bg-blue-100 text-blue-800 text-[11px] font-bold flex items-center justify-center shrink-0">1</span>
-                                          <h5 className="text-xs font-bold text-zinc-900">Add Your Authtoken (Koneksi Akun Ngrok)</h5>
-                                        </div>
-                                        <a
-                                          href="https://dashboard.ngrok.com/get-started/your-authtoken"
-                                          target="_blank"
-                                          rel="noopener noreferrer"
-                                          className="inline-flex items-center gap-1 text-[11px] font-medium text-blue-600 hover:text-blue-700 hover:underline cursor-pointer"
-                                        >
-                                          <span>Dapatkan Auth Token Gratis</span>
-                                          <ExternalLink className="w-3 h-3" />
-                                        </a>
-                                      </div>
-
-                                      <div className="space-y-1.5">
-                                        <label className="block text-xs font-medium text-zinc-700">
-                                          Ngrok Authtoken:
-                                        </label>
-                                        <div className="flex gap-2">
-                                          <div className="relative flex-1">
-                                            <input
-                                              type={showNgrokToken ? 'text' : 'password'}
-                                              value={institution.ngrok_authtoken || ''}
-                                              onChange={(e) => {
-                                                isInstitutionDirtyRef.current = true;
-                                                setInstitution({ ...institution, ngrok_authtoken: e.target.value });
-                                              }}
-                                              placeholder="Contoh: 36eenRngwbtJssbGEUD8WstPmLf_..."
-                                              className="w-full px-3.5 py-2 rounded-xl border border-zinc-300 text-xs font-mono focus:outline-none focus:ring-2 focus:ring-zinc-900/10 focus:border-zinc-900 pr-10 bg-white"
-                                            />
-                                            <button
-                                              type="button"
-                                              onClick={() => setShowNgrokToken(prev => !prev)}
-                                              className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-zinc-400 hover:text-zinc-600 cursor-pointer"
-                                              title={showNgrokToken ? 'Sembunyikan Token' : 'Lihat Token'}
-                                            >
-                                              {showNgrokToken ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                                            </button>
-                                          </div>
-                                          <button
-                                            type="button"
-                                            onClick={handleSaveNgrokTokenOnly}
-                                            className="inline-flex items-center gap-1.5 px-4 py-2 bg-zinc-900 hover:bg-zinc-800 text-white rounded-xl text-xs font-semibold shadow-2xs transition-all cursor-pointer shrink-0"
-                                          >
-                                            <Save className="w-3.5 h-3.5 text-emerald-400" />
-                                            <span>Simpan Token</span>
-                                          </button>
-                                        </div>
-                                      </div>
-
-                                      {/* Perintah CLI Add Authtoken */}
-                                      <div className="bg-zinc-900 text-zinc-100 p-3 rounded-xl font-mono text-[11px] space-y-1.5">
-                                        <div className="flex items-center justify-between text-zinc-400">
-                                          <span># Perintah CLI simpan token ke server lokal:</span>
-                                          <button
-                                            type="button"
-                                            onClick={() => {
-                                              const cmd = `ngrok config add-authtoken ${(institution.ngrok_authtoken || '').trim() || '<TOKEN_ANDA>'}`;
-                                              navigator.clipboard.writeText(cmd);
-                                              setCopiedNgrokAuthCmd(true);
-                                              showNotification('Perintah add-authtoken berhasil disalin!', 'success');
-                                              setTimeout(() => setCopiedNgrokAuthCmd(false), 2000);
-                                            }}
-                                            className="text-zinc-300 hover:text-white flex items-center gap-1 text-[10px] cursor-pointer"
-                                          >
-                                            {copiedNgrokAuthCmd ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
-                                            <span>{copiedNgrokAuthCmd ? 'Tersalin' : 'Salin Perintah'}</span>
-                                          </button>
-                                        </div>
-                                        <div className="text-emerald-400 select-all overflow-x-auto">
-                                          ngrok config add-authtoken {(institution.ngrok_authtoken || '').trim() || '<TOKEN_ANDA>'}
-                                        </div>
-                                      </div>
-                                    </div>
-
-                                    {/* Langkah 2: Start Your Endpoint */}
-                                    <div className="p-4 bg-white border border-zinc-200/90 rounded-xl space-y-3.5 shadow-2xs">
-                                      <div className="flex items-center gap-2 pb-2.5 border-b border-zinc-100">
-                                        <span className="w-5 h-5 rounded-full bg-emerald-100 text-emerald-800 text-[11px] font-bold flex items-center justify-center shrink-0">2</span>
-                                        <h5 className="text-xs font-bold text-zinc-900">Start Your Endpoint (Jalankan Tunnel Server)</h5>
-                                      </div>
-
-                                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                                        <div className="space-y-1">
-                                          <label className="block text-xs font-medium text-zinc-700">
-                                            Domain Kustom / Static Domain Ngrok (Opsional):
-                                          </label>
-                                          <input
-                                            type="text"
-                                            value={institution.ngrok_domain || ''}
-                                            onChange={(e) => {
-                                              isInstitutionDirtyRef.current = true;
-                                              setInstitution({ ...institution, ngrok_domain: e.target.value.trim() });
-                                            }}
-                                            placeholder="Contoh: ujian-sekolah.ngrok-free.app"
-                                            className="w-full px-3 py-2 rounded-xl border border-zinc-300 text-xs font-mono focus:outline-none focus:ring-2 focus:ring-zinc-900/10 focus:border-zinc-900 bg-white"
-                                          />
-                                          <p className="text-[10px] text-zinc-500">
-                                            Jika memiliki static domain gratis dari dashboard Ngrok, masukkan di sini.
-                                          </p>
-                                        </div>
-
-                                        <div className="space-y-1">
-                                          <label className="block text-xs font-medium text-zinc-700">
-                                            Port Aplikasi Lokal:
-                                          </label>
-                                          <input
-                                            type="text"
-                                            readOnly
-                                            value="5173"
-                                            className="w-full px-3 py-2 rounded-xl border border-zinc-200 text-xs font-mono bg-zinc-100 text-zinc-600 cursor-not-allowed"
-                                          />
-                                          <p className="text-[10px] text-zinc-500">
-                                            Port default web server ExamGuard lokal.
-                                          </p>
-                                        </div>
-                                      </div>
-
-                                      {/* Perintah CLI Start Endpoint */}
-                                      <div className="bg-zinc-900 text-zinc-100 p-3 rounded-xl font-mono text-[11px] space-y-1.5">
-                                        <div className="flex items-center justify-between text-zinc-400">
-                                          <span># Perintah terminal untuk mengaktifkan koneksi endpoint:</span>
-                                          <button
-                                            type="button"
-                                            onClick={() => {
-                                              const domainFlag = (institution.ngrok_domain || '').trim() ? `--url=${institution.ngrok_domain.trim()} ` : '';
-                                              const cmd = `ngrok http ${domainFlag}5173`;
-                                              handleCopyCommand(cmd);
-                                            }}
-                                            className="text-zinc-300 hover:text-white flex items-center gap-1 text-[10px] cursor-pointer"
-                                          >
-                                            {copiedNgrokCmd ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
-                                            <span>{copiedNgrokCmd ? 'Tersalin' : 'Salin Perintah'}</span>
-                                          </button>
-                                        </div>
-                                        <div className="text-emerald-400 select-all overflow-x-auto">
-                                          ngrok http {(institution.ngrok_domain || '').trim() ? `--url=${institution.ngrok_domain.trim()} ` : ''}5173
-                                        </div>
-                                      </div>
-
-                                      <div className="flex items-center justify-between pt-1 text-[11px] text-zinc-500">
-                                        <span>💡 Anda juga dapat mengklik file <code className="font-bold bg-zinc-100 px-1.5 py-0.5 rounded text-zinc-800">start-tunnel.bat</code> di folder ExamGuard untuk menjalankan tunnel secara otomatis 1-klik!</span>
-                                      </div>
-                                    </div>
-                                  </div>
-                                )}
-
-                                {/* ======================================================== */}
-                                {/* TAB 2: CLOUDFLARE TUNNEL (QUICK TUNNEL & NAMED TUNNEL) */}
-                                {/* ======================================================== */}
-                                {institution.tunnel_provider === 'cloudflare' && (
-                                  <div className="space-y-5 animate-in fade-in duration-200">
-                                    {/* Sub-Mode Cloudflare: Quick Tunnel vs Named Zero Trust */}
-                                    <div className="p-4 bg-white border border-zinc-200/90 rounded-xl space-y-4 shadow-2xs">
-                                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-2.5 border-b border-zinc-100">
-                                        <div className="flex items-center gap-2">
-                                          <Globe className="w-4 h-4 text-orange-500" />
-                                          <h5 className="text-xs font-bold text-zinc-900">Konfigurasi Cloudflare Tunnel (cloudflared)</h5>
-                                        </div>
-                                        <a
-                                          href="https://github.com/cloudflare/cloudflared/releases/latest"
-                                          target="_blank"
-                                          rel="noopener noreferrer"
-                                          className="inline-flex items-center gap-1 text-[11px] font-medium text-orange-600 hover:text-orange-700 hover:underline cursor-pointer"
-                                        >
-                                          <span>Unduh cloudflared (Windows)</span>
-                                          <ExternalLink className="w-3 h-3" />
-                                        </a>
-                                      </div>
-
-                                      {/* Mode Selector */}
-                                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                                        <div
-                                          onClick={() => {
-                                            const updated = { ...institution, cloudflare_mode: 'quick' };
-                                            setInstitution(updated);
-                                            storageService.updateInstitution(updated);
-                                            dbService.updateInstitution(updated).catch(() => {});
-                                          }}
-                                          className={`p-3.5 rounded-xl border cursor-pointer transition-all ${
-                                            (institution.cloudflare_mode || 'quick') === 'quick'
-                                              ? 'border-orange-500 bg-orange-50/50 ring-1 ring-orange-400'
-                                              : 'border-zinc-200 bg-zinc-50/50 hover:bg-zinc-50'
-                                          }`}
-                                        >
-                                          <div className="flex items-center gap-2 mb-1">
-                                            <input
-                                              type="radio"
-                                              name="cf_mode"
-                                              checked={(institution.cloudflare_mode || 'quick') === 'quick'}
-                                              onChange={() => {}}
-                                              className="text-orange-600 focus:ring-orange-500"
-                                            />
-                                            <span className="text-xs font-bold text-zinc-900">1. Quick Tunnel (Tanpa Akun)</span>
-                                          </div>
-                                          <p className="text-[11px] text-zinc-500 leading-relaxed pl-5">
-                                            Instan &amp; gratis tanpa perlu akun Cloudflare. Menghasilkan domain unik publik otomatis: <code className="text-orange-700 bg-orange-100/60 px-1 rounded">*.trycloudflare.com</code>.
-                                          </p>
-                                        </div>
-
-                                        <div
-                                          onClick={() => {
-                                            const updated = { ...institution, cloudflare_mode: 'token' };
-                                            setInstitution(updated);
-                                            storageService.updateInstitution(updated);
-                                            dbService.updateInstitution(updated).catch(() => {});
-                                          }}
-                                          className={`p-3.5 rounded-xl border cursor-pointer transition-all ${
-                                            institution.cloudflare_mode === 'token'
-                                              ? 'border-orange-500 bg-orange-50/50 ring-1 ring-orange-400'
-                                              : 'border-zinc-200 bg-zinc-50/50 hover:bg-zinc-50'
-                                          }`}
-                                        >
-                                          <div className="flex items-center gap-2 mb-1">
-                                            <input
-                                              type="radio"
-                                              name="cf_mode"
-                                              checked={institution.cloudflare_mode === 'token'}
-                                              onChange={() => {}}
-                                              className="text-orange-600 focus:ring-orange-500"
-                                            />
-                                            <span className="text-xs font-bold text-zinc-900">2. Named Tunnel (Zero Trust)</span>
-                                          </div>
-                                          <p className="text-[11px] text-zinc-500 leading-relaxed pl-5">
-                                            Gunakan token tunnel resmi untuk menghubungkan domain sekolah permanen (contoh: <code className="text-zinc-800 bg-zinc-200/60 px-1 rounded">ujian.sekolah.sch.id</code>).
-                                          </p>
-                                        </div>
-                                      </div>
-
-                                      {/* Named Tunnel Form (Jika Mode Token) */}
-                                      {institution.cloudflare_mode === 'token' && (
-                                        <div className="p-3.5 bg-zinc-50 border border-zinc-200 rounded-xl space-y-3">
-                                          <div className="flex items-center justify-between">
-                                            <span className="text-xs font-bold text-zinc-800">Kredensial Zero Trust Tunnel:</span>
-                                            <a
-                                              href="https://one.dash.cloudflare.com/"
-                                              target="_blank"
-                                              rel="noopener noreferrer"
-                                              className="text-[11px] font-medium text-blue-600 hover:underline flex items-center gap-1"
-                                            >
-                                              <span>Dashboard Zero Trust</span>
-                                              <ExternalLink className="w-3 h-3" />
-                                            </a>
-                                          </div>
-
-                                          <div className="space-y-1">
-                                            <label className="block text-xs font-medium text-zinc-700">Cloudflare Tunnel Token:</label>
-                                            <div className="relative">
-                                              <input
-                                                type={showCloudflareToken ? 'text' : 'password'}
-                                                value={institution.cloudflare_token || ''}
-                                                onChange={(e) => {
-                                                  isInstitutionDirtyRef.current = true;
-                                                  setInstitution({ ...institution, cloudflare_token: e.target.value.trim() });
-                                                }}
-                                                placeholder="Contoh: eyJhIjoiM2RhMD... (Token dari Cloudflare Zero Trust)"
-                                                className="w-full px-3 py-2 rounded-xl border border-zinc-300 text-xs font-mono focus:outline-none focus:ring-2 focus:ring-orange-500/20 focus:border-orange-500 bg-white pr-10"
-                                              />
-                                              <button
-                                                type="button"
-                                                onClick={() => setShowCloudflareToken(prev => !prev)}
-                                                className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-zinc-400 hover:text-zinc-600 cursor-pointer"
-                                              >
-                                                {showCloudflareToken ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                                              </button>
-                                            </div>
-                                          </div>
-
-                                          <div className="space-y-1">
-                                            <label className="block text-xs font-medium text-zinc-700">Domain Publik Sekolah:</label>
-                                            <input
-                                              type="text"
-                                              value={institution.cloudflare_domain || ''}
-                                              onChange={(e) => {
-                                                isInstitutionDirtyRef.current = true;
-                                                setInstitution({ ...institution, cloudflare_domain: e.target.value.trim() });
-                                              }}
-                                              placeholder="Contoh: ujian.sman1.sch.id"
-                                              className="w-full px-3 py-2 rounded-xl border border-zinc-300 text-xs font-mono focus:outline-none focus:ring-2 focus:ring-orange-500/20 focus:border-orange-500 bg-white"
-                                            />
-                                          </div>
-                                        </div>
-                                      )}
-
-                                      {/* Perintah CLI Cloudflare */}
-                                      <div className="bg-zinc-900 text-zinc-100 p-3 rounded-xl font-mono text-[11px] space-y-1.5">
-                                        <div className="flex items-center justify-between text-zinc-400">
-                                          <span># Jalankan perintah ini di Command Prompt / Terminal server:</span>
-                                          <button
-                                            type="button"
-                                            onClick={() => {
-                                              const cmd = institution.cloudflare_mode === 'token'
-                                                ? `cloudflared tunnel run --token ${(institution.cloudflare_token || '').trim() || '<TOKEN_CLOUDFLARE>'}`
-                                                : 'cloudflared tunnel --url http://localhost:5173';
-                                              navigator.clipboard.writeText(cmd);
-                                              setCopiedCloudflareCmd(true);
-                                              showNotification('Perintah cloudflared berhasil disalin!', 'success');
-                                              setTimeout(() => setCopiedCloudflareCmd(false), 2000);
-                                            }}
-                                            className="text-zinc-300 hover:text-white flex items-center gap-1 text-[10px] cursor-pointer"
-                                          >
-                                            {copiedCloudflareCmd ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
-                                            <span>{copiedCloudflareCmd ? 'Tersalin' : 'Salin Perintah'}</span>
-                                          </button>
-                                        </div>
-                                        <div className="text-orange-400 select-all overflow-x-auto">
-                                          {institution.cloudflare_mode === 'token'
-                                            ? `cloudflared tunnel run --token ${(institution.cloudflare_token || '').trim() || '<TOKEN_CLOUDFLARE>'}`
-                                            : 'cloudflared tunnel --url http://localhost:5173'}
-                                        </div>
-                                      </div>
-
-                                      {/* Sinkronisasi URL Aktif Cloudflare (Manual Paste / Applied URL) */}
-                                      <div className="p-3.5 bg-orange-50/70 border border-orange-200/80 rounded-xl space-y-2">
-                                        <div className="flex items-center gap-1.5">
-                                          <Link2 className="w-3.5 h-3.5 text-orange-700" />
-                                          <span className="text-xs font-bold text-orange-950">Tautkan URL Aktif Cloudflare ke QR Code &amp; Portal Siswa:</span>
-                                        </div>
-                                        <p className="text-[11px] text-orange-900 leading-relaxed">
-                                          Jika Anda menjalankan Quick Tunnel, salin tautan HTTPS yang muncul di terminal (misal: <code className="bg-white/80 px-1 py-0.5 rounded border border-orange-200 text-orange-950 font-mono">https://xxxx.trycloudflare.com</code>) lalu tempel ke bawah dan klik <strong>Terapkan URL</strong>.
-                                        </p>
-                                        <div className="flex gap-2">
-                                          <input
-                                            type="text"
-                                            value={institution.tunnel_custom_url || ''}
-                                            onChange={(e) => {
-                                              isInstitutionDirtyRef.current = true;
-                                              setInstitution({ ...institution, tunnel_custom_url: e.target.value.trim() });
-                                            }}
-                                            placeholder="Contoh: https://exam-school.trycloudflare.com"
-                                            className="flex-1 px-3 py-2 rounded-xl border border-orange-300 text-xs font-mono bg-white focus:outline-none focus:ring-2 focus:ring-orange-500/20 focus:border-orange-500"
-                                          />
-                                          <button
-                                            type="button"
-                                            onClick={() => {
-                                              const updated = {
-                                                ...institution,
-                                                tunnel_custom_url: (institution.tunnel_custom_url || '').trim(),
-                                              };
-                                              storageService.updateInstitution(updated);
-                                              dbService.updateInstitution(updated).catch(() => {});
-                                              setInstitution(updated);
-                                              checkTunnelStatus(true);
-                                              showNotification('URL Cloudflare berhasil diterapkan ke QR Code & Portal Siswa!', 'success');
-                                            }}
-                                            className="px-4 py-2 bg-orange-600 hover:bg-orange-700 text-white rounded-xl text-xs font-semibold shadow-2xs cursor-pointer transition-all shrink-0"
-                                          >
-                                            Terapkan URL
-                                          </button>
-                                          {Boolean(institution.tunnel_custom_url) && (
-                                            <button
-                                              type="button"
-                                              onClick={() => {
-                                                const updated = { ...institution, tunnel_custom_url: '' };
-                                                storageService.updateInstitution(updated);
-                                                dbService.updateInstitution(updated).catch(() => {});
-                                                setInstitution(updated);
-                                                checkTunnelStatus(true);
-                                                showNotification('URL kustom Cloudflare berhasil direset.', 'info');
-                                              }}
-                                              className="px-3 py-2 bg-zinc-200 hover:bg-zinc-300 text-zinc-700 rounded-xl text-xs font-medium cursor-pointer transition-all shrink-0"
-                                              title="Reset tautan kustom"
-                                            >
-                                              Reset
-                                            </button>
-                                          )}
-                                        </div>
-                                      </div>
-                                    </div>
-                                  </div>
-                                )}
-
-                                {/* Tombol Simpan Konfigurasi Tunnel Keseluruhan */}
                                 <div className="flex justify-end pt-2 border-t border-zinc-200">
                                   <button
                                     type="button"
                                     onClick={() => {
-                                      storageService.updateInstitution(institution);
-                                      dbService.updateInstitution(institution).catch(() => {});
-                                      showNotification('Seluruh konfigurasi Cloud Tunneling berhasil disimpan!', 'success');
+                                      const updated = { ...institution, tunnel_provider: 'cloudflare' };
+                                      storageService.updateInstitution(updated);
+                                      dbService.updateInstitution(updated).catch(() => {});
+                                      showNotification('Konfigurasi Cloudflare Tunnel (cloudflared) berhasil disimpan!', 'success');
                                     }}
                                     className="inline-flex items-center gap-1.5 px-4 py-2 bg-zinc-900 hover:bg-zinc-800 text-white rounded-xl text-xs font-bold shadow-xs cursor-pointer active:scale-95 transition-all"
                                   >
                                     <Save className="w-3.5 h-3.5 text-emerald-400" />
-                                    <span>Simpan Pengaturan Tunnel</span>
+                                    <span>Simpan Pengaturan Cloudflared</span>
                                   </button>
                                 </div>
                               </div>
@@ -12987,8 +12898,20 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                             <div>
                               <div className="flex items-center gap-2">
                                 <h4 className="text-xs font-bold text-zinc-900 group-hover:text-blue-600 transition-colors">
-                                  Google OAuth 2.0 & Workspace SSO
+                                  Google OAuth 2.0 &amp; Workspace SSO
                                 </h4>
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setShowOAuthGuideModal(true);
+                                  }}
+                                  className="inline-flex items-center justify-center w-5 h-5 rounded-full bg-blue-50 hover:bg-blue-100 text-blue-600 border border-blue-200 transition-colors cursor-pointer"
+                                  title="Panduan lengkap 13 langkah mengaktifkan Google OAuth 2.0"
+                                  aria-label="Informasi langkah mengaktifkan Google OAuth 2.0"
+                                >
+                                  <Info className="w-3 h-3" />
+                                </button>
                                 {institution.google_oauth_enabled && institution.google_client_id ? (
                                   <span className="px-1.5 py-0.2 rounded text-[9px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">
                                     ON
@@ -13066,6 +12989,55 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                               </div>
                             )}
 
+                            {/* Upload File JSON Kredensial Google OAuth 2.0 (Wajib Verifikasi File) */}
+                            <div className="mt-4 p-3.5 bg-gradient-to-r from-blue-50/80 via-indigo-50/40 to-zinc-50 border border-blue-200/90 rounded-xl flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-2xs">
+                              <div className="flex items-center gap-2.5">
+                                <div className="w-9 h-9 rounded-xl bg-blue-100/90 border border-blue-200 flex items-center justify-center text-blue-700 shrink-0 shadow-2xs">
+                                  <Upload className="w-4 h-4" />
+                                </div>
+                                <div>
+                                  <div className="flex items-center gap-1.5 flex-wrap">
+                                    <h5 className="text-xs font-bold text-zinc-900">Upload File JSON Google OAuth 2.0</h5>
+                                    <span className="px-1.5 py-0.2 rounded text-[9px] bg-blue-100 text-blue-800 font-semibold">Wajib Verifikasi</span>
+                                    <button
+                                      type="button"
+                                      onClick={() => setShowOAuthGuideModal(true)}
+                                      className="inline-flex items-center gap-1 text-[10px] font-semibold text-blue-700 hover:text-blue-900 hover:underline cursor-pointer"
+                                      title="Lihat 13 langkah membuat Client ID & Client Secret di Google Cloud Console"
+                                    >
+                                      <Info className="w-3 h-3" />
+                                      <span>Panduan 13 Langkah</span>
+                                    </button>
+                                  </div>
+                                  <p className="text-[11px] text-zinc-500 mt-0.5">
+                                    Unggah file <code className="font-mono text-zinc-700">client_secret_*.json</code> resmi (tipe Web application) untuk mengisi Client ID &amp; Client Secret otomatis.
+                                  </p>
+                                </div>
+                              </div>
+                              <div className="flex items-center gap-2 shrink-0">
+                                <label className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 bg-blue-600 hover:bg-blue-700 active:bg-blue-800 text-white rounded-xl text-xs font-semibold shadow-2xs cursor-pointer transition-all">
+                                  <Upload className="w-3.5 h-3.5" />
+                                  <span>Upload JSON</span>
+                                  <input
+                                    type="file"
+                                    accept=".json,application/json"
+                                    className="hidden"
+                                    onChange={handleUploadGoogleOAuthJson}
+                                  />
+                                </label>
+                                <button
+                                  type="button"
+                                  onClick={handleClearGoogleOAuthCredentials}
+                                  disabled={!institution.google_client_id && !institution.google_client_secret && !institution.google_oauth_enabled}
+                                  className="inline-flex items-center justify-center p-2 rounded-xl border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-600 disabled:opacity-40 transition-colors cursor-pointer"
+                                  title="Hapus & Reset Client ID dan Client Secret"
+                                  aria-label="Hapus dan reset Client ID serta Client Secret"
+                                >
+                                  <Trash2 className="w-4 h-4" />
+                                </button>
+                              </div>
+                            </div>
+
                             <div className="grid grid-cols-1 md:grid-cols-2 gap-5 mt-4">
                               <div>
                                 <label className="block text-xs font-medium text-zinc-700 mb-1.5">
@@ -13091,36 +13063,69 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                               </div>
 
                               <div>
-                                <label className="block text-xs font-medium text-zinc-700 mb-1.5">
-                                  Google OAuth Client ID <span className="text-rose-500">*</span>
-                                </label>
+                                <div className="flex items-center justify-between mb-1.5">
+                                  <label className="block text-xs font-medium text-zinc-700">
+                                    Google OAuth Client ID <span className="text-rose-500">*</span>
+                                  </label>
+                                  {institution.google_client_id && (
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        isInstitutionDirtyRef.current = true;
+                                        setInstitution({ ...institution, google_client_id: '', google_oauth_enabled: false, google_oauth_verified: false });
+                                      }}
+                                      className="inline-flex items-center gap-1 text-[10px] font-semibold text-rose-600 hover:text-rose-800 cursor-pointer"
+                                      title="Kosongkan Client ID"
+                                    >
+                                      <Trash2 className="w-3 h-3" />
+                                      <span>Hapus</span>
+                                    </button>
+                                  )}
+                                </div>
                                 <input
                                   type="text"
                                   value={institution.google_client_id || ''}
-                                  onChange={(e) =>
-                                    setInstitution({ ...institution, google_client_id: e.target.value })
-                                  }
+                                  onChange={(e) => {
+                                    isInstitutionDirtyRef.current = true;
+                                    setInstitution({ ...institution, google_client_id: e.target.value });
+                                  }}
                                   placeholder="842918239012-xxx.apps.googleusercontent.com"
                                   className="w-full px-3.5 py-2.5 border border-zinc-300 rounded-xl text-sm font-mono focus:ring-2 focus:ring-zinc-900 focus:outline-none"
-                                >
-                                </input>
+                                />
                               </div>
                             </div>
 
                             <div className="mt-4">
-                              <label className="block text-xs font-medium text-zinc-700 mb-1.5">
-                                Google OAuth Client Secret <span className="text-zinc-400 font-normal">(Opsional untuk Web App)</span>
-                              </label>
+                              <div className="flex items-center justify-between mb-1.5">
+                                <label className="block text-xs font-medium text-zinc-700">
+                                  Google OAuth Client Secret <span className="text-rose-500">*</span>
+                                </label>
+                                {institution.google_client_secret && (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      isInstitutionDirtyRef.current = true;
+                                      setInstitution({ ...institution, google_client_secret: '' });
+                                    }}
+                                    className="inline-flex items-center gap-1 text-[10px] font-semibold text-rose-600 hover:text-rose-800 cursor-pointer"
+                                    title="Kosongkan Client Secret"
+                                  >
+                                    <Trash2 className="w-3 h-3" />
+                                    <span>Hapus</span>
+                                  </button>
+                                )}
+                              </div>
                               <div className="relative">
                                 <input
                                   type={showGoogleSecret ? 'text' : 'password'}
                                   value={institution.google_client_secret || ''}
-                                  onChange={(e) =>
+                                  onChange={(e) => {
+                                    isInstitutionDirtyRef.current = true;
                                     setInstitution({
                                       ...institution,
                                       google_client_secret: e.target.value,
-                                    })
-                                  }
+                                    });
+                                  }}
                                   placeholder="GOCSPX-xxxxxxxxxxxxx"
                                   className="w-full px-3.5 py-2.5 border border-zinc-300 rounded-xl text-sm font-mono focus:ring-2 focus:ring-zinc-900 focus:outline-none pr-10"
                                 />
@@ -13218,7 +13223,7 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                         )}
                       </div>
 
-                      {/* SUBACCORDION 2: GOOGLE RECAPTCHA V2 & V3 */}
+                      {/* SUBACCORDION 2: GOOGLE CLOUD FRAUD DEFENSE (RECAPTCHA ENTERPRISE TERBARU) */}
                       <div
                         className={`bg-zinc-50/70 border rounded-xl p-4.5 sm:p-5 transition-all ${
                           institution.recaptcha_enabled && institution.recaptcha_site_key
@@ -13230,7 +13235,7 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                           <div
                             onClick={() => setIsRecaptchaCardOpen(prev => !prev)}
                             className="flex items-center gap-3.5 cursor-pointer select-none group flex-1"
-                            title={isRecaptchaCardOpen ? 'Klik untuk menciutkan setelan reCAPTCHA' : 'Klik untuk membuka detail setelan reCAPTCHA'}
+                            title={isRecaptchaCardOpen ? 'Klik untuk menciutkan setelan Fraud Defense' : 'Klik untuk membuka detail setelan Fraud Defense'}
                           >
                             <div
                               className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 transition-all ${
@@ -13245,13 +13250,13 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                               />
                             </div>
                             <div>
-                              <div className="flex items-center gap-2">
+                              <div className="flex items-center gap-2 flex-wrap">
                                 <h4 className="text-xs font-bold text-zinc-900 group-hover:text-emerald-600 transition-colors">
-                                  Google reCAPTCHA
+                                  Google Cloud Fraud Defense (reCAPTCHA Enterprise)
                                 </h4>
                                 {institution.recaptcha_enabled && institution.recaptcha_site_key ? (
                                   <span className="px-1.5 py-0.2 rounded text-[9px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">
-                                    {(institution.recaptcha_version || 'v2').toUpperCase()} ON
+                                    FRAUD DEFENSE ON
                                   </span>
                                 ) : (
                                   <span className="px-1.5 py-0.2 rounded text-[9px] font-medium bg-amber-50 text-amber-700 border border-amber-200">
@@ -13260,12 +13265,11 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                                 )}
                               </div>
                               <p className="text-[11px] text-zinc-500 mt-0.5">
-                                Proteksi verifikasi bot Google v2/v3 atau Captcha Mandiri Default saat offline
+                                Proteksi bot generasi terbaru Google Cloud Console (wajib verifikasi domain dengan file kode khusus)
                               </p>
                             </div>
                           </div>
 
-                          {/* Sakelar Cepat & Tombol Accordion reCAPTCHA */}
                           <div className="flex items-center gap-2.5 shrink-0 self-end sm:self-center">
                             <button
                               type="button"
@@ -13279,8 +13283,8 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                                 }`}
                               title={
                                 institution.recaptcha_enabled && institution.recaptcha_site_key
-                                  ? `Google reCAPTCHA: ON (${(institution.recaptcha_version || 'v2').toUpperCase()}). Klik untuk nonaktifkan/reset.`
-                                  : 'Google reCAPTCHA: OFF • Default Captcha Mandiri: AKTIF. Klik buka detail untuk memasukkan Site Key.'
+                                  ? 'Google Cloud Fraud Defense: ON. Klik untuk nonaktifkan/reset.'
+                                  : 'Fraud Defense: OFF • Captcha Mandiri Default: AKTIF.'
                               }
                             >
                               <span
@@ -13293,8 +13297,7 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                               type="button"
                               onClick={() => setIsRecaptchaCardOpen(prev => !prev)}
                               className="p-1.5 rounded-lg border border-zinc-200 bg-white hover:bg-zinc-100 active:bg-zinc-200 text-zinc-600 hover:text-zinc-900 shadow-2xs transition-all cursor-pointer flex items-center justify-center"
-                              title={isRecaptchaCardOpen ? 'Tutup Detail Setelan reCAPTCHA' : `Buka Detail Setelan reCAPTCHA (${institution.recaptcha_enabled && institution.recaptcha_site_key ? 'ON: ' + (institution.recaptcha_version || 'v2').toUpperCase() : 'Default Mandiri Aktif'})`}
-                              aria-label={isRecaptchaCardOpen ? 'Tutup Detail Setelan reCAPTCHA' : 'Buka Detail Setelan reCAPTCHA'}
+                              aria-label={isRecaptchaCardOpen ? 'Tutup Detail Fraud Defense' : 'Buka Detail Fraud Defense'}
                             >
                               {isRecaptchaCardOpen ? <ChevronUp className="w-3.5 h-3.5 text-zinc-600" /> : <ChevronDown className="w-3.5 h-3.5 text-zinc-600" />}
                             </button>
@@ -13303,142 +13306,167 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
 
                         {isRecaptchaCardOpen && (
                           <div className="pt-2 space-y-4 animate-in fade-in slide-in-from-top-2 duration-200">
-                            {/* Banner status reCAPTCHA */}
                             {!institution.recaptcha_enabled || !institution.recaptcha_site_key ? (
                               <div className="mt-4 p-3.5 rounded-xl bg-amber-50/70 border border-amber-200 text-xs text-amber-900 flex items-start gap-2.5">
                                 <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
                                 <div>
-                                  <strong>Google reCAPTCHA Belum Di-set (OFF):</strong> Sistem secara otomatis mengaktifkan <strong>Captcha Keamanan Mandiri ExamGuard (Default)</strong> pada form login. Login peserta dan admin tetap aman terlindungi dari bot tanpa membutuhkan koneksi internet.
+                                  <strong>Google Cloud Fraud Defense Nonaktif (OFF):</strong> Sistem otomatis memakai <strong>Captcha Mandiri ExamGuard (Default)</strong>. Untuk mengaktifkan Fraud Defense, pastikan aplikasi sudah <strong>HTTPS</strong>, unggah <strong>File Kode Khusus Verifikasi Domain</strong>, lalu isi Project ID &amp; Site Key.
                                 </div>
                               </div>
                             ) : (
                               <div className="mt-4 p-3.5 rounded-xl bg-emerald-50/70 border border-emerald-200/80 text-xs text-emerald-900 flex items-start gap-2.5">
                                 <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
                                 <div>
-                                  <strong>Google reCAPTCHA {institution.recaptcha_version?.toUpperCase() || 'V2'} Terverifikasi (ON):</strong>{' '}
-                                  {institution.recaptcha_version === 'v3'
-                                    ? 'Verifikasi risiko bot berjalan mulus di latar belakang (invisible) tanpa mengganggu konsentrasi peserta.'
-                                    : 'Setiap peserta ujian dan administrator wajib menyelesaikan checklist "Saya bukan robot" sebelum masuk.'}
+                                  <strong>Google Cloud Fraud Defense Aktif (ON):</strong> Proteksi anti-bot menggunakan <code className="font-mono">recaptcha/enterprise.js</code> pada Project <strong className="font-mono">{institution.recaptcha_project_id || '-'}</strong> dengan file verifikasi domain <code className="font-mono">/{institution.recaptcha_verify_filename || '-'}</code>.
                                 </div>
                               </div>
                             )}
 
-                            {/* FITUR BARU: UPLOAD FILE JSON RECAPTCHA */}
-                            <div className="mt-4 p-3.5 bg-gradient-to-r from-emerald-50/70 via-blue-50/50 to-zinc-50 border border-emerald-200/90 rounded-xl flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-2xs">
-                              <div className="flex items-center gap-2.5">
-                                <div className="w-9 h-9 rounded-xl bg-emerald-100/90 border border-emerald-200 flex items-center justify-center text-emerald-700 shrink-0 shadow-2xs">
-                                  <Upload className="w-4 h-4" />
+                            {/* LANGKAH 1: FILE KODE KHUSUS VERIFIKASI DOMAIN / WEBSITE */}
+                            <div className="p-4 bg-white border border-indigo-200/90 rounded-xl space-y-3 shadow-2xs">
+                              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-2.5 border-b border-zinc-100">
+                                <div className="flex items-center gap-2">
+                                  <span className="w-5 h-5 rounded-full bg-indigo-100 text-indigo-800 text-[11px] font-bold flex items-center justify-center shrink-0">1</span>
+                                  <div>
+                                    <h5 className="text-xs font-bold text-zinc-900">
+                                      File Kode Khusus Verifikasi Domain / Website <span className="text-rose-500">*</span>
+                                    </h5>
+                                    <p className="text-[11px] text-zinc-500">
+                                      Unggah file <code className="font-mono">.html</code> atau <code className="font-mono">.txt</code> yang diberikan Google Cloud Console agar domain dapat diverifikasi otomatis di root website.
+                                    </p>
+                                  </div>
+                                </div>
+                                <div className="flex items-center gap-2 shrink-0">
+                                  <label className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-semibold cursor-pointer shadow-2xs transition-all">
+                                    <Upload className="w-3.5 h-3.5" />
+                                    <span>Unggah File Verifikasi</span>
+                                    <input
+                                      type="file"
+                                      accept=".html,.txt,text/html,text/plain"
+                                      className="hidden"
+                                      onChange={handleUploadFraudDefenseVerifyFile}
+                                    />
+                                  </label>
+                                  {institution.recaptcha_verify_filename && (
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        const updated = { ...institution, recaptcha_verify_filename: '', recaptcha_verify_content: '' };
+                                        setInstitution(updated);
+                                        storageService.updateInstitution(updated);
+                                        dbService.updateInstitution(updated).catch(() => {});
+                                        showNotification('File verifikasi domain berhasil dihapus.', 'info');
+                                      }}
+                                      className="p-1.5 rounded-xl border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-600 cursor-pointer"
+                                      title="Hapus file verifikasi domain"
+                                    >
+                                      <Trash2 className="w-3.5 h-3.5" />
+                                    </button>
+                                  )}
+                                </div>
+                              </div>
+
+                              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                                <div>
+                                  <label className="block text-[11px] font-medium text-zinc-700 mb-1">
+                                    Nama File Verifikasi (.html / .txt)
+                                  </label>
+                                  <input
+                                    type="text"
+                                    value={institution.recaptcha_verify_filename || ''}
+                                    onChange={(e) => {
+                                      isInstitutionDirtyRef.current = true;
+                                      setInstitution({ ...institution, recaptcha_verify_filename: e.target.value.trim() });
+                                    }}
+                                    placeholder="google1234567890abcdef.html"
+                                    className="w-full px-3 py-2 border border-zinc-300 rounded-xl text-xs font-mono focus:ring-2 focus:ring-zinc-900 focus:outline-none"
+                                  />
                                 </div>
                                 <div>
-                                  <div className="flex items-center gap-1.5">
-                                    <h5 className="text-xs font-bold text-zinc-900">Upload File JSON reCAPTCHA</h5>
-                                    <span className="px-1.5 py-0.2 rounded text-[9px] bg-emerald-100 text-emerald-800 font-medium">Otomatis</span>
-                                  </div>
-                                  <p className="text-[11px] text-zinc-500 mt-0.5">
-                                    Unggah file konfigurasi JSON untuk mengisi Site Key & Secret Key otomatis
-                                  </p>
+                                  <label className="block text-[11px] font-medium text-zinc-700 mb-1">
+                                    Isi Kode Khusus Verifikasi
+                                  </label>
+                                  <input
+                                    type="text"
+                                    value={institution.recaptcha_verify_content || ''}
+                                    onChange={(e) => {
+                                      isInstitutionDirtyRef.current = true;
+                                      setInstitution({ ...institution, recaptcha_verify_content: e.target.value });
+                                    }}
+                                    placeholder="google-site-verification: google1234567890abcdef.html"
+                                    className="w-full px-3 py-2 border border-zinc-300 rounded-xl text-xs font-mono focus:ring-2 focus:ring-zinc-900 focus:outline-none"
+                                  />
                                 </div>
                               </div>
-                              <label className="inline-flex items-center justify-center gap-2 px-3.5 py-2 bg-emerald-600 hover:bg-emerald-700 active:bg-emerald-800 text-white rounded-xl text-xs font-semibold shadow-2xs cursor-pointer transition-all shrink-0">
-                                <Upload className="w-3.5 h-3.5" />
-                                <span>Pilih Berkas JSON</span>
-                                <input
-                                  type="file"
-                                  accept=".json,application/json"
-                                  className="hidden"
-                                  onChange={handleUploadRecaptchaJson}
-                                />
-                              </label>
+
+                              {institution.recaptcha_verify_filename && (
+                                <div className="p-2.5 rounded-xl bg-indigo-50/70 border border-indigo-200/80 flex flex-wrap items-center justify-between gap-2 text-[11px] text-indigo-900">
+                                  <span className="truncate">
+                                    URL Verifikasi Aktif:{' '}
+                                    <code className="font-mono font-bold bg-white px-1.5 py-0.5 rounded border border-indigo-200 select-all">
+                                      {typeof window !== 'undefined' ? `${window.location.origin}/${institution.recaptcha_verify_filename}` : `/${institution.recaptcha_verify_filename}`}
+                                    </code>
+                                  </span>
+                                  <button
+                                    type="button"
+                                    onClick={handleTestFraudDefenseVerifyFile}
+                                    disabled={testingFraudVerifyFile}
+                                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white border border-indigo-300 hover:bg-indigo-100 text-indigo-800 font-semibold cursor-pointer disabled:opacity-50"
+                                  >
+                                    <RefreshCw className={`w-3 h-3 ${testingFraudVerifyFile ? 'animate-spin' : ''}`} />
+                                    <span>{testingFraudVerifyFile ? 'Memeriksa...' : 'Uji Akses File Verifikasi'}</span>
+                                  </button>
+                                </div>
+                              )}
                             </div>
 
-                            {/* Pilihan 2 Mode Versi API: v2 vs v3 */}
-                            <div className="mt-4 p-3.5 bg-zinc-50 border border-zinc-200/80 rounded-xl space-y-2">
-                              <div className="flex items-center justify-between">
-                                <label className="text-xs font-semibold text-zinc-800">
-                                  Pilihan Mode Versi API Google reCAPTCHA
-                                </label>
-                                <span className="text-[11px] text-zinc-500">Pilih salah satu mode yang sesuai dengan Site Key Anda</span>
-                              </div>
-                              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                                <button
-                                  type="button"
-                                  onClick={() => setInstitution({ ...institution, recaptcha_version: 'v2' })}
-                                  className={`p-3 rounded-xl border text-left transition-all cursor-pointer ${(institution.recaptcha_version || 'v2') === 'v2'
-                                      ? 'bg-white border-emerald-500 ring-2 ring-emerald-100 shadow-2xs'
-                                      : 'bg-white border-zinc-200 hover:border-zinc-300'
-                                    }`}
-                                >
-                                  <div className="flex items-center justify-between">
-                                    <span className="text-xs font-bold text-zinc-900 flex items-center gap-1.5">
-                                      <span>Mode v2 Checkbox</span>
-                                      <span className="px-1.5 py-0.2 rounded text-[9px] bg-zinc-100 text-zinc-600 font-normal">Interaktif</span>
-                                    </span>
-                                    {(institution.recaptcha_version || 'v2') === 'v2' && (
-                                      <CheckCircle2 className="w-4 h-4 text-emerald-600" />
-                                    )}
-                                  </div>
-                                  <p className="text-[11px] text-zinc-500 mt-1">
-                                    Checklist kotak centang <strong>"Saya bukan robot"</strong> yang wajib diklik peserta.
-                                  </p>
-                                </button>
-
-                                <button
-                                  type="button"
-                                  onClick={() => setInstitution({ ...institution, recaptcha_version: 'v3' })}
-                                  className={`p-3 rounded-xl border text-left transition-all cursor-pointer ${institution.recaptcha_version === 'v3'
-                                      ? 'bg-white border-emerald-500 ring-2 ring-emerald-100 shadow-2xs'
-                                      : 'bg-white border-zinc-200 hover:border-zinc-300'
-                                    }`}
-                                >
-                                  <div className="flex items-center justify-between">
-                                    <span className="text-xs font-bold text-zinc-900 flex items-center gap-1.5">
-                                      <span>Mode v3 Invisible</span>
-                                      <span className="px-1.5 py-0.2 rounded text-[9px] bg-blue-100 text-blue-700 font-normal">Tanpa Klik</span>
-                                    </span>
-                                    {institution.recaptcha_version === 'v3' && (
-                                      <CheckCircle2 className="w-4 h-4 text-emerald-600" />
-                                    )}
-                                  </div>
-                                  <p className="text-[11px] text-zinc-500 mt-1">
-                                    Verifikasi <strong>skor latar belakang otomatis</strong> tanpa perlu interaksi klik kotak centang.
-                                  </p>
-                                </button>
-                              </div>
-                            </div>
-
-                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 mt-4">
+                            {/* LANGKAH 2: KREDENSIAL GOOGLE CLOUD FRAUD DEFENSE */}
+                            <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
                               <div>
                                 <label className="block text-xs font-medium text-zinc-700 mb-1.5">
-                                  reCAPTCHA Site Key <span className="text-rose-500">*</span>
+                                  Google Cloud Project ID <span className="text-rose-500">*</span>
+                                </label>
+                                <input
+                                  type="text"
+                                  value={institution.recaptcha_project_id || ''}
+                                  onChange={(e) => {
+                                    isInstitutionDirtyRef.current = true;
+                                    setInstitution({ ...institution, recaptcha_project_id: e.target.value.trim() });
+                                  }}
+                                  placeholder="examguard-prod-12345"
+                                  className="w-full px-3.5 py-2.5 border border-zinc-300 rounded-xl text-sm font-mono focus:ring-2 focus:ring-zinc-900 focus:outline-none"
+                                />
+                              </div>
+
+                              <div>
+                                <label className="block text-xs font-medium text-zinc-700 mb-1.5">
+                                  Fraud Defense Site Key <span className="text-rose-500">*</span>
                                 </label>
                                 <input
                                   type="text"
                                   value={institution.recaptcha_site_key || ''}
-                                  onChange={(e) =>
-                                    setInstitution({
-                                      ...institution,
-                                      recaptcha_site_key: e.target.value,
-                                    })
-                                  }
-                                  placeholder={institution.recaptcha_version === 'v3' ? 'Site Key Google reCAPTCHA v3...' : '6LeIx0aUAAAAAExampleKey...'}
+                                  onChange={(e) => {
+                                    isInstitutionDirtyRef.current = true;
+                                    setInstitution({ ...institution, recaptcha_site_key: e.target.value.trim() });
+                                  }}
+                                  placeholder="6LeIx0aUAAAAAEnterpriseKey..."
                                   className="w-full px-3.5 py-2.5 border border-zinc-300 rounded-xl text-sm font-mono focus:ring-2 focus:ring-zinc-900 focus:outline-none"
                                 />
                               </div>
+
                               <div>
                                 <label className="block text-xs font-medium text-zinc-700 mb-1.5">
-                                  reCAPTCHA Secret Key <span className="text-zinc-400 font-normal">(Server Secret)</span>
+                                  API Key / Server Key <span className="text-zinc-400 font-normal">(Assessment API)</span>
                                 </label>
                                 <div className="relative">
                                   <input
                                     type={showRecaptchaSecret ? 'text' : 'password'}
                                     value={institution.recaptcha_secret_key || ''}
-                                    onChange={(e) =>
-                                      setInstitution({
-                                        ...institution,
-                                        recaptcha_secret_key: e.target.value,
-                                      })
-                                    }
-                                    placeholder="6LeIx0aUAAAAASecret..."
+                                    onChange={(e) => {
+                                      isInstitutionDirtyRef.current = true;
+                                      setInstitution({ ...institution, recaptcha_secret_key: e.target.value.trim() });
+                                    }}
+                                    placeholder="AIzaSy... / API Key Google Cloud"
                                     className="w-full px-3.5 py-2.5 border border-zinc-300 rounded-xl text-sm font-mono focus:ring-2 focus:ring-zinc-900 focus:outline-none pr-10"
                                   />
                                   <button
@@ -13446,29 +13474,25 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                                     onClick={() => setShowRecaptchaSecret(!showRecaptchaSecret)}
                                     className="absolute inset-y-0 right-0 pr-3.5 flex items-center text-zinc-400 hover:text-zinc-600 cursor-pointer"
                                   >
-                                    {showRecaptchaSecret ? (
-                                      <EyeOff className="w-4 h-4" />
-                                    ) : (
-                                      <Eye className="w-4 h-4" />
-                                    )}
+                                    {showRecaptchaSecret ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
                                   </button>
                                 </div>
                               </div>
                             </div>
 
-                            {/* Tombol Aksi: Test Koneksi & Reset Kosongkan */}
+                            {/* Tombol Aksi */}
                             <div className="mt-5 pt-4 border-t border-zinc-100 flex flex-wrap items-center justify-between gap-3">
                               <div className="flex items-center gap-2 text-xs text-zinc-500">
                                 <Info className="w-4 h-4 text-emerald-600 shrink-0" />
-                                <span>Mode Produksi: Otomatis <strong>ON</strong> setelah Test Koneksi sukses, dan beralih ke <strong>Captcha Mandiri Default</strong> saat di-reset.</span>
+                                <span>Wajib upload file verifikasi domain + Project ID + Site Key sebelum aktivasi.</span>
                               </div>
                               <div className="flex items-center gap-2.5">
                                 <button
                                   type="button"
                                   onClick={handleResetRecaptcha}
-                                  disabled={testingRecaptcha || (!institution.recaptcha_site_key && !institution.recaptcha_enabled)}
+                                  disabled={testingRecaptcha || (!institution.recaptcha_site_key && !institution.recaptcha_enabled && !institution.recaptcha_verify_filename)}
                                   className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-zinc-300 hover:bg-zinc-100 disabled:opacity-40 text-xs font-semibold text-zinc-700 transition-colors cursor-pointer"
-                                  title="Kosongkan konfigurasi Google reCAPTCHA dan kembali ke Default Captcha Mandiri"
+                                  title="Reset seluruh konfigurasi Fraud Defense dan kembali ke Captcha Mandiri Default"
                                 >
                                   <RotateCcw className="w-3.5 h-3.5 text-zinc-500" />
                                   <span>Reset (Kosongkan)</span>
@@ -13482,26 +13506,25 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                                   {testingRecaptcha ? (
                                     <>
                                       <RefreshCw className="w-3.5 h-3.5 animate-spin" />
-                                      <span>Menguji Koneksi {institution.recaptcha_version?.toUpperCase() || 'V2'}...</span>
+                                      <span>Menguji Fraud Defense...</span>
                                     </>
                                   ) : (
                                     <>
                                       <CheckCircle2 className="w-3.5 h-3.5" />
-                                      <span>Test Koneksi & Aktifkan</span>
+                                      <span>Test Koneksi &amp; Aktifkan</span>
                                     </>
                                   )}
                                 </button>
                               </div>
                             </div>
 
-                            {/* Tombol Simpan Pengaturan reCAPTCHA */}
                             <div className="flex justify-end pt-4 border-t border-zinc-100">
                               <button
                                 type="submit"
                                 className="px-5 py-2.5 bg-zinc-900 hover:bg-zinc-800 text-white rounded-xl text-xs font-semibold shadow-2xs flex items-center gap-2 cursor-pointer transition-all active:scale-[0.98]"
                               >
                                 <Save className="w-4 h-4 text-emerald-400" />
-                                <span>Simpan Pengaturan Google reCAPTCHA</span>
+                                <span>Simpan Pengaturan Fraud Defense</span>
                               </button>
                             </div>
                           </div>
@@ -14275,6 +14298,61 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                 {/* FITUR 7: CARD PEMBUKA ISI DATABASE BAWAAN (KHUSUS SUPER ADMIN, BACA-SAJA) */}
                 <ReadOnlyDbBrowserCard />
                   </>
+                )}
+
+                {/* MODAL PANDUAN LENGKAP 13 LANGKAH MENGAKTIFKAN GOOGLE OAUTH 2.0 */}
+                {showOAuthGuideModal && (
+                  <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4 animate-in fade-in duration-150">
+                    <div className="bg-white rounded-2xl max-w-2xl w-full max-h-[88vh] flex flex-col shadow-2xl border border-zinc-200 overflow-hidden animate-in zoom-in-95 duration-150">
+                      <div className="px-5 py-4 bg-zinc-50 border-b border-zinc-200 flex items-center justify-between gap-3 shrink-0">
+                        <div className="flex items-center gap-2.5">
+                          <div className="w-9 h-9 rounded-xl bg-blue-100 text-blue-700 flex items-center justify-center shrink-0">
+                            <Info className="w-5 h-5" />
+                          </div>
+                          <div>
+                            <h3 className="text-sm font-bold text-zinc-900">Panduan Mengaktifkan Google OAuth 2.0</h3>
+                            <p className="text-[11px] text-zinc-500">Langkah lengkap membuat Client ID &amp; Client Secret di Google Cloud Console</p>
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setShowOAuthGuideModal(false)}
+                          className="p-1.5 rounded-lg text-zinc-400 hover:text-zinc-700 hover:bg-zinc-200/70 transition-colors cursor-pointer"
+                          aria-label="Tutup panduan Google OAuth 2.0"
+                        >
+                          <X className="w-4 h-4" />
+                        </button>
+                      </div>
+
+                      <div className="p-5 overflow-y-auto space-y-2.5 text-xs text-zinc-700 leading-relaxed">
+                        <ol className="list-decimal pl-5 space-y-2">
+                          <li>Pastikan aplikasi sudah di-deploy di hosting atau menggunakan <strong>Cloudflared</strong> dan mendapatkan alamat URL dengan <strong>HTTPS</strong>, bukan HTTP atau masih di localhost.</li>
+                          <li>Buka <strong>Google Cloud Console</strong> (<a href="https://console.cloud.google.com/" target="_blank" rel="noopener noreferrer" className="text-blue-600 hover:underline font-medium">console.cloud.google.com</a>) &gt; <strong>Buat Project</strong>.</li>
+                          <li>Setelah project dibuat, buka menu <strong>APIs &amp; Services &gt; Credentials &gt; + Create credentials &gt; OAuth 2.0 Client ID &gt; Overview</strong>.</li>
+                          <li>Isikan <strong>Nama App</strong>, <strong>User support email</strong>, lalu klik <strong>Next</strong>.</li>
+                          <li>Pada bagian <strong>Audience</strong>, pilih <strong>External</strong> lalu klik <strong>Next</strong>.</li>
+                          <li>Isi bagian <strong>Contact Information</strong> lalu klik <strong>Next</strong>.</li>
+                          <li>Pada bagian <strong>Finish</strong>, centang <strong>I agree...</strong> lalu klik <strong>Continue &gt; Create</strong>.</li>
+                          <li>Klik <strong>Create OAuth client</strong>.</li>
+                          <li><strong>Application type</strong> pilih <strong>Web application</strong>, dan isi <strong>Name</strong> Web client dengan <strong>ExamGuard</strong>.</li>
+                          <li><strong>Authorized JavaScript origins</strong> diisi URL yang wajib <strong>HTTPS</strong> (bisa dari Cloudflared atau dari domain aplikasi), pastikan <strong>tidak diakhiri dengan tanda &quot;/&quot;</strong>.</li>
+                          <li>Klik <strong>Create</strong>.</li>
+                          <li>Catat <strong>Client ID</strong> dan <strong>Client Secret</strong>, atau klik <strong>Download JSON</strong>. Simpan dengan aman jangan sampai hilang karena <strong>hanya 1x muncul saja</strong>. Jika hilang, buat Client ID dan Client Secret baru, lalu klik <strong>OK</strong>.</li>
+                          <li>Masukkan <strong>Client ID</strong> dan <strong>Client Secret</strong> ke form ini (atau langsung unggah file JSON-nya melalui tombol <strong>Upload JSON</strong>).</li>
+                        </ol>
+                      </div>
+
+                      <div className="px-5 py-3.5 bg-zinc-50 border-t border-zinc-200 flex justify-end shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => setShowOAuthGuideModal(false)}
+                          className="px-4 py-2 bg-zinc-900 hover:bg-zinc-800 text-white rounded-xl text-xs font-semibold cursor-pointer"
+                        >
+                          Mengerti &amp; Tutup
+                        </button>
+                      </div>
+                    </div>
+                  </div>
                 )}
 
                 {/* Tombol Simpan Konfigurasi */}

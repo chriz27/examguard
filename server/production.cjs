@@ -839,6 +839,23 @@ const server = http.createServer(async (req, res) => {
     }
   }
 
+  // ── Google Cloud Fraud Defense Root Verification File (/<filename>) ───────
+  if (method === 'GET' && pathname.startsWith('/') && !pathname.slice(1).includes('/')) {
+    try {
+      const inst = dbApi.getInstitution();
+      const savedFile = String(inst?.recaptcha_verify_filename || '').trim();
+      const savedContent = String(inst?.recaptcha_verify_content || '');
+      if (savedFile && savedContent && pathname.slice(1) === savedFile) {
+        res.writeHead(200, {
+          'Content-Type': savedFile.toLowerCase().endsWith('.html') ? 'text/html; charset=UTF-8' : 'text/plain; charset=UTF-8',
+          'Cache-Control': 'no-cache',
+        });
+        res.end(savedContent);
+        return;
+      }
+    } catch {}
+  }
+
   // ── Static Files & SPA Fallback ───────────────────────────────────────────
   let safePath = path.normalize(pathname).replace(/^(\.\.[\/\\])+/, '');
   let filePath = path.join(DIST_DIR, safePath);

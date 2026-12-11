@@ -938,6 +938,25 @@ function examGuardSQLitePlugin() {
         }
       }
 
+      // Helper penyajian file verifikasi domain Google Cloud Fraud Defense di root (/<filename>)
+      const tryServeFraudDefenseVerifyFile = (req, res) => {
+        if (!req.url || req.method !== 'GET') return false;
+        const cleanPath = req.url.split('?')[0];
+        if (!cleanPath.startsWith('/') || cleanPath.slice(1).includes('/')) return false;
+        const reqFile = cleanPath.slice(1);
+        const inst = dbApi.getInstitution();
+        const savedFile = String(inst?.recaptcha_verify_filename || '').trim();
+        const savedContent = String(inst?.recaptcha_verify_content || '');
+        if (savedFile && savedContent && reqFile === savedFile) {
+          res.statusCode = 200;
+          res.setHeader('Content-Type', savedFile.toLowerCase().endsWith('.html') ? 'text/html; charset=UTF-8' : 'text/plain; charset=UTF-8');
+          res.setHeader('Cache-Control', 'no-cache');
+          res.end(savedContent);
+          return true;
+        }
+        return false;
+      };
+
       // Pasang middleware REST API di Vite dev server
       server.middlewares.use((req, res, next) => {
         if (req.url && req.url.startsWith('/api/db')) {
@@ -947,6 +966,7 @@ function examGuardSQLitePlugin() {
           });
           return;
         }
+        if (tryServeFraudDefenseVerifyFile(req, res)) return;
         next();
       });
 
@@ -969,6 +989,21 @@ function examGuardSQLitePlugin() {
             sendJson(res, 500, { error: err.message });
           });
           return;
+        }
+        if (req.url && req.method === 'GET') {
+          const cleanPath = req.url.split('?')[0];
+          if (cleanPath.startsWith('/') && !cleanPath.slice(1).includes('/')) {
+            const inst = dbApi.getInstitution();
+            const savedFile = String(inst?.recaptcha_verify_filename || '').trim();
+            const savedContent = String(inst?.recaptcha_verify_content || '');
+            if (savedFile && savedContent && cleanPath.slice(1) === savedFile) {
+              res.statusCode = 200;
+              res.setHeader('Content-Type', savedFile.toLowerCase().endsWith('.html') ? 'text/html; charset=UTF-8' : 'text/plain; charset=UTF-8');
+              res.setHeader('Cache-Control', 'no-cache');
+              res.end(savedContent);
+              return;
+            }
+          }
         }
         next();
       });

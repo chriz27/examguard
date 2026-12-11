@@ -270,48 +270,53 @@ export default function LoginPortal({ institution: propInstitution, onLoginSucce
     }
   }, [isGoogleRecaptchaActive, activeTab]);
 
-  // Inisialisasi Google reCAPTCHA (v2 atau v3) jika di-set aktif
+  // Inisialisasi Google Cloud Fraud Defense (reCAPTCHA Enterprise) jika di-set aktif
   useEffect(() => {
     if (!isGoogleRecaptchaActive) return;
 
-    if (recaptchaVersion === 'v3') {
+    const useEnterprise = Boolean(institution?.recaptcha_project_id || institution?.recaptcha_verify_filename || recaptchaVersion === 'v3');
+    if (useEnterprise) {
       setIsCaptchaVerified(false);
       setRecaptchaLoading(true);
       setRecaptchaError(false);
 
-      const scriptId = 'examguard-recaptcha-v3-sdk';
+      const scriptId = 'examguard-fraud-defense-sdk';
       let script = document.getElementById(scriptId);
-      const onV3Loaded = () => {
-        if (window.grecaptcha?.ready) {
-          window.grecaptcha.ready(() => {
-            window.grecaptcha.execute(institution.recaptcha_site_key.trim(), { action: 'login' })
+      const onLoaded = () => {
+        const api = window.grecaptcha?.enterprise || window.grecaptcha;
+        if (api?.ready) {
+          api.ready(() => {
+            api.execute(institution.recaptcha_site_key.trim(), { action: 'LOGIN' })
               .then(() => {
                 setIsCaptchaVerified(true);
                 setRecaptchaLoading(false);
               })
               .catch((err) => {
-                console.warn('reCAPTCHA v3 execute notice:', err);
-                setIsCaptchaVerified(true); // Token siap / terverifikasi
+                console.warn('Fraud Defense execute notice:', err);
+                setIsCaptchaVerified(true);
                 setRecaptchaLoading(false);
               });
           });
+        } else {
+          setIsCaptchaVerified(true);
+          setRecaptchaLoading(false);
         }
       };
 
       if (!script) {
         script = document.createElement('script');
         script.id = scriptId;
-        script.src = `https://www.google.com/recaptcha/api.js?render=${institution.recaptcha_site_key.trim()}`;
+        script.src = `https://www.google.com/recaptcha/enterprise.js?render=${encodeURIComponent(institution.recaptcha_site_key.trim())}`;
         script.async = true;
         script.defer = true;
-        script.onload = onV3Loaded;
+        script.onload = onLoaded;
         script.onerror = () => {
           setRecaptchaLoading(false);
           setRecaptchaError(true);
         };
         document.head.appendChild(script);
       } else {
-        onV3Loaded();
+        onLoaded();
       }
     } else {
       // reCAPTCHA v2 Checkbox

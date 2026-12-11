@@ -446,6 +446,16 @@ try {
 try {
   rawDb.exec(`ALTER TABLE institution ADD COLUMN student_idle_timeout_minutes INTEGER NOT NULL DEFAULT 15;`);
 } catch (_) {}
+// Migration Fraud Defense (Google Cloud): project_id & file verifikasi domain
+try {
+  rawDb.exec(`ALTER TABLE institution ADD COLUMN recaptcha_project_id TEXT DEFAULT '';`);
+} catch (_) {}
+try {
+  rawDb.exec(`ALTER TABLE institution ADD COLUMN recaptcha_verify_filename TEXT DEFAULT '';`);
+} catch (_) {}
+try {
+  rawDb.exec(`ALTER TABLE institution ADD COLUMN recaptcha_verify_content TEXT DEFAULT '';`);
+} catch (_) {}
 try {
   rawDb.exec(`
     CREATE TABLE IF NOT EXISTS user_presence (
@@ -569,6 +579,9 @@ function rowToInstitution(r) {
     google_oauth_verified_email: r.google_oauth_verified_email || '',
     google_oauth_verified_at: r.google_oauth_verified_at || '',
     google_sheets_api_key: r.google_sheets_api_key || '',
+    recaptcha_project_id: r.recaptcha_project_id || '',
+    recaptcha_verify_filename: r.recaptcha_verify_filename || '',
+    recaptcha_verify_content: r.recaptcha_verify_content || '',
     max_violations: Number(r.max_violations) || 3,
     updated_at: r.updated_at,
   };
@@ -1051,6 +1064,18 @@ const dbApi = {
     if (data.student_idle_timeout_minutes !== undefined) {
       const sIdle = Math.max(1, parseInt(data.student_idle_timeout_minutes, 10) || 15);
       db.prepare("UPDATE institution SET student_idle_timeout_minutes = ? WHERE id = 'singleton'").run(sIdle);
+    }
+    if (data.recaptcha_project_id !== undefined) {
+      db.prepare("UPDATE institution SET recaptcha_project_id = ? WHERE id = 'singleton'").run(String(data.recaptcha_project_id || '').trim());
+    }
+    if (data.recaptcha_verify_filename !== undefined) {
+      const rawName = String(data.recaptcha_verify_filename || '').trim();
+      const safeName = rawName && /^[a-zA-Z0-9._-]{4,120}\.(html|txt)$/i.test(rawName) && !rawName.includes('..') ? rawName : '';
+      db.prepare("UPDATE institution SET recaptcha_verify_filename = ? WHERE id = 'singleton'").run(safeName);
+    }
+    if (data.recaptcha_verify_content !== undefined) {
+      const safeContent = String(data.recaptcha_verify_content || '').slice(0, 16384);
+      db.prepare("UPDATE institution SET recaptcha_verify_content = ? WHERE id = 'singleton'").run(safeContent);
     }
     return this.getInstitution();
   },

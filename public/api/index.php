@@ -359,6 +359,10 @@ function initDatabaseSchema(PDO $pdo) {
     try {
         $pdo->exec("ALTER TABLE institution ADD COLUMN student_idle_timeout_minutes INTEGER NOT NULL DEFAULT 15");
     } catch (Exception $e) {}
+    // Migration Google Cloud Fraud Defense: project_id & file verifikasi domain
+    try { $pdo->exec("ALTER TABLE institution ADD COLUMN recaptcha_project_id TEXT DEFAULT ''"); } catch (Exception $e) {}
+    try { $pdo->exec("ALTER TABLE institution ADD COLUMN recaptcha_verify_filename TEXT DEFAULT ''"); } catch (Exception $e) {}
+    try { $pdo->exec("ALTER TABLE institution ADD COLUMN recaptcha_verify_content TEXT DEFAULT ''"); } catch (Exception $e) {}
     try {
         $pdo->exec("
             CREATE TABLE IF NOT EXISTS user_presence (
@@ -442,6 +446,9 @@ function rowToInstitution($r) {
         'lock_device_enabled' => intToBool($r['lock_device_enabled'] ?? 1),
         'ngrok_authtoken' => (($GLOBALS['callerRole'] ?? null) === 'admin') ? ($r['ngrok_authtoken'] ?? '') : '',
         'google_sheets_api_key' => (($GLOBALS['callerRole'] ?? null) === 'admin') ? ($r['google_sheets_api_key'] ?? '') : '',
+        'recaptcha_project_id' => $r['recaptcha_project_id'] ?? '',
+        'recaptcha_verify_filename' => $r['recaptcha_verify_filename'] ?? '',
+        'recaptcha_verify_content' => $r['recaptcha_verify_content'] ?? '',
         'max_violations' => (int)($r['max_violations'] ?? 3),
         'updated_at' => $r['updated_at']
     ];
@@ -1299,10 +1306,10 @@ try {
                 ':auth_method' => $body['auth_method'] ?? null,
                 ':google_oauth_enabled' => isset($body['google_oauth_enabled']) ? ($body['google_oauth_enabled'] ? 1 : 0) : null,
                 ':google_client_id' => $body['google_client_id'] ?? null,
-                ':google_client_secret' => !empty($body['google_client_secret']) ? $body['google_client_secret'] : null,
+                ':google_client_secret' => array_key_exists('google_client_secret', $body) ? (string)$body['google_client_secret'] : null,
                 ':recaptcha_enabled' => isset($body['recaptcha_enabled']) ? ($body['recaptcha_enabled'] ? 1 : 0) : null,
                 ':recaptcha_site_key' => $body['recaptcha_site_key'] ?? null,
-                ':recaptcha_secret_key' => !empty($body['recaptcha_secret_key']) ? $body['recaptcha_secret_key'] : null,
+                ':recaptcha_secret_key' => array_key_exists('recaptcha_secret_key', $body) ? (string)$body['recaptcha_secret_key'] : null,
                 ':recaptcha_version' => $body['recaptcha_version'] ?? null,
                 ':finish_token_lead_minutes' => isset($body['finish_token_lead_minutes']) ? (int)$body['finish_token_lead_minutes'] : null,
                 ':browser_permissions' => $browserPerms,
@@ -1314,6 +1321,28 @@ try {
                 ':google_sheets_api_key' => isset($body['google_sheets_api_key']) ? $body['google_sheets_api_key'] : null,
                 ':max_violations' => isset($body['max_violations']) ? (int)$body['max_violations'] : null,
             ]);
+            if (array_key_exists('recaptcha_project_id', $body)) {
+                $pdo->prepare("UPDATE institution SET recaptcha_project_id = ? WHERE id = 'singleton'")->execute([trim((string)$body['recaptcha_project_id'])]);
+            }
+            if (array_key_exists('recaptcha_verify_filename', $body)) {
+                $rawFn = trim((string)$body['recaptcha_verify_filename']);
+                $safeFn = ($rawFn !== '' && preg_match('/^[a-zA-Z0-9._-]{4,120}\.(html|txt)$/i', $rawFn) && strpos($rawFn, '..') === false) ? $rawFn : '';
+                $pdo->prepare("UPDATE institution SET recaptcha_verify_filename = ? WHERE id = 'singleton'")->execute([$safeFn]);
+            }
+            if (array_key_exists('recaptcha_verify_content', $body)) {
+                $safeContent = substr((string)$body['recaptcha_verify_content'], 0, 16384);
+                $pdo->prepare("UPDATE institution SET recaptcha_verify_content = ? WHERE id = 'singleton'")->execute([$safeContent]);
+            }
+            // Sinkronkan file verifikasi domain Fraud Defense ke root web directory jika writable
+            if (array_key_exists('recaptcha_verify_filename', $body) || array_key_exists('recaptcha_verify_content', $body)) {
+                $curFd = $pdo->query("SELECT recaptcha_verify_filename, recaptcha_verify_content FROM institution WHERE id = 'singleton'")->fetch();
+                $fn = trim((string)($curFd['recaptcha_verify_filename'] ?? ''));
+                $ct = (string)($curFd['recaptcha_verify_content'] ?? '');
+                $rootDir = dirname(__DIR__);
+                if ($fn !== '' && $ct !== '' && preg_match('/^[a-zA-Z0-9._-]{4,120}\.(html|txt)$/i', $fn) && strpos($fn, '..') === false && is_writable($rootDir)) {
+                    @file_put_contents($rootDir . DIRECTORY_SEPARATOR . $fn, $ct);
+                }
+            }
             if (isset($body['student_idle_timeout_minutes'])) {
                 $pdo->prepare("UPDATE institution SET student_idle_timeout_minutes = ? WHERE id = 'singleton'")
                     ->execute([max(1, (int)$body['student_idle_timeout_minutes'])]);
