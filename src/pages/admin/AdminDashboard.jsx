@@ -683,6 +683,10 @@ export default function AdminDashboard({ currentUser, onLogout }) {
   // Modals
   const [showExamModal, setShowExamModal] = useState(false);
   const [showOAuthGuideModal, setShowOAuthGuideModal] = useState(false);
+  const [showCloudflareGuideModal, setShowCloudflareGuideModal] = useState(false);
+  const [showFraudDefenseGuideModal, setShowFraudDefenseGuideModal] = useState(false);
+  const [isSessionIdleCardOpen, setIsSessionIdleCardOpen] = useState(false);
+  const [isDeviceLockCardOpen, setIsDeviceLockCardOpen] = useState(false);
   const [testingFraudVerifyFile, setTestingFraudVerifyFile] = useState(false);
   const [editingExam, setEditingExam] = useState(null);
   const [examDuration, setExamDuration] = useState(90);
@@ -2781,15 +2785,11 @@ export default function AdminDashboard({ currentUser, onLogout }) {
     const verifyContent = institution.recaptcha_verify_content?.trim();
 
     if (!projectId) {
-      showNotification('Harap isi Google Cloud Project ID untuk Fraud Defense terlebih dahulu.', 'error');
+      showNotification('Harap isi Google Cloud Project ID untuk Fraud Defense terlebih dahulu (contoh: examguard-517411).', 'error');
       return;
     }
     if (!siteKey || siteKey.length < 25) {
-      showNotification('Harap isi Fraud Defense Site Key yang valid dari Google Cloud Console.', 'error');
-      return;
-    }
-    if (!verifyFile || !verifyContent) {
-      showNotification('Wajib menyertakan File Kode Khusus Verifikasi Domain (.html / .txt) sebelum mengaktifkan Fraud Defense.', 'error');
+      showNotification('Harap isi Fraud Defense Site Key (ID Key) yang valid dari Google Cloud Console.', 'error');
       return;
     }
 
@@ -2840,7 +2840,7 @@ export default function AdminDashboard({ currentUser, onLogout }) {
       storageService.updateInstitution(updated);
       dbService.updateInstitution(updated).catch(() => {});
       refreshData();
-      showNotification(`✓ Google Cloud Fraud Defense BERHASIL terhubung (${elapsed} ms) & file verifikasi /${verifyFile} siap! Status AKTIF (ON).`, 'success');
+      showNotification(`✓ Google Cloud Fraud Defense BERHASIL terhubung (${elapsed} ms)! Proteksi anti-bot otomatis AKTIF (ON).`, 'success');
     } catch (err) {
       showNotification(`Uji koneksi Fraud Defense gagal: ${err.message || 'Periksa Project ID, Site Key, atau akses internet.'}`, 'error');
     } finally {
@@ -5490,8 +5490,8 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                 {activeTab === 'grades' && 'Rekapitulasi nilai peserta dan sinkronisasi respon Google Formulir.'}
                 {activeTab === 'users' && 'Tambah, hapus, edit peserta, reset password/SSO, cetak kartu, verifikasi, dan aktivasi akun.'}
                 {activeTab === 'account' && 'Kelola akun Super Admin, proktor ujian, mode aplikasi, dan diagnostik sistem.'}
-                {activeTab === 'institution' && 'Kelola logo resmi, identitas sekolah, dan lokasi geografis sekolah.'}
-                {activeTab === 'settings' && 'Kelola kunci perangkat, sesi idle, default token selesai, offline/online, Google, izin browser, panduan, dan database baca-saja.'}
+                {activeTab === 'institution' && 'Kelola logo resmi dan identitas sekolah.'}
+                {activeTab === 'settings' && 'Kelola sesi idle, kunci perangkat, lokasi GPS, Cloudflared, Google, izin browser, panduan subdomain cPanel, dan database baca-saja.'}
                 {activeTab === 'backup' && 'Cadangkan dan Pulihkan data sistem.'}
                 {activeTab === 'about' && `ExamGuard ${APP_VERSION} (${APP_RELEASE_NAME}) • Tim Pengembang JawaDev.`}
               </p>
@@ -11778,20 +11778,44 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                 {/* === BAGIAN PENGATURAN: SESI IDLE, DEFAULT TOKEN SELESAI, KUNCI PERANGKAT & TUNNEL === */}
                 {activeTab === 'settings' && (
                   <>
-                {/* FITUR 2a: PENGATURAN DURASI SESI IDLE & DEFAULT TOKEN SELESAI */}
+                {/* FITUR 2a: PENGATURAN DURASI SESI IDLE & DEFAULT TOKEN SELESAI (ACCORDION SERAGAM) */}
                 <div className="bg-white border border-zinc-200/80 rounded-2xl p-6 shadow-2xs space-y-5">
-                  <div className="flex items-center gap-3 pb-3 border-b border-zinc-100">
-                    <div className="w-10 h-10 rounded-xl bg-blue-50 border border-blue-200/80 text-blue-700 flex items-center justify-center shrink-0">
-                      <Clock className="w-5 h-5" />
+                  <div className={`flex flex-col sm:flex-row sm:items-center justify-between gap-4 transition-all ${isSessionIdleCardOpen ? 'pb-4 border-b border-zinc-100' : ''}`}>
+                    <div
+                      onClick={() => setIsSessionIdleCardOpen((prev) => !prev)}
+                      className="flex items-center gap-3.5 cursor-pointer select-none group"
+                      title={isSessionIdleCardOpen ? 'Ciutkan pengaturan sesi & idle timeout' : 'Buka pengaturan sesi & idle timeout'}
+                    >
+                      <div className="w-11 h-11 rounded-2xl bg-blue-50 border border-blue-200/80 text-blue-700 flex items-center justify-center shrink-0">
+                        <Clock className="w-5 h-5" />
+                      </div>
+                      <div>
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <h3 className="text-sm font-bold text-zinc-900 group-hover:text-blue-600 transition-colors">
+                            Pengaturan Sesi, Idle Timeout &amp; Default Token Selesai
+                          </h3>
+                          <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-blue-50 text-blue-700 border border-blue-200 font-mono">
+                            Admin {institution.idle_timeout_minutes ?? 30}m • Siswa {institution.student_idle_timeout_minutes ?? 15}m
+                          </span>
+                        </div>
+                        <p className="text-xs text-zinc-500 mt-0.5">
+                          Atur batas waktu tidak aktif otomatis untuk admin/proktor &amp; peserta, serta waktu bawaan munculnya token selesai.
+                        </p>
+                      </div>
                     </div>
-                    <div>
-                      <h3 className="text-sm font-bold text-zinc-900">Pengaturan Sesi, Idle Timeout &amp; Default Token Selesai</h3>
-                      <p className="text-xs text-zinc-500 mt-0.5">
-                        Atur batas waktu tidak aktif otomatis untuk admin/proktor &amp; peserta, serta waktu bawaan munculnya token selesai.
-                      </p>
-                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => setIsSessionIdleCardOpen((prev) => !prev)}
+                      className="p-2 rounded-xl border border-zinc-200 bg-white hover:bg-zinc-100 active:bg-zinc-200 text-zinc-600 hover:text-zinc-900 shadow-2xs transition-all cursor-pointer flex items-center justify-center self-start sm:self-auto"
+                      aria-label={isSessionIdleCardOpen ? 'Tutup Pengaturan Sesi & Idle' : 'Buka Pengaturan Sesi & Idle'}
+                    >
+                      {isSessionIdleCardOpen ? <ChevronUp className="w-4 h-4 text-zinc-600" /> : <ChevronDown className="w-4 h-4 text-zinc-600" />}
+                    </button>
                   </div>
 
+                  {isSessionIdleCardOpen && (
+                  <div className="space-y-5 animate-in fade-in slide-in-from-top-2 duration-200">
                   <div className="grid grid-cols-1 md:grid-cols-3 gap-5">
                     {/* Idle Timeout Admin / Proktor */}
                     <div>
@@ -11893,12 +11917,18 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                       <span>Simpan Pengaturan Sesi &amp; Token</span>
                     </button>
                   </div>
+                  </div>
+                  )}
                 </div>
 
-                {/* FITUR 2b: KEBIJAKAN KEAMANAN KUNCI PERANGKAT UJIAN (DEVICE LOCK BINDING) */}
+                {/* FITUR 2b: KEBIJAKAN KEAMANAN KUNCI PERANGKAT UJIAN (ACCORDION SERAGAM) */}
                 <div className="bg-white border border-zinc-200/80 rounded-2xl p-6 shadow-2xs space-y-4">
-                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-zinc-100">
-                    <div className="flex items-center gap-3.5">
+                  <div className={`flex flex-col sm:flex-row sm:items-center justify-between gap-3 transition-all ${isDeviceLockCardOpen ? 'pb-4 border-b border-zinc-100' : ''}`}>
+                    <div
+                      onClick={() => setIsDeviceLockCardOpen((prev) => !prev)}
+                      className="flex items-center gap-3.5 cursor-pointer select-none group"
+                      title={isDeviceLockCardOpen ? 'Ciutkan kebijakan kunci perangkat' : 'Buka kebijakan kunci perangkat'}
+                    >
                       <div className={`w-11 h-11 rounded-2xl flex items-center justify-center transition-all ${institution.lock_device_enabled !== false
                           ? 'bg-emerald-50/80 border border-emerald-200/90 shadow-2xs ring-4 ring-emerald-50/60 text-emerald-700'
                           : 'bg-amber-50/80 border border-amber-200/90 shadow-2xs ring-4 ring-amber-50/60 text-amber-700'
@@ -11906,7 +11936,7 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                         <Smartphone className="w-5 h-5" />
                       </div>
                       <div>
-                        <h3 className="text-sm font-bold text-zinc-900">
+                        <h3 className="text-sm font-bold text-zinc-900 group-hover:text-emerald-600 transition-colors">
                           Kebijakan Kunci Perangkat Peserta (Device Lock)
                         </h3>
                         <p className="text-[11px] text-zinc-500">
@@ -11915,14 +11945,26 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                       </div>
                     </div>
 
-                    <span className={`text-[10px] font-bold px-2.5 py-1 rounded-full border self-start sm:self-auto ${institution.lock_device_enabled !== false
-                        ? 'bg-emerald-50 text-emerald-700 border-emerald-300'
-                        : 'bg-amber-50 text-amber-700 border-amber-300'
-                      }`}>
-                      {institution.lock_device_enabled !== false ? '🔒 KUNCI 1 PERANGKAT AKTIF' : '🔓 BEBAS GANTI PERANGKAT'}
-                    </span>
+                    <div className="flex items-center gap-2.5 self-start sm:self-auto">
+                      <span className={`text-[10px] font-bold px-2.5 py-1 rounded-full border ${institution.lock_device_enabled !== false
+                          ? 'bg-emerald-50 text-emerald-700 border-emerald-300'
+                          : 'bg-amber-50 text-amber-700 border-amber-300'
+                        }`}>
+                        {institution.lock_device_enabled !== false ? '🔒 KUNCI 1 PERANGKAT AKTIF' : '🔓 BEBAS GANTI PERANGKAT'}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setIsDeviceLockCardOpen((prev) => !prev)}
+                        className="p-2 rounded-xl border border-zinc-200 bg-white hover:bg-zinc-100 active:bg-zinc-200 text-zinc-600 hover:text-zinc-900 shadow-2xs transition-all cursor-pointer flex items-center justify-center"
+                        aria-label={isDeviceLockCardOpen ? 'Tutup Kebijakan Kunci Perangkat' : 'Buka Kebijakan Kunci Perangkat'}
+                      >
+                        {isDeviceLockCardOpen ? <ChevronUp className="w-4 h-4 text-zinc-600" /> : <ChevronDown className="w-4 h-4 text-zinc-600" />}
+                      </button>
+                    </div>
                   </div>
 
+                  {isDeviceLockCardOpen && (
+                  <div className="space-y-4 animate-in fade-in slide-in-from-top-2 duration-200">
                   <div className="space-y-3">
                     <p className="text-xs text-zinc-600 leading-relaxed">
                       Sistem ExamGuard mencatat kode identitas unik peramban/perangkat (ID Perangkat) saat peserta pertama kali masuk ke aplikasi ujian. Pilih kebijakan pengawasan perangkat yang berlaku di sekolah Anda:
@@ -11990,6 +12032,8 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                       <span>Simpan Kebijakan Kunci Perangkat</span>
                     </button>
                   </div>
+                  </div>
+                  )}
                 </div>
 
                 {/* FITUR 2c: MODE OFFLINE & ONLINE (AKSES SERVER & CLOUDFLARE TUNNEL) */}
@@ -12234,9 +12278,18 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                               <div className="bg-zinc-50 border border-zinc-200/90 rounded-2xl p-5 space-y-5">
                                 <div className="p-4 bg-white border border-zinc-200/90 rounded-xl space-y-4 shadow-2xs">
                                   <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-2.5 border-b border-zinc-100">
-                                    <div className="flex items-center gap-2">
+                                    <div className="flex items-center gap-2 flex-wrap">
                                       <Globe className="w-4 h-4 text-orange-500" />
                                       <h5 className="text-xs font-bold text-zinc-900">Deploy Online HTTPS via Cloudflare Tunnel (cloudflared)</h5>
+                                      <button
+                                        type="button"
+                                        onClick={() => setShowCloudflareGuideModal(true)}
+                                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-orange-50 hover:bg-orange-100 text-orange-700 border border-orange-200 text-[10px] font-semibold cursor-pointer transition-colors"
+                                        title="Panduan lengkap Cloudflared Tanpa Akun & Zero Trust"
+                                      >
+                                        <Info className="w-3 h-3" />
+                                        <span>Panduan Cloudflared</span>
+                                      </button>
                                     </div>
                                     <a
                                       href="https://github.com/cloudflare/cloudflared/releases/latest"
@@ -12472,12 +12525,8 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                     </div>
                   );
                 })()}
-                  </>
-                )}
 
-                {/* === BAGIAN INSTANSI: LOKASI SEKOLAH (GPS) === */}
-                {activeTab === 'institution' && (
-                /* FITUR 3: PENGATURAN GPS SEKOLAH (DENGAN SAKELAR ON/OFF CEK LOKASI) */
+                {/* FITUR 3: PENGATURAN LOKASI SEKOLAH (GPS) — DIPINDAHKAN KE PENGATURAN */}
                 <div className={`bg-white border rounded-2xl p-6 shadow-2xs transition-all ${institution.gps_enabled ? 'border-emerald-200/90 ring-1 ring-emerald-100' : 'border-zinc-200/80'
                   }`}>
                   <div className={`flex flex-col sm:flex-row sm:items-center justify-between gap-4 transition-all ${isGpsCardOpen ? 'pb-4 border-b border-zinc-100' : ''}`}>
@@ -12797,11 +12846,7 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                     </div>
                   )}
                 </div>
-                )}
 
-                {/* === BAGIAN PENGATURAN: GOOGLE, IZIN BROWSER, PANDUAN & PENJELAJAH DATABASE === */}
-                {activeTab === 'settings' && (
-                  <>
                 {/* FITUR 4: PENGATURAN GOOGLE (ACCORDION UTAMA & SUBACCORDION) */}
                 <div
                   className={`bg-white border rounded-2xl p-6 shadow-2xs transition-all ${
@@ -13254,6 +13299,18 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                                 <h4 className="text-xs font-bold text-zinc-900 group-hover:text-emerald-600 transition-colors">
                                   Google Cloud Fraud Defense (reCAPTCHA Enterprise)
                                 </h4>
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setShowFraudDefenseGuideModal(true);
+                                  }}
+                                  className="inline-flex items-center justify-center w-5 h-5 rounded-full bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 transition-colors cursor-pointer"
+                                  title="Panduan membuat Project ID, Site Key & API Key Fraud Defense (tanpa edit kode)"
+                                  aria-label="Panduan konfigurasi Google Cloud Fraud Defense"
+                                >
+                                  <Info className="w-3 h-3" />
+                                </button>
                                 {institution.recaptcha_enabled && institution.recaptcha_site_key ? (
                                   <span className="px-1.5 py-0.2 rounded text-[9px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">
                                     FRAUD DEFENSE ON
@@ -13329,7 +13386,7 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                                   <span className="w-5 h-5 rounded-full bg-indigo-100 text-indigo-800 text-[11px] font-bold flex items-center justify-center shrink-0">1</span>
                                   <div>
                                     <h5 className="text-xs font-bold text-zinc-900">
-                                      File Kode Khusus Verifikasi Domain / Website <span className="text-rose-500">*</span>
+                                      File Kode Khusus Verifikasi Domain / Website <span className="text-zinc-400 font-normal">(Opsional)</span>
                                     </h5>
                                     <p className="text-[11px] text-zinc-500">
                                       Unggah file <code className="font-mono">.html</code> atau <code className="font-mono">.txt</code> yang diberikan Google Cloud Console agar domain dapat diverifikasi otomatis di root website.
@@ -13484,7 +13541,7 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                             <div className="mt-5 pt-4 border-t border-zinc-100 flex flex-wrap items-center justify-between gap-3">
                               <div className="flex items-center gap-2 text-xs text-zinc-500">
                                 <Info className="w-4 h-4 text-emerald-600 shrink-0" />
-                                <span>Wajib upload file verifikasi domain + Project ID + Site Key sebelum aktivasi.</span>
+                                <span>100% via Dashboard (tanpa edit kode): isi Project ID &amp; Site Key, lalu klik <strong>Test Koneksi &amp; Aktifkan</strong>.</span>
                               </div>
                               <div className="flex items-center gap-2.5">
                                 <button
@@ -14174,23 +14231,23 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                   )}
                 </div>
 
-                {/* FITUR 6: PANDUAN & STATUS DEPLOYMENT KE HOSTING CPANEL (KHUSUS SUPER ADMIN) */}
+                {/* FITUR 6: PANDUAN PASANG DI SUBDOMAIN WEB SEKOLAH (CPANEL HOSTING) */}
                 <div className="bg-white border border-zinc-200/80 rounded-2xl p-6 shadow-2xs space-y-5">
                   <div className={`flex flex-col sm:flex-row sm:items-center justify-between gap-4 transition-all ${isGuideCardOpen ? 'pb-4 border-b border-zinc-100' : ''}`}>
                     <div
                       onClick={() => setIsGuideCardOpen(prev => !prev)}
                       className="flex items-center gap-3.5 cursor-pointer select-none group"
-                      title={isGuideCardOpen ? 'Klik untuk menciutkan panduan' : 'Klik untuk membuka panduan cPanel'}
+                      title={isGuideCardOpen ? 'Klik untuk menciutkan panduan' : 'Klik untuk membuka panduan pasang di subdomain cPanel'}
                     >
                       <div className="p-2 rounded-xl bg-blue-50 text-blue-700">
                         <Server className="w-5 h-5" />
                       </div>
                       <div>
                         <h3 className="text-sm font-semibold text-zinc-900 group-hover:text-blue-600 transition-colors">
-                          Panduan Pemasangan ke cPanel (Dual-Backend: Shared Hosting & Node.js)
+                          Panduan Pasang di Subdomain Web Sekolah (cPanel Hosting)
                         </h3>
                         <p className="text-xs text-zinc-500">
-                          Khusus Super Admin &bull; Dukungan PHP 8.x PDO SQLite, cPanel Node.js App, Subdomain & SSL HTTPS
+                          Langkah lengkap memasang ExamGuard {APP_VERSION} di subdomain sekolah (mis. ujian.sekolah.sch.id) beserta SSL HTTPS
                         </p>
                       </div>
                     </div>
@@ -14199,8 +14256,8 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                       type="button"
                       onClick={() => setIsGuideCardOpen(prev => !prev)}
                       className="p-2 rounded-xl border border-zinc-200 bg-white hover:bg-zinc-100 active:bg-zinc-200 text-zinc-600 hover:text-zinc-900 shadow-2xs transition-all cursor-pointer flex items-center justify-center self-start sm:self-auto"
-                      title={isGuideCardOpen ? 'Tutup Panduan Deployment cPanel' : 'Buka Panduan Deployment cPanel (Siap Deploy .zip)'}
-                      aria-label={isGuideCardOpen ? 'Tutup Panduan Deployment cPanel' : 'Buka Panduan Deployment cPanel'}
+                      title={isGuideCardOpen ? 'Tutup Panduan Subdomain cPanel' : 'Buka Panduan Subdomain cPanel'}
+                      aria-label={isGuideCardOpen ? 'Tutup Panduan Subdomain cPanel' : 'Buka Panduan Subdomain cPanel'}
                     >
                       {isGuideCardOpen ? <ChevronUp className="w-4 h-4 text-zinc-600" /> : <ChevronDown className="w-4 h-4 text-zinc-600" />}
                     </button>
@@ -14211,83 +14268,59 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                       <div className="p-4 rounded-xl bg-emerald-50 border border-emerald-200/80 text-emerald-800">
                         <p className="font-semibold text-xs mb-1 flex items-center gap-1.5">
                           <CheckCircle2 className="w-4 h-4 text-emerald-600" />
-                          ExamGuard v1.1 Siap 100% untuk Shared Hosting & Subdomain cPanel
+                          ExamGuard {APP_VERSION} Siap Pasang di Subdomain Website Sekolah (PHP PDO SQLite &amp; Node.js)
                         </p>
                         <p className="text-[11px] leading-relaxed text-emerald-700">
-                          Sistem telah dilengkapi berkas paket <code className="font-mono bg-emerald-100/80 px-1 rounded font-semibold">ExamGuard-v1.0.zip</code> yang memuat jembatan <strong>PHP PDO SQLite REST API</strong> (<code className="font-mono">api/index.php</code>) dan proteksi <strong>.htaccess Enterprise</strong> (mencegah akses unduh database, auto-redirect HTTPS, dan SPA routing anti-error 404).
+                          Jika sekolah sudah memiliki website utama (mis. <code className="font-mono bg-emerald-100/80 px-1 rounded">sekolah.sch.id</code>), pasang ExamGuard di subdomain khusus seperti <code className="font-mono bg-emerald-100/80 px-1 rounded font-semibold">ujian.sekolah.sch.id</code> agar terpisah aman dari web utama dan langsung mendapat HTTPS permanen.
                         </p>
                       </div>
 
                       <div className="space-y-4 text-xs text-zinc-700">
-                        {/* Step 1 */}
                         <div className="flex gap-3">
-                          <span className="w-6 h-6 rounded-full bg-zinc-900 text-white flex items-center justify-center font-bold text-xs shrink-0 mt-0.5">
-                            1
-                          </span>
+                          <span className="w-6 h-6 rounded-full bg-zinc-900 text-white flex items-center justify-center font-bold text-xs shrink-0 mt-0.5">1</span>
                           <div>
-                            <h4 className="font-semibold text-zinc-900">Ambil Berkas Arsip Rilis Siap Pakai</h4>
-                            <p className="text-zinc-600 text-[11px] mt-0.5">
-                              Berkas paket rilis siap pakai telah disediakan di root direktori proyek: <code className="font-mono font-semibold text-blue-700 bg-blue-50 px-1.5 py-0.5 rounded border border-blue-200">ExamGuard-v1.0.zip</code>. Jika Anda melakukan perubahan kode sumber baru, cukup jalankan <code className="font-mono bg-zinc-100 px-1 py-0.5 rounded">npm run build</code> lalu kompres seluruh isi folder <code className="font-mono">dist/</code>.
-                            </p>
-                          </div>
-                        </div>
-
-                        {/* Step 2 */}
-                        <div className="flex gap-3">
-                          <span className="w-6 h-6 rounded-full bg-zinc-900 text-white flex items-center justify-center font-bold text-xs shrink-0 mt-0.5">
-                            2
-                          </span>
-                          <div>
-                            <h4 className="font-semibold text-zinc-900">PILIHAN METODE A: Shared Hosting cPanel Biasa (Rekomendasi Paling Praktis)</h4>
+                            <h4 className="font-semibold text-zinc-900">Buat Subdomain di cPanel Hosting Sekolah</h4>
                             <div className="text-zinc-600 text-[11px] mt-1 space-y-1">
-                              <div>&bull; Buka cPanel hosting sekolah Anda &rarr; Pilih menu <strong>File Manager</strong>.</div>
-                              <div>&bull; Masuk ke direktori target: <code className="font-mono bg-zinc-100 px-1 py-0.5 rounded">public_html</code> (untuk domain utama) atau folder subdomain (contoh: <code className="font-mono bg-zinc-100 px-1 py-0.5 rounded">public_html/ujian</code> untuk <code className="font-mono">ujian.sekolah.sch.id</code>).</div>
-                              <div>&bull; Klik <strong>Upload</strong> lalu unggah berkas <code className="font-mono font-semibold">ExamGuard-v1.0.zip</code>.</div>
-                              <div>&bull; Klik kanan berkas ZIP tersebut di cPanel &rarr; pilih <strong>Extract</strong> (Ekstrak di folder yang sama).</div>
-                              <div>&bull; Unggah berkas database <code className="font-mono">examguard.db</code> ke folder yang sama (opsional, jika tidak diunggah sistem otomatis membuat database baru saat diakses).</div>
+                              <div>&bull; Login ke <strong>cPanel</strong> hosting sekolah &rarr; buka menu <strong>Domains</strong> (atau <strong>Subdomains</strong> pada cPanel lama).</div>
+                              <div>&bull; Klik <strong>Create A New Domain</strong> &rarr; ketik subdomain: <code className="font-mono bg-zinc-100 px-1.5 py-0.5 rounded font-semibold">ujian.sekolah.sch.id</code>.</div>
+                              <div>&bull; <strong>Hilangkan centang</strong> <em>&quot;Share document root&quot;</em> agar folder tersimpan terpisah (misal: <code className="font-mono bg-zinc-100 px-1 py-0.5 rounded">/public_html/ujian.sekolah.sch.id</code>), lalu klik <strong>Submit</strong>.</div>
                             </div>
                           </div>
                         </div>
 
-                        {/* Step 3 */}
                         <div className="flex gap-3">
-                          <span className="w-6 h-6 rounded-full bg-zinc-900 text-white flex items-center justify-center font-bold text-xs shrink-0 mt-0.5">
-                            3
-                          </span>
+                          <span className="w-6 h-6 rounded-full bg-zinc-900 text-white flex items-center justify-center font-bold text-xs shrink-0 mt-0.5">2</span>
                           <div>
-                            <h4 className="font-semibold text-zinc-900">PILIHAN METODE B: cPanel "Setup Node.js App" (CloudLinux / VPS)</h4>
+                            <h4 className="font-semibold text-zinc-900">Siapkan Build &amp; Unggah ke Folder Subdomain (Metode Shared Hosting PHP)</h4>
                             <div className="text-zinc-600 text-[11px] mt-1 space-y-1">
-                              <div>&bull; Unggah seluruh folder proyek ke server cPanel (misal: di direktori <code className="font-mono">/home/user/examguard-app</code>).</div>
-                              <div>&bull; Masuk ke cPanel &rarr; menu <strong>Setup Node.js App</strong> &rarr; klik <strong>Create Application</strong>.</div>
-                              <div>&bull; Pilih versi Node.js (20.x atau 22.x), Mode: <strong>Production</strong>, Application Root: <code className="font-mono">examguard-app</code>, Startup File: <code className="font-mono">app.js</code>.</div>
-                              <div>&bull; Klik tombol <strong>Run NPM Install</strong> kemudian klik <strong>Restart Application</strong>.</div>
+                              <div>&bull; Di komputer lokal, jalankan <code className="font-mono bg-zinc-100 px-1 py-0.5 rounded">npm run build</code> lalu kompres seluruh isi folder <code className="font-mono">dist/</code> (pastikan di dalamnya terdapat <code className="font-mono">index.html</code>, <code className="font-mono">assets/</code>, <code className="font-mono">api/index.php</code>, dan <code className="font-mono">.htaccess</code>).</div>
+                              <div>&bull; Di cPanel &rarr; <strong>File Manager</strong> &rarr; masuk ke folder subdomain (<code className="font-mono">ujian.sekolah.sch.id</code>) &rarr; klik <strong>Upload</strong> &rarr; klik kanan file ZIP &rarr; <strong>Extract</strong>.</div>
+                              <div>&bull; Pastikan ekstensi PHP <strong>pdo_sqlite</strong> dan <strong>curl</strong> aktif pada menu <strong>Select PHP Version</strong> (PHP 8.1+).</div>
                             </div>
                           </div>
                         </div>
 
-                        {/* Step 4 */}
                         <div className="flex gap-3">
-                          <span className="w-6 h-6 rounded-full bg-zinc-900 text-white flex items-center justify-center font-bold text-xs shrink-0 mt-0.5">
-                            4
-                          </span>
+                          <span className="w-6 h-6 rounded-full bg-zinc-900 text-white flex items-center justify-center font-bold text-xs shrink-0 mt-0.5">3</span>
                           <div>
-                            <h4 className="font-semibold text-zinc-900">Pastikan File Tersembunyi (.htaccess) Terbaca & Aktif</h4>
-                            <p className="text-zinc-600 text-[11px] mt-0.5">
-                              Di pojok kanan atas File Manager cPanel, klik menu <strong>Settings</strong> &rarr; Centang opsi <strong>"Show Hidden Files (dotfiles)"</strong> &rarr; Simpan. Pastikan berkas <code className="font-mono font-medium">.htaccess</code> terlihat dan berada di direktori aplikasi. Berkas ini bertugas memblokir akses langsung ke file database <code className="font-mono">.db</code> dan mengarahkan routing SPA.
-                            </p>
+                            <h4 className="font-semibold text-zinc-900">Alternatif VPS / CloudLinux: Setup Node.js App (Disarankan untuk 500–1.000 Peserta)</h4>
+                            <div className="text-zinc-600 text-[11px] mt-1 space-y-1">
+                              <div>&bull; Unggah seluruh proyek ke folder (mis. <code className="font-mono">/home/user/examguard-app</code>).</div>
+                              <div>&bull; Buka <strong>Setup Node.js App</strong> &rarr; <strong>Create Application</strong> &rarr; pilih Node.js 22.x, Domain: <code className="font-mono">ujian.sekolah.sch.id</code>, Startup File: <code className="font-mono">server/production.cjs</code>.</div>
+                              <div>&bull; Klik <strong>Run NPM Install</strong> lalu <strong>Restart</strong>. WebSocket <code className="font-mono">/ws</code> berjalan di domain &amp; port yang sama.</div>
+                            </div>
                           </div>
                         </div>
 
-                        {/* Step 5 */}
                         <div className="flex gap-3">
-                          <span className="w-6 h-6 rounded-full bg-rose-600 text-white flex items-center justify-center font-bold text-xs shrink-0 mt-0.5">
-                            5
-                          </span>
+                          <span className="w-6 h-6 rounded-full bg-rose-600 text-white flex items-center justify-center font-bold text-xs shrink-0 mt-0.5">4</span>
                           <div>
-                            <h4 className="font-semibold text-zinc-900">Wajibkan Sertifikat SSL (HTTPS) — Mutlak untuk GPS & Fullscreen</h4>
-                            <p className="text-zinc-600 text-[11px] mt-0.5">
-                              Peramban modern (Google Chrome, Edge, Safari) secara ketat memblokir izin GPS Geolocation, Kamera pengawas, dan Layar Penuh (Fullscreen) jika website diakses melalui protokol tidak aman (HTTP). Buka menu <strong>SSL/TLS Status</strong> di cPanel &rarr; centang domain/subdomain ujian &rarr; klik <strong>Run AutoSSL</strong> hingga terbit sertifikat SSL gratis (Let's Encrypt).
-                            </p>
+                            <h4 className="font-semibold text-zinc-900">Aktifkan SSL HTTPS (AutoSSL) &amp; Daftarkan ke Google Cloud Console</h4>
+                            <div className="text-zinc-600 text-[11px] mt-1 space-y-1">
+                              <div>&bull; Di cPanel &rarr; <strong>SSL/TLS Status</strong> &rarr; centang <code className="font-mono">ujian.sekolah.sch.id</code> &rarr; klik <strong>Run AutoSSL</strong> hingga status hijau (HTTPS aktif).</div>
+                              <div>&bull; Cek di <strong>File Manager &gt; Settings &gt; Show Hidden Files</strong> bahwa <code className="font-mono">.htaccess</code> ada (memblokir akses unduh file <code className="font-mono">.db</code>).</div>
+                              <div>&bull; Daftarkan <code className="font-mono">https://ujian.sekolah.sch.id</code> (tanpa <code className="font-mono">/</code>) ke <strong>Google OAuth 2.0</strong> &amp; <strong>Fraud Defense</strong>.</div>
+                            </div>
                           </div>
                         </div>
                       </div>
@@ -14346,6 +14379,131 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                         <button
                           type="button"
                           onClick={() => setShowOAuthGuideModal(false)}
+                          className="px-4 py-2 bg-zinc-900 hover:bg-zinc-800 text-white rounded-xl text-xs font-semibold cursor-pointer"
+                        >
+                          Mengerti &amp; Tutup
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {/* MODAL PANDUAN CLOUDFLARED (TANPA AKUN & ZERO TRUST) */}
+                {showCloudflareGuideModal && (
+                  <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4 animate-in fade-in duration-150">
+                    <div className="bg-white rounded-2xl max-w-2xl w-full max-h-[88vh] flex flex-col shadow-2xl border border-zinc-200 overflow-hidden animate-in zoom-in-95 duration-150">
+                      <div className="px-5 py-4 bg-orange-50/70 border-b border-orange-200 flex items-center justify-between gap-3 shrink-0">
+                        <div className="flex items-center gap-2.5">
+                          <div className="w-9 h-9 rounded-xl bg-orange-100 text-orange-700 flex items-center justify-center shrink-0">
+                            <Globe className="w-5 h-5" />
+                          </div>
+                          <div>
+                            <h3 className="text-sm font-bold text-zinc-900">Panduan Cloudflared (Tanpa Akun &amp; Zero Trust)</h3>
+                            <p className="text-[11px] text-zinc-600">Cara online HTTPS cepat dari PC/laptop sekolah menggunakan Cloudflare Tunnel</p>
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setShowCloudflareGuideModal(false)}
+                          className="p-1.5 rounded-lg text-zinc-400 hover:text-zinc-700 hover:bg-orange-100 cursor-pointer"
+                        >
+                          <X className="w-4 h-4" />
+                        </button>
+                      </div>
+
+                      <div className="p-5 overflow-y-auto space-y-4 text-xs text-zinc-700 leading-relaxed">
+                        <div className="p-3.5 rounded-xl bg-zinc-50 border border-zinc-200 space-y-1.5">
+                          <h4 className="font-bold text-zinc-900">Persiapan (Sekali Saja)</h4>
+                          <ol className="list-decimal pl-5 space-y-1">
+                            <li>Unduh <strong>cloudflared-windows-amd64.exe</strong> dari GitHub resmi Cloudflare (atau install via PowerShell: <code className="font-mono bg-white px-1.5 py-0.5 rounded border">winget install Cloudflare.cloudflared</code>).</li>
+                            <li>Jalankan server ExamGuard lokal terlebih dahulu (<code className="font-mono bg-white px-1.5 py-0.5 rounded border">node --experimental-sqlite server/production.cjs</code>) hingga aktif di port <code className="font-mono">5173</code>.</li>
+                          </ol>
+                        </div>
+
+                        <div className="p-3.5 rounded-xl bg-orange-50/60 border border-orange-200 space-y-1.5">
+                          <h4 className="font-bold text-orange-950">Mode 1: Quick Tunnel (Tanpa Akun Cloudflare)</h4>
+                          <ol className="list-decimal pl-5 space-y-1 text-orange-950/90">
+                            <li>Buka PowerShell / CMD baru, jalankan: <code className="font-mono bg-white px-1.5 py-0.5 rounded border border-orange-200">cloudflared tunnel --url http://localhost:5173</code></li>
+                            <li>Tunggu beberapa detik hingga muncul tautan HTTPS acak seperti <code className="font-mono bg-white px-1 rounded">https://nama-acak.trycloudflare.com</code>.</li>
+                            <li>Salin tautan tersebut (<strong>tanpa `/` di akhir</strong>), tempel di kolom <strong>Tautkan URL Aktif Cloudflared</strong> lalu klik <strong>Terapkan URL</strong>.</li>
+                            <li><em>Catatan:</em> URL berubah tiap kali terminal ditutup; untuk Google OAuth 2.0, daftarkan URL baru ke Authorized JavaScript origins.</li>
+                          </ol>
+                        </div>
+
+                        <div className="p-3.5 rounded-xl bg-blue-50/60 border border-blue-200 space-y-1.5">
+                          <h4 className="font-bold text-blue-950">Mode 2: Named Tunnel — Cloudflare Zero Trust (Domain Permanen)</h4>
+                          <ol className="list-decimal pl-5 space-y-1 text-blue-950/90">
+                            <li>Daftar/login gratis di <a href="https://one.dash.cloudflare.com/" target="_blank" rel="noopener noreferrer" className="text-blue-700 underline font-medium">one.dash.cloudflare.com</a> dan pastikan domain sekolah sudah terhubung ke DNS Cloudflare.</li>
+                            <li>Buka menu <strong>Networks &gt; Tunnels &gt; Create a tunnel &gt; Cloudflared</strong>, beri nama (mis. <code className="font-mono">ExamGuard</code>).</li>
+                            <li>Salin <strong>Tunnel Token</strong> (string panjang berawalan <code className="font-mono">eyJ...</code>), tempel ke form <strong>Mode 2 (Named Tunnel)</strong> di ExamGuard.</li>
+                            <li>Di tab <strong>Public Hostname</strong> Cloudflare, tambahkan subdomain (mis. <code className="font-mono">ujian.sekolah.sch.id</code>) diarahkan ke Service Type <strong>HTTP</strong> URL <code className="font-mono">localhost:5173</code>.</li>
+                            <li>Jalankan perintah <code className="font-mono bg-white px-1.5 py-0.5 rounded border border-blue-200">cloudflared tunnel run --token &lt;TOKEN&gt;</code> di server. URL HTTPS akan permanen selamanya.</li>
+                          </ol>
+                        </div>
+                      </div>
+
+                      <div className="px-5 py-3.5 bg-zinc-50 border-t border-zinc-200 flex justify-end shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => setShowCloudflareGuideModal(false)}
+                          className="px-4 py-2 bg-zinc-900 hover:bg-zinc-800 text-white rounded-xl text-xs font-semibold cursor-pointer"
+                        >
+                          Mengerti &amp; Tutup
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {/* MODAL PANDUAN GOOGLE CLOUD FRAUD DEFENSE (100% VIA DASHBOARD TANPA EDIT KODE) */}
+                {showFraudDefenseGuideModal && (
+                  <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4 animate-in fade-in duration-150">
+                    <div className="bg-white rounded-2xl max-w-2xl w-full max-h-[88vh] flex flex-col shadow-2xl border border-zinc-200 overflow-hidden animate-in zoom-in-95 duration-150">
+                      <div className="px-5 py-4 bg-emerald-50/70 border-b border-emerald-200 flex items-center justify-between gap-3 shrink-0">
+                        <div className="flex items-center gap-2.5">
+                          <div className="w-9 h-9 rounded-xl bg-emerald-100 text-emerald-700 flex items-center justify-center shrink-0">
+                            <ShieldCheck className="w-5 h-5" />
+                          </div>
+                          <div>
+                            <h3 className="text-sm font-bold text-zinc-900">Panduan Google Cloud Fraud Defense (Tanpa Edit Kode)</h3>
+                            <p className="text-[11px] text-zinc-600">Seluruh konfigurasi dilakukan 100% dari Dashboard Admin ExamGuard</p>
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setShowFraudDefenseGuideModal(false)}
+                          className="p-1.5 rounded-lg text-zinc-400 hover:text-zinc-700 hover:bg-emerald-100 cursor-pointer"
+                        >
+                          <X className="w-4 h-4" />
+                        </button>
+                      </div>
+
+                      <div className="p-5 overflow-y-auto space-y-3 text-xs text-zinc-700 leading-relaxed">
+                        <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-900">
+                          <strong>Tidak perlu mengedit kode program!</strong> ExamGuard sudah memasang skrip <code className="font-mono">recaptcha/enterprise.js</code> dan pemanggilan <code className="font-mono">grecaptcha.enterprise.execute(..., &#123;action: &apos;LOGIN&apos;&#125;)</code> secara dinamis. Instansi lain cukup mengisi form ini di dashboard.
+                        </div>
+
+                        <ol className="list-decimal pl-5 space-y-2">
+                          <li>Di <strong>Google Cloud Console &gt; Security &gt; Fraud Defense (reCAPTCHA)</strong>, buat Key bertipe <strong>Website</strong> dan tambahkan domain HTTPS Anda (tanpa <code className="font-mono">https://</code>).</li>
+                          <li>Salin <strong>ID Key</strong> (mis. <code className="font-mono">6LccSEUu...</code>) lalu tempel ke kolom <strong>Fraud Defense Site Key</strong>.</li>
+                          <li>Salin <strong>Project ID</strong> Google Cloud Anda (terlihat di URL REST API <code className="font-mono">.../projects/&lt;PROJECT_ID&gt;/assessments</code>, mis. <code className="font-mono">examguard-517411</code>) lalu tempel ke kolom <strong>Google Cloud Project ID</strong>.</li>
+                          <li><strong>Cara membuat API Key (di Google Cloud Console):</strong>
+                            <ul className="list-disc pl-5 mt-1 space-y-1 text-zinc-600">
+                              <li>Buka menu <strong>APIs &amp; Services &gt; Enabled APIs &amp; services &gt; + ENABLE APIS</strong> &rarr; cari &amp; aktifkan <strong>reCAPTCHA Enterprise API</strong>.</li>
+                              <li>Buka menu <strong>APIs &amp; Services &gt; Credentials &gt; + Create credentials &gt; API key</strong>.</li>
+                              <li>Klik <strong>Edit API key</strong> &rarr; pada <strong>API restrictions</strong> pilih <em>Restrict key</em> &rarr; centang <strong>reCAPTCHA Enterprise API</strong> &rarr; <strong>Save</strong>.</li>
+                              <li>Salin API Key (<code className="font-mono">AIzaSy...</code>) dan tempel ke kolom <strong>API Key / Server Key</strong> di ExamGuard.</li>
+                            </ul>
+                          </li>
+                          <li><em>(Opsional)</em> Jika Google meminta verifikasi kepemilikan domain via file <code className="font-mono">.html</code>/<code className="font-mono">.txt</code>, cukup unggah file tersebut pada langkah 1 di atas (ExamGuard otomatis menyajikannya di root website).</li>
+                          <li>Klik <strong>Test Koneksi &amp; Aktifkan</strong> lalu <strong>Simpan Pengaturan Fraud Defense</strong>.</li>
+                        </ol>
+                      </div>
+
+                      <div className="px-5 py-3.5 bg-zinc-50 border-t border-zinc-200 flex justify-end shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => setShowFraudDefenseGuideModal(false)}
                           className="px-4 py-2 bg-zinc-900 hover:bg-zinc-800 text-white rounded-xl text-xs font-semibold cursor-pointer"
                         >
                           Mengerti &amp; Tutup

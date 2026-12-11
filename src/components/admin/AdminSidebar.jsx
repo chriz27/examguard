@@ -81,14 +81,14 @@ export default function AdminSidebar({
       id: 'institution',
       label: 'Instansi',
       icon: Building2,
-      description: 'Logo, identitas & lokasi sekolah',
+      description: 'Logo & identitas sekolah',
       superAdminOnly: true,
     },
     {
       id: 'settings',
       label: 'Pengaturan',
       icon: Sliders,
-      description: 'Perangkat, idle, token, Google, izin & DB',
+      description: 'Sesi, perangkat, GPS, tunnel, Google, izin & DB',
       superAdminOnly: true,
     },
     {
