@@ -6980,13 +6980,13 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                       } else if (attempt.status === 'RESET_BY_PROCTOR') {
                         status = 'belum';
                       } else if (attempt.status === 'IN_PROGRESS') {
-                        // Periksa sinyal heartbeat peserta di laman ujian
+                        // Periksa sinyal heartbeat peserta di laman ujian (ambang 50 detik sesuai heartbeat adaptif 18-22 detik Tahap 7)
                         const lastSignalTime = attempt.last_ping_at
                           ? new Date(attempt.last_ping_at).getTime()
                           : (attempt.updated_at ? new Date(attempt.updated_at).getTime() : 0);
                         const nowMs = currentLiveTime.getTime();
                         const elapsedSec = (nowMs - lastSignalTime) / 1000;
-                        if (lastSignalTime > 0 && elapsedSec <= 12) {
+                        if (lastSignalTime > 0 && elapsedSec <= 50) {
                           status = 'mengerjakan';
                         } else {
                           status = 'keluar';

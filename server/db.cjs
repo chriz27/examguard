@@ -146,10 +146,13 @@ const db = {
   },
 };
 
-// Aktifkan WAL mode untuk performa & keamanan konkurensi
+// Aktifkan WAL mode & busy_timeout untuk performa & konkurensi hingga 1.000 peserta (Tahap 7)
 db.exec('PRAGMA foreign_keys = ON;');
 db.exec('PRAGMA journal_mode = WAL;');
 db.exec('PRAGMA synchronous = NORMAL;');
+db.exec('PRAGMA busy_timeout = 5000;');
+db.exec('PRAGMA temp_store = MEMORY;');
+db.exec('PRAGMA cache_size = -16000;');
 
 // ─── Schema DDL ──────────────────────────────────────────────────────────────
 db.exec(`
@@ -2840,6 +2843,27 @@ const dbApi = {
     });
     tx();
     return this.getFullSystemData();
+  },
+
+  // ── Tahap 7: Endpoint Ringan Status Peserta (Hanya Data Milik Sendiri) ────
+  getStudentLightweightState(studentId) {
+    const cleanId = String(studentId || '').trim();
+    if (!cleanId) return { studentId: '', attempts: [], attendance: [], activeBroadcast: null, serverTime: Date.now() };
+    const attempts = db
+      .prepare('SELECT * FROM student_attempts WHERE student_id = ? ORDER BY updated_at DESC')
+      .all(cleanId)
+      .map(rowToAttempt);
+    const attendance = db
+      .prepare('SELECT * FROM exam_attendance WHERE student_id = ? ORDER BY updated_at DESC')
+      .all(cleanId)
+      .map(rowToAttendance);
+    return {
+      studentId: cleanId,
+      attempts,
+      attendance,
+      activeBroadcast: this.getActiveBroadcast ? this.getActiveBroadcast() : null,
+      serverTime: Date.now(),
+    };
   },
 
   // ── Penjelajah Database Baca-Saja Khusus Admin (Tahap 6) ──────────────────

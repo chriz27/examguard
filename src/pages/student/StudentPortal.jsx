@@ -2828,7 +2828,7 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
     };
 
     checkGooglePing();
-    const pingTimer = setInterval(checkGooglePing, 10000);
+    const pingTimer = setInterval(checkGooglePing, 45000);
     return () => clearInterval(pingTimer);
   }, [currentStage, activeAttempt?.id]);
 
@@ -3399,18 +3399,26 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
     return () => unsubscribe();
   }, [currentStage, activeExam, activeAttempt?.attempt_revision, currentUser?.id]);
 
-  // 7. Exam Timer Countdown, Time Spent Tracker & Heartbeat Sinyal Peserta Aktif
+  // Ref pingMs agar perubahan latensi jaringan tidak me-restart interval heartbeat ujian
+  const pingMsRef = useRef(pingMs);
+  useEffect(() => {
+    pingMsRef.current = pingMs;
+  }, [pingMs]);
+
+  // 7. Exam Timer Countdown, Time Spent Tracker & Heartbeat Sinyal Peserta Aktif (Tahap 7: interval 18s + jitter untuk 1.000 peserta)
   useEffect(() => {
     if (currentStage !== 'exam' || !activeExam || isLocked) return;
 
     const sessionRevision = activeAttempt?.attempt_revision || 1;
+    // Interval adaptif 18–22 detik ber-jitter (mengurangi beban tulis >10x dibanding 3 detik pada 1.000 peserta)
+    const heartbeatIntervalSec = 18 + Math.floor(Math.random() * 5);
 
     // Sinyal heartbeat langsung saat pertama masuk pengerjaan
     storageService.sendExamHeartbeat(
       currentUser.id,
       activeExam.id,
       activeAttempt?.time_spent_seconds || 0,
-      pingMs,
+      pingMsRef.current,
       sessionRevision
     ).then((resp) => {
       if (resp && resp.stale) {
@@ -3423,24 +3431,22 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
       secondsPassed += 1;
       setRemainingSeconds((prev) => {
         if (prev <= 1) {
-          // PERBAIKAN: Jika waktu habis, pertahankan peserta di halaman soal (jangan lempar ke lobby)
-          // Bekukan waktu di 00:00 dan tampilkan banner merah peringatan submit GForm
           setIsTimeExpired(true);
           return 0;
         }
         return prev - 1;
       });
 
-      // Update time spent lokal & kirim heartbeat sinyal setiap 3 detik dengan attempt_revision
+      // Update time spent lokal & kirim heartbeat sinyal setiap 18–22 detik dengan attempt_revision
       setActiveAttempt((prevAtt) => {
         if (!prevAtt) return prevAtt;
         const newTimeSpent = (prevAtt.time_spent_seconds || 0) + 1;
-        if (secondsPassed % 3 === 0) {
+        if (secondsPassed % heartbeatIntervalSec === 0) {
           storageService.sendExamHeartbeat(
             currentUser.id,
             activeExam.id,
             newTimeSpent,
-            pingMs,
+            pingMsRef.current,
             prevAtt.attempt_revision || sessionRevision
           ).then((resp) => {
             if (resp && resp.stale) {
@@ -3453,7 +3459,7 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
     }, 1000);
 
     return () => clearInterval(timer);
-  }, [currentStage, activeExam, isLocked, pingMs]);
+  }, [currentStage, activeExam?.id, isLocked]);
 
   // 8. Sinkronisasi Real-Time Buka Kunci dari Pengawas saat Layar Terkunci
   useEffect(() => {
@@ -3503,14 +3509,19 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
     window.addEventListener('storage', handleStorageChange);
     window.addEventListener('examguard_storage_updated', handleStorageChange);
 
-    // 3. Polling interval 1.5 detik sebagai fail-safe yang menyinkronkan dengan server SQLite
+    // 3. Polling ringan khusus status peserta sendiri setiap 4 detik (+ jitter) — tanpa menarik snapshot penuh
+    const pollDelayMs = 4000 + Math.floor(Math.random() * 1000);
     const checkLockStatus = setInterval(async () => {
       try {
-        await storageService.syncWithServer();
-        reloadData();
-        performUnlockIfPermitted();
+        const state = await dbService.getStudentLightweightState(currentUser.id);
+        const matched = Array.isArray(state?.attempts)
+          ? state.attempts.find((a) => String(a.exam_session_id) === String(activeExam.id))
+          : null;
+        if (matched) {
+          performUnlockIfPermitted(matched);
+        }
       } catch { }
-    }, 1500);
+    }, pollDelayMs);
 
     return () => {
       unsubscribe();

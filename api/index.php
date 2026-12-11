@@ -185,6 +185,10 @@ function initDatabaseSchema(PDO $pdo) {
         );
 
         CREATE UNIQUE INDEX IF NOT EXISTS idx_attempts_unique ON student_attempts(student_id, exam_session_id);
+        CREATE INDEX IF NOT EXISTS idx_attempts_student ON student_attempts(student_id);
+        CREATE INDEX IF NOT EXISTS idx_attempts_exam ON student_attempts(exam_session_id);
+        CREATE INDEX IF NOT EXISTS idx_attempts_status ON student_attempts(status);
+        CREATE INDEX IF NOT EXISTS idx_attempts_updated ON student_attempts(updated_at DESC);
 
         CREATE TABLE IF NOT EXISTS exam_attendance (
             id TEXT PRIMARY KEY,
@@ -198,6 +202,8 @@ function initDatabaseSchema(PDO $pdo) {
             FOREIGN KEY (student_id) REFERENCES users(id) ON DELETE CASCADE ON UPDATE CASCADE,
             UNIQUE(exam_session_id, student_id)
         );
+        CREATE INDEX IF NOT EXISTS idx_attendance_session ON exam_attendance(exam_session_id);
+        CREATE INDEX IF NOT EXISTS idx_attendance_student ON exam_attendance(student_id);
 
         CREATE TABLE IF NOT EXISTS berita_acara_config (
             id TEXT PRIMARY KEY DEFAULT 'singleton',
@@ -1085,7 +1091,7 @@ try {
         $self = $s1 === $callerId;
         if ($isGet) {
             $allowed = in_array($endpoint, ['attempts', 'attendance', 'exam-sessions'], true)
-                || (($s0 === 'users' || $s0 === 'attempts') && $self)
+                || (($s0 === 'users' || $s0 === 'attempts' || $s0 === 'student-state') && $self)
                 || ($s0 === 'scores' && $s1 === 'student' && $s2 === $callerId)
                 || ($s0 === 'exam-sessions' && $s2 === 'finish-token');
         } elseif ($method === 'POST' && in_array($endpoint, ['presence/ping', 'presence/logout'], true)) {
@@ -2597,6 +2603,27 @@ try {
             'users' => $byUser,
         ];
     };
+
+    // ── /student-state/:studentId (Tahap 7: Status ringan milik peserta sendiri) ──
+    if ($s0 === 'student-state' && $s1 !== '' && $method === 'GET') {
+        $targetStudentId = $callerRole === 'student' ? (string)$callerId : (string)$s1;
+        $stAtt = $pdo->prepare("SELECT * FROM student_attempts WHERE student_id = ? ORDER BY updated_at DESC");
+        $stAtt->execute([$targetStudentId]);
+        $attemptsList = array_map('rowToAttempt', $stAtt->fetchAll());
+
+        $stPres = $pdo->prepare("SELECT * FROM exam_attendance WHERE student_id = ? ORDER BY updated_at DESC");
+        $stPres->execute([$targetStudentId]);
+        $attendanceList = array_map('rowToAttendance', $stPres->fetchAll());
+
+        $bcRow = $pdo->query("SELECT * FROM broadcasts WHERE is_active = 1 ORDER BY created_at DESC LIMIT 1")->fetch();
+        sendJson([
+            'studentId' => $targetStudentId,
+            'attempts' => $attemptsList,
+            'attendance' => $attendanceList,
+            'activeBroadcast' => $bcRow ?: null,
+            'serverTime' => (int)round(microtime(true) * 1000),
+        ]);
+    }
 
     // ── /admin/db-browser/* (Tahap 6: Penjelajah Database Baca-Saja Khusus Admin) ──
     if (($endpoint === 'admin/db-browser/tables' || $endpoint === 'admin/db-browser/rows') && $method === 'GET') {

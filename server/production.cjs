@@ -38,48 +38,36 @@ try {
   process.exit(1);
 }
 
-// 2. Setup WebSocket Server
+// 2. Setup WebSocket Server (Tahap 7: Same-origin pada HTTP server path '/ws', tanpa thundering-herd full snapshot)
 let wss = null;
-try {
-  const WebSocket = require('ws');
-  wss = new WebSocket.Server({ port: WS_PORT });
-  if (typeof setWss === 'function') {
-    setWss(wss);
-  }
-
-  wss.on('connection', (ws, req) => {
-    const ip = req.socket.remoteAddress;
-    // Kirim initial snapshot
-    try {
-      const snap = {
-        institution:       dbApi.getInstitution(),
-        users:             dbApi.getUsers(),
-        examSessions:      dbApi.getExamSessions(),
-        attempts:          dbApi.getAttempts(),
-        attendance:        dbApi.getAttendance(),
-        appModeConfig:     dbApi.getAppModeConfig(),
-        beritaAcaraConfig: dbApi.getBeritaAcaraConfig(),
-        systemErrorLogs:   dbApi.getSystemErrorLogs(),
-        activeBroadcast:   dbApi.getActiveBroadcast ? dbApi.getActiveBroadcast() : null,
-      };
-      ws.send(JSON.stringify({ event: 'snapshot', data: snap, timestamp: Date.now() }));
-    } catch (e) {
-      console.warn('[ExamGuard WS] Gagal kirim snapshot ke klien baru:', e.message);
+function attachWebSocketServer(httpServer) {
+  try {
+    const WebSocket = require('ws');
+    wss = new WebSocket.Server({ server: httpServer, path: '/ws' });
+    if (typeof setWss === 'function') {
+      setWss(wss);
     }
 
-    ws.on('message', (msg) => {
+    wss.on('connection', (ws) => {
+      // Kirim handshake ringan (bukan snapshot penuh 1.000 peserta agar bebas thundering-herd)
       try {
-        const parsed = JSON.parse(msg);
-        if (parsed.type === 'ping') {
-          ws.send(JSON.stringify({ event: 'pong', timestamp: Date.now() }));
-        }
+        ws.send(JSON.stringify({ event: 'connected', serverTime: Date.now() }));
       } catch {}
-    });
-  });
 
-  console.log(`[ExamGuard WS] WebSocket aktif di port ${WS_PORT}`);
-} catch (e) {
-  console.warn('[ExamGuard WS] Modul "ws" tidak tersedia atau port terpakai. Mode HTTP Polling otomatis aktif.');
+      ws.on('message', (msg) => {
+        try {
+          const parsed = JSON.parse(msg);
+          if (parsed.type === 'ping') {
+            ws.send(JSON.stringify({ event: 'pong', timestamp: Date.now() }));
+          }
+        } catch {}
+      });
+    });
+
+    console.log(`[ExamGuard WS] WebSocket same-origin aktif di path /ws (port ${PORT})`);
+  } catch (err) {
+    console.warn('[ExamGuard WS] WebSocket tidak dapat dimulai (fallback HTTP polling aktif):', err.message);
+  }
 }
 
 // 3. MIME Types Registry
@@ -610,6 +598,12 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, validation.success ? 200 : 400, validation);
       }
 
+      // Lightweight Student State (Tahap 7: hanya data milik peserta sendiri)
+      if (pathname.startsWith('/api/db/student-state/') && method === 'GET') {
+        const studentId = decodeURIComponent(pathname.replace('/api/db/student-state/', '').split('?')[0]);
+        return sendJson(res, 200, dbApi.getStudentLightweightState(studentId));
+      }
+
       // Admin Read-Only DB Browser (Tahap 6)
       if (pathname.startsWith('/api/db/admin/db-browser/') && method === 'GET') {
         if (callerRole === 'proctor' || (callerRole !== null && callerRole !== 'admin')) {
@@ -884,12 +878,13 @@ const server = http.createServer(async (req, res) => {
   });
 });
 
+attachWebSocketServer(server);
+
 server.listen(PORT, '0.0.0.0', () => {
   console.log('================================================================');
-  console.log('  ExamGuard Enterprise v1.0 - Production Server');
-  console.log('  Pengembang: Fandi dari Jawa tech');
+  console.log('  ExamGuard Production Server (JawaDev)');
   console.log(`  Server aktif di : http://localhost:${PORT}`);
-  console.log(`  Database        : SQLite (examguard.db)`);
-  console.log(`  WebSocket       : ws://localhost:${WS_PORT}`);
+  console.log(`  Database        : SQLite WAL + busy_timeout=5000`);
+  console.log(`  WebSocket       : ws://localhost:${PORT}/ws (same-origin)`);
   console.log('================================================================');
 });

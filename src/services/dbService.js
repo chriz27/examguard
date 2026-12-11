@@ -45,29 +45,63 @@ let _ws = null;
 let _wsReconnectTimer = null;
 let _wsReady = false;
 let _httpPollTimer = null;
+let _wsReconnectAttempts = 0;
 
 function _startHttpPollingFallback() {
   if (_httpPollTimer) return;
-  _httpPollTimer = setInterval(async () => {
-    // Jika WebSocket sudah tersambung, nonaktifkan polling fallback
-    if (_wsReady) {
-      clearInterval(_httpPollTimer);
-      _httpPollTimer = null;
-      return;
-    }
+  const scheduleNext = () => {
+    // Jitter adaptif untuk mencegah thundering-herd pada 1.000 peserta (Tahap 7)
+    let currentUser = null;
     try {
-      // HANYA poll data aktivitas pengerjaan peserta (attempts) sebagai fallback live monitoring
-      // DILARANG mem-poll /api/db/snapshot agar input form, popup, dan pengaturan yang baru diedit tidak tereset!
-      const res = await fetch('/api/db/attempts');
-      if (res.ok) {
-        const attempts = await res.json();
-        if (Array.isArray(attempts)) {
-          _cache.attempts = attempts;
-          _notifyListeners('attempt_updated', { attempts });
-        }
-      }
+      currentUser = JSON.parse(localStorage.getItem('examguard_current_user') || 'null');
     } catch {}
-  }, 10000);
+    const isStudent = currentUser?.role === 'student' && Boolean(currentUser?.id);
+    const baseMs = isStudent ? 16000 : 12000;
+    const jitterMs = Math.floor(Math.random() * 4000);
+
+    _httpPollTimer = setTimeout(async () => {
+      _httpPollTimer = null;
+      if (_wsReady) return;
+      try {
+        if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+          scheduleNext();
+          return;
+        }
+        const headers = {};
+        const token = getAuthToken();
+        if (token) headers['Authorization'] = `Bearer ${token}`;
+
+        if (isStudent) {
+          // Peserta HANYA menarik status ringan miliknya sendiri (bukan seluruh attempt sekolah)
+          const res = await fetch(`/api/db/student-state/${encodeURIComponent(currentUser.id)}`, { headers });
+          if (res.ok) {
+            const payload = await res.json();
+            if (Array.isArray(payload?.attempts)) {
+              const others = (_cache.attempts || []).filter((a) => String(a.student_id) !== String(currentUser.id));
+              _cache.attempts = [...payload.attempts, ...others];
+              _notifyListeners('attempt_updated', { attempts: _cache.attempts });
+            }
+            if (Array.isArray(payload?.attendance)) {
+              const othersAtt = (_cache.attendance || []).filter((a) => String(a.student_id) !== String(currentUser.id));
+              _cache.attendance = [...payload.attendance, ...othersAtt];
+            }
+          }
+        } else {
+          // Admin / Proktor polling attempts saja (bukan snapshot penuh)
+          const res = await fetch('/api/db/attempts', { headers });
+          if (res.ok) {
+            const attempts = await res.json();
+            if (Array.isArray(attempts)) {
+              _cache.attempts = attempts;
+              _notifyListeners('attempt_updated', { attempts });
+            }
+          }
+        }
+      } catch {}
+      if (!_wsReady) scheduleNext();
+    }, baseMs + jitterMs);
+  };
+  scheduleNext();
 }
 
 function _connectWebSocket() {
@@ -79,14 +113,12 @@ function _connectWebSocket() {
   if (_ws && (_ws.readyState === WebSocket.OPEN || _ws.readyState === WebSocket.CONNECTING)) return;
 
   const isHttps = window.location.protocol === 'https:';
-  // Jika diakses via HTTPS (seperti ngrok / SSL proxy) di mana port 5174 tidak di-forward WSS,
-  // jalankan fallback polling HTTP otomatis
-  if (isHttps) {
-    _startHttpPollingFallback();
-  }
-
-  const wsHost = window.location.hostname;
-  const wsUrl  = isHttps ? `wss://${wsHost}:5174` : `ws://${wsHost}:5174`;
+  const isViteDevPort = window.location.port === '5173' && !isHttps;
+  // Tahap 7: Di produksi / HTTPS gunakan WebSocket same-origin (/ws) satu domain & port;
+  // di Vite dev port 5173 tetap arahkan ke port 5174.
+  const wsUrl = isViteDevPort
+    ? `ws://${window.location.hostname}:5174`
+    : `${isHttps ? 'wss' : 'ws'}://${window.location.host}/ws`;
 
   try {
     _ws = new WebSocket(wsUrl);
@@ -98,10 +130,11 @@ function _connectWebSocket() {
 
   _ws.onopen = () => {
     _wsReady = true;
-    console.log('[ExamGuard WS] Terhubung ke server real-time');
+    _wsReconnectAttempts = 0;
+    console.log('[ExamGuard WS] Terhubung ke server real-time:', wsUrl);
     clearTimeout(_wsReconnectTimer);
     if (_httpPollTimer) {
-      clearInterval(_httpPollTimer);
+      clearTimeout(_httpPollTimer);
       _httpPollTimer = null;
     }
   };
@@ -109,6 +142,7 @@ function _connectWebSocket() {
   _ws.onmessage = (event) => {
     try {
       const { event: evName, data } = JSON.parse(event.data);
+      if (evName === 'connected' || evName === 'pong') return;
       _handleServerEvent(evName, data);
     } catch {}
   };
@@ -125,9 +159,12 @@ function _connectWebSocket() {
   };
 }
 
-function _scheduleReconnect(delay = 3000) {
+function _scheduleReconnect() {
   clearTimeout(_wsReconnectTimer);
-  _wsReconnectTimer = setTimeout(() => _connectWebSocket(), delay);
+  _wsReconnectAttempts = Math.min(_wsReconnectAttempts + 1, 6);
+  const backoff = Math.min(30000, 3000 * Math.pow(2, _wsReconnectAttempts - 1));
+  const jitter = Math.floor(Math.random() * 2000);
+  _wsReconnectTimer = setTimeout(() => _connectWebSocket(), backoff + jitter);
 }
 
 /**
@@ -989,6 +1026,12 @@ export const dbService = {
       limit: String(limit || 25),
     });
     return _fetch(`/admin/db-browser/rows?${qs.toString()}`, { method: 'GET' });
+  },
+
+  // ── Tahap 7: Endpoint Ringan Status Peserta Sendiri ────────────────────────
+  async getStudentLightweightState(studentId) {
+    if (!studentId) return null;
+    return _fetch(`/student-state/${encodeURIComponent(studentId)}`, { method: 'GET' });
   },
 
   getDeviceId() {

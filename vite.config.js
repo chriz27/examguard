@@ -639,6 +639,12 @@ function examGuardSQLitePlugin() {
         }
       }
 
+      // ── /api/db/student-state/:studentId (Tahap 7: Status ringan milik peserta sendiri) ──
+      if (url.startsWith('/api/db/student-state/') && method === 'GET') {
+        const studentId = decodeURIComponent(url.replace('/api/db/student-state/', '').split('?')[0]);
+        return sendJson(res, 200, dbApi.getStudentLightweightState(studentId));
+      }
+
       // ── /api/db/admin/db-browser/* (Tahap 6: Penjelajah Database Baca-Saja Khusus Admin) ──
       if (url.startsWith('/api/db/admin/db-browser/') && method === 'GET') {
         if (callerRole === 'proctor' || (callerRole !== null && callerRole !== 'admin')) {
