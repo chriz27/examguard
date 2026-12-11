@@ -820,6 +820,250 @@ try {
         sendJson(['success' => true]);
     }
 
+    // Helper verifikasi kredensial Google di sisi server (Tahap 5)
+    $verifyGoogleCredentialServer = function ($idToken, $accessToken, $expectedClientId = '') {
+        $idToken = trim((string)$idToken);
+        $accessToken = trim((string)$accessToken);
+        $expectedClientId = trim((string)$expectedClientId);
+
+        if ($idToken === '' && $accessToken === '') {
+            return ['success' => false, 'statusCode' => 400, 'message' => 'Token kredensial Google (idToken atau accessToken) wajib dikirim untuk verifikasi server.'];
+        }
+
+        $httpGetJson = function ($url, $headers = []) {
+            if (function_exists('curl_init')) {
+                $ch = curl_init($url);
+                curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
+                curl_setopt($ch, CURLOPT_TIMEOUT, 12);
+                curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, true);
+                if (!empty($headers)) curl_setopt($ch, CURLOPT_HTTPHEADER, $headers);
+                $raw = curl_exec($ch);
+                $code = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
+                $err = curl_error($ch);
+                curl_close($ch);
+                if ($raw === false) return ['ok' => false, 'status' => 502, 'data' => [], 'error' => $err ?: 'Koneksi ke Google gagal'];
+                return ['ok' => ($code >= 200 && $code < 300), 'status' => $code, 'data' => json_decode($raw, true) ?: []];
+            }
+            $headerStr = !empty($headers) ? (implode("\r\n", $headers) . "\r\n") : '';
+            $ctx = stream_context_create(['http' => ['method' => 'GET', 'timeout' => 12, 'ignore_errors' => true, 'header' => $headerStr]]);
+            $raw = @file_get_contents($url, false, $ctx);
+            if ($raw === false) return ['ok' => false, 'status' => 502, 'data' => [], 'error' => 'Koneksi ke server Google gagal'];
+            $code = 200;
+            $respHeaders = function_exists('http_get_last_response_headers') ? http_get_last_response_headers() : [];
+            if (!empty($respHeaders[0]) && preg_match('/\s(\d{3})\s/', $respHeaders[0], $m)) {
+                $code = (int)$m[1];
+            }
+            return ['ok' => ($code >= 200 && $code < 300), 'status' => $code, 'data' => json_decode($raw, true) ?: []];
+        };
+
+        if ($idToken !== '') {
+            $res = $httpGetJson('https://oauth2.googleapis.com/tokeninfo?id_token=' . urlencode($idToken));
+            $data = $res['data'];
+            if (!$res['ok'] || !empty($data['error'])) {
+                return ['success' => false, 'statusCode' => 401, 'message' => 'Verifikasi ID Token Google gagal: ' . ($data['error_description'] ?? $data['error'] ?? 'Token tidak valid.')];
+            }
+            if ($expectedClientId !== '' && trim((string)($data['aud'] ?? '')) !== $expectedClientId) {
+                return ['success' => false, 'statusCode' => 401, 'message' => 'ID Token Google tidak cocok dengan Client ID aplikasi ini.'];
+            }
+            $iss = trim((string)($data['iss'] ?? ''));
+            if ($iss !== '' && !in_array($iss, ['accounts.google.com', 'https://accounts.google.com'], true)) {
+                return ['success' => false, 'statusCode' => 401, 'message' => 'Issuer token Google tidak sah.'];
+            }
+            $expSec = (int)($data['exp'] ?? 0);
+            if ($expSec > 0 && $expSec < time() - 30) {
+                return ['success' => false, 'statusCode' => 401, 'message' => 'Token Google sudah kedaluwarsa. Silakan login Google ulang.'];
+            }
+            $emailVerified = ($data['email_verified'] ?? false) === true || strtolower((string)($data['email_verified'] ?? '')) === 'true';
+            if (!$emailVerified || empty($data['email']) || empty($data['sub'])) {
+                return ['success' => false, 'statusCode' => 401, 'message' => 'Email akun Google belum terverifikasi.'];
+            }
+            return [
+                'success' => true,
+                'profile' => [
+                    'sub' => (string)$data['sub'],
+                    'email' => strtolower(trim((string)$data['email'])),
+                    'name' => (string)($data['name'] ?? ''),
+                    'picture' => (string)($data['picture'] ?? ''),
+                    'email_verified' => true,
+                ],
+            ];
+        }
+
+        if ($expectedClientId !== '') {
+            $infoRes = $httpGetJson('https://oauth2.googleapis.com/tokeninfo?access_token=' . urlencode($accessToken));
+            $infoData = $infoRes['data'];
+            if (!$infoRes['ok'] || !empty($infoData['error'])) {
+                return ['success' => false, 'statusCode' => 401, 'message' => 'Access Token Google tidak valid atau sudah kedaluwarsa.'];
+            }
+            $tokenAud = trim((string)($infoData['aud'] ?? $infoData['azp'] ?? ''));
+            if ($tokenAud !== '' && $tokenAud !== $expectedClientId) {
+                return ['success' => false, 'statusCode' => 401, 'message' => 'Access Token Google bukan untuk Client ID aplikasi ini.'];
+            }
+        }
+
+        $uRes = $httpGetJson('https://www.googleapis.com/oauth2/v3/userinfo', ['Authorization: Bearer ' . $accessToken]);
+        $uData = $uRes['data'];
+        if (!$uRes['ok'] || empty($uData['email']) || empty($uData['sub'])) {
+            return ['success' => false, 'statusCode' => 401, 'message' => 'Gagal memverifikasi profil akun Google dari server.'];
+        }
+        $emailVerified = ($uData['email_verified'] ?? false) === true || strtolower((string)($uData['email_verified'] ?? '')) === 'true';
+        if (!$emailVerified) {
+            return ['success' => false, 'statusCode' => 401, 'message' => 'Email akun Google belum terverifikasi.'];
+        }
+        return [
+            'success' => true,
+            'profile' => [
+                'sub' => (string)$uData['sub'],
+                'email' => strtolower(trim((string)$uData['email'])),
+                'name' => (string)($uData['name'] ?? ''),
+                'picture' => (string)($uData['picture'] ?? ''),
+                'email_verified' => true,
+            ],
+        ];
+    };
+
+    if ($endpoint === 'auth/google-login' && $method === 'POST') {
+        $instRow = $pdo->query("SELECT * FROM institution WHERE id = 'singleton'")->fetch();
+        $inst = $instRow ? rowToInstitution($instRow) : [];
+        $verified = $verifyGoogleCredentialServer(
+            $body['idToken'] ?? $body['id_token'] ?? '',
+            $body['accessToken'] ?? $body['access_token'] ?? '',
+            $inst['google_client_id'] ?? ''
+        );
+        if (!$verified['success']) {
+            sendJson(['success' => false, 'message' => $verified['message']], $verified['statusCode'] ?? 401);
+        }
+        $email = $verified['profile']['email'];
+        $sub = $verified['profile']['sub'];
+        $mode = (string)($body['mode'] ?? 'student');
+
+        if ($mode === 'admin') {
+            $verifiedAdminEmail = strtolower(trim((string)($inst['google_oauth_verified_email'] ?? '')));
+            if (empty($inst['google_oauth_verified']) || $verifiedAdminEmail === '') {
+                sendJson(['success' => false, 'message' => 'Google SSO Super Admin belum terverifikasi di server.'], 403);
+            }
+            if ($email !== $verifiedAdminEmail) {
+                sendJson(['success' => false, 'message' => "Akses ditolak! Email Google ($email) tidak cocok dengan email Super Admin terverifikasi ($verifiedAdminEmail)."], 403);
+            }
+            $adminRow = $pdo->query("SELECT * FROM users WHERE role = 'admin' LIMIT 1")->fetch();
+            if (!$adminRow) sendJson(['success' => false, 'message' => 'Akun Super Admin tidak ditemukan.'], 404);
+            $token = bin2hex(random_bytes(32));
+            $pdo->prepare("DELETE FROM auth_sessions WHERE expires_at <= ?")->execute([time()]);
+            $pdo->prepare("INSERT INTO auth_sessions (token_hash, user_id, expires_at) VALUES (?, ?, ?)")->execute([hash('sha256', $token), $adminRow['id'], time() + 12 * 3600]);
+            sendJson(['success' => true, 'user' => rowToUser($adminRow), 'token' => $token, 'verifiedEmail' => $email]);
+        }
+
+        $st = $pdo->prepare("SELECT * FROM users WHERE role = 'student' AND (LOWER(COALESCE(google_email, '')) = LOWER(?) OR LOWER(COALESCE(email, '')) = LOWER(?)) LIMIT 1");
+        $st->execute([$email, $email]);
+        $stuRow = $st->fetch();
+        if (!$stuRow) {
+            sendJson(['success' => false, 'message' => "Akun Google \"$email\" belum terdaftar di basis data peserta. Hubungi panitia/proktor."], 404);
+        }
+        if (!intToBool($stuRow['is_active'])) sendJson(['success' => false, 'message' => 'Akun peserta dinonaktifkan oleh pengawas/admin.'], 403);
+        if (!intToBool($stuRow['is_verified'])) sendJson(['success' => false, 'message' => 'Akun peserta belum diverifikasi oleh admin.'], 403);
+
+        $cf = $pdo->prepare("SELECT id, nama FROM users WHERE role = 'student' AND id != ? AND (LOWER(COALESCE(google_email, '')) = LOWER(?) OR (google_id IS NOT NULL AND google_id = ?)) LIMIT 1");
+        $cf->execute([$stuRow['id'], $email, $sub]);
+        $conflict = $cf->fetch();
+        if ($conflict) {
+            sendJson(['success' => false, 'message' => "Akun Google \"$email\" sudah tertaut ke peserta lain ({$conflict['nama']})."], 409);
+        }
+
+        $pdo->prepare("UPDATE users SET google_linked = 1, google_id = ?, google_email = ?, google_linked_at = COALESCE(google_linked_at, datetime('now')), updated_at = datetime('now') WHERE id = ?")
+            ->execute([$sub, $email, $stuRow['id']]);
+        $updated = $pdo->query("SELECT * FROM users WHERE id = " . $pdo->quote($stuRow['id']))->fetch();
+        $token = bin2hex(random_bytes(32));
+        $pdo->prepare("DELETE FROM auth_sessions WHERE expires_at <= ?")->execute([time()]);
+        $pdo->prepare("INSERT INTO auth_sessions (token_hash, user_id, expires_at) VALUES (?, ?, ?)")->execute([hash('sha256', $token), $stuRow['id'], time() + 12 * 3600]);
+        sendJson(['success' => true, 'user' => rowToUser($updated), 'token' => $token, 'verifiedEmail' => $email]);
+    }
+
+    if ($endpoint === 'auth/google-link' && $method === 'POST') {
+        $targetUserId = trim((string)($body['userId'] ?? $body['user_id'] ?? ''));
+        if ($callerRole === 'student' && $callerUserId) {
+            $targetUserId = (string)$callerUserId;
+        }
+        if ($targetUserId === '') {
+            sendJson(['success' => false, 'message' => 'ID peserta wajib disertakan.'], 400);
+        }
+        $st = $pdo->prepare("SELECT * FROM users WHERE id = ? AND role = 'student' LIMIT 1");
+        $st->execute([$targetUserId]);
+        $stuRow = $st->fetch();
+        if (!$stuRow) sendJson(['success' => false, 'message' => 'Data peserta tidak ditemukan.'], 404);
+        if (!intToBool($stuRow['is_active'])) sendJson(['success' => false, 'message' => 'Akun peserta dinonaktifkan.'], 403);
+
+        $instRow = $pdo->query("SELECT * FROM institution WHERE id = 'singleton'")->fetch();
+        $inst = $instRow ? rowToInstitution($instRow) : [];
+        $verified = $verifyGoogleCredentialServer(
+            $body['idToken'] ?? $body['id_token'] ?? '',
+            $body['accessToken'] ?? $body['access_token'] ?? '',
+            $inst['google_client_id'] ?? ''
+        );
+        if (!$verified['success']) {
+            sendJson(['success' => false, 'message' => $verified['message']], $verified['statusCode'] ?? 401);
+        }
+        $email = $verified['profile']['email'];
+        $sub = $verified['profile']['sub'];
+
+        if (intToBool($stuRow['google_linked']) && !empty($stuRow['google_email']) && strtolower(trim((string)$stuRow['google_email'])) !== $email) {
+            sendJson(['success' => false, 'message' => "Akun ini sudah tertaut ke \"{$stuRow['google_email']}\". Gunakan akun Google tersebut atau minta pengawas melakukan Reset SSO."], 403);
+        }
+        $regEmail = strtolower(trim((string)($stuRow['email'] ?? '')));
+        if ($regEmail !== '' && $regEmail !== '-' && $regEmail !== 'student@gmail.com' && $regEmail !== $email) {
+            sendJson(['success' => false, 'message' => "Email Google \"$email\" tidak sesuai dengan email terdaftar Anda ($regEmail)."], 403);
+        }
+        $cf = $pdo->prepare("SELECT id, nama FROM users WHERE role = 'student' AND id != ? AND (LOWER(COALESCE(google_email, '')) = LOWER(?) OR (google_id IS NOT NULL AND google_id = ?)) LIMIT 1");
+        $cf->execute([$stuRow['id'], $email, $sub]);
+        $conflict = $cf->fetch();
+        if ($conflict) {
+            sendJson(['success' => false, 'message' => "Akun Google \"$email\" sudah tertaut dengan peserta lain ({$conflict['nama']})."], 409);
+        }
+
+        $pdo->prepare("UPDATE users SET google_linked = 1, google_id = ?, google_email = ?, google_linked_at = datetime('now'), updated_at = datetime('now') WHERE id = ?")
+            ->execute([$sub, $email, $stuRow['id']]);
+        $updated = $pdo->query("SELECT * FROM users WHERE id = " . $pdo->quote($stuRow['id']))->fetch();
+        $token = null;
+        if (!$callerRole) {
+            $token = bin2hex(random_bytes(32));
+            $pdo->prepare("DELETE FROM auth_sessions WHERE expires_at <= ?")->execute([time()]);
+            $pdo->prepare("INSERT INTO auth_sessions (token_hash, user_id, expires_at) VALUES (?, ?, ?)")->execute([hash('sha256', $token), $stuRow['id'], time() + 12 * 3600]);
+        }
+        sendJson(['success' => true, 'user' => rowToUser($updated), 'token' => $token, 'verifiedEmail' => $email]);
+    }
+
+    if ($endpoint === 'auth/google-admin-verify' && $method === 'POST') {
+        if ($callerRole !== 'admin') {
+            sendJson(['success' => false, 'error' => 'Akses Ditolak: Hanya Super Admin yang dapat memverifikasi Google OAuth.'], 403);
+        }
+        $instRow = $pdo->query("SELECT * FROM institution WHERE id = 'singleton'")->fetch();
+        $inst = $instRow ? rowToInstitution($instRow) : [];
+        $targetClientId = trim((string)($body['clientId'] ?? $body['google_client_id'] ?? $inst['google_client_id'] ?? ''));
+        if ($targetClientId === '') {
+            sendJson(['success' => false, 'message' => 'Google OAuth Client ID wajib diisi terlebih dahulu.'], 400);
+        }
+        $verified = $verifyGoogleCredentialServer(
+            $body['idToken'] ?? $body['id_token'] ?? '',
+            $body['accessToken'] ?? $body['access_token'] ?? '',
+            $targetClientId
+        );
+        if (!$verified['success']) {
+            sendJson(['success' => false, 'message' => $verified['message']], $verified['statusCode'] ?? 401);
+        }
+        $clientSecret = isset($body['clientSecret']) && $body['clientSecret'] !== ''
+            ? (string)$body['clientSecret']
+            : (isset($body['google_client_secret']) && $body['google_client_secret'] !== '' ? (string)$body['google_client_secret'] : (string)($inst['google_client_secret'] ?? ''));
+
+        $pdo->prepare("UPDATE institution SET google_client_id = ?, google_client_secret = ?, google_oauth_enabled = 1, google_oauth_verified = 1, google_oauth_verified_email = ?, google_oauth_verified_at = datetime('now'), updated_at = datetime('now') WHERE id = 'singleton'")
+            ->execute([$targetClientId, $clientSecret, $verified['profile']['email']]);
+        $freshInst = rowToInstitution($pdo->query("SELECT * FROM institution WHERE id = 'singleton'")->fetch());
+        sendJson([
+            'success' => true,
+            'institution' => $freshInst,
+            'verifiedEmail' => $verified['profile']['email'],
+            'verifiedName' => $verified['profile']['name'],
+        ]);
+    }
+
     // ── Tolak secara default, buka per role ──
     $s0 = $segments[0] ?? '';
     $s1 = urldecode($segments[1] ?? '');
@@ -1213,6 +1457,8 @@ try {
                 $affected[] = $uid;
             } elseif ($action === 'reset-sso') {
                 $pdo->prepare("UPDATE users SET google_linked = 0, google_id = NULL, google_email = NULL, google_linked_at = NULL, updated_at = datetime('now') WHERE id = ?")->execute([$uid]);
+                $pdo->prepare("DELETE FROM auth_sessions WHERE user_id = ?")->execute([$uid]);
+                $pdo->prepare("DELETE FROM user_presence WHERE user_id = ?")->execute([$uid]);
                 $affected[] = $uid;
             }
         }
@@ -1343,9 +1589,11 @@ try {
             }
 
             if ($sub === 'reset-sso') {
-                // Pertahankan email profil peserta; hanya putus tautan Google SSO
+                // Pertahankan email profil peserta; putus tautan Google SSO & bersihkan sesi terkait
                 $stmt = $pdo->prepare("UPDATE users SET google_linked = 0, google_id = NULL, google_email = NULL, google_linked_at = NULL, updated_at = datetime('now') WHERE id = ?");
                 $stmt->execute([$userId]);
+                $pdo->prepare("DELETE FROM auth_sessions WHERE user_id = ?")->execute([$userId]);
+                $pdo->prepare("DELETE FROM user_presence WHERE user_id = ?")->execute([$userId]);
                 $u = $pdo->query("SELECT * FROM users WHERE id = " . $pdo->quote($userId))->fetch();
                 sendJson(['success' => true, 'user' => rowToUser($u)]);
             }

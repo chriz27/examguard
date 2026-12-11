@@ -23,6 +23,7 @@ import {
 } from 'lucide-react';
 import QrScannerModal from '../../components/common/QrScannerModal';
 import { storageService, getOrCreateDeviceId, getDeviceClientInfo } from '../../services/storageService';
+import { dbService } from '../../services/dbService';
 import { APP_VERSION } from '../../constants/appVersion';
 
 // Icon Google OAuth Resmi (Multi-warna)
@@ -695,28 +696,16 @@ export default function LoginPortal({ institution: propInstitution, onLoginSucce
     }
   };
 
-  // Handler respon JWT dari Google One Tap
+  // Handler respon JWT dari Google One Tap -> kirim ID Token mentah ke server untuk verifikasi
   const handleGoogleCredential = (jwtCredential, targetStudent, mode) => {
-    try {
-      const base64Url = jwtCredential.split('.')[1];
-      const base64 = base64Url.replace(/-/g, '+').replace(/_/g, '/');
-      const jsonPayload = decodeURIComponent(
-        atob(base64)
-          .split('')
-          .map((c) => '%' + ('00' + c.charCodeAt(0).toString(16)).slice(-2))
-          .join('')
-      );
-      const payload = JSON.parse(jsonPayload);
-      const googleEmail = payload.email?.trim().toLowerCase();
-      const googleSub = payload.sub;
-      processGoogleAuthSuccess({ email: googleEmail, sub: googleSub, name: payload.name }, targetStudent, mode);
-    } catch (err) {
-      console.error('Gagal membaca token Google:', err);
-      setGoogleMismatchError('Gagal memvalidasi token dari Google.');
+    if (!jwtCredential) {
+      setGoogleMismatchError('Token kredensial dari Google kosong.');
+      return;
     }
+    processGoogleAuthSuccess({ idToken: jwtCredential }, targetStudent, mode);
   };
 
-  // Autentikasi Google interaktif melalui popup dialog GIS
+  // Autentikasi Google interaktif melalui popup dialog GIS -> kirim Access Token ke server untuk verifikasi
   const handleManualGoogleAuth = async (targetStudent, mode) => {
     setErrorMsg('');
     setGoogleMismatchError('');
@@ -746,19 +735,12 @@ export default function LoginPortal({ institution: propInstitution, onLoginSucce
           }
           if (response.access_token) {
             try {
-              const res = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
-                headers: { Authorization: `Bearer ${response.access_token}` },
-              });
-              if (!res.ok) throw new Error('Gagal memverifikasi profil akun Google dari server Google.');
-              const profile = await res.json();
-              const googleEmail = profile.email?.trim().toLowerCase();
-              const googleSub = profile.sub;
+              await processGoogleAuthSuccess({ accessToken: response.access_token }, targetStudent, mode);
+            } finally {
               setSsoLoading(false);
-              processGoogleAuthSuccess({ email: googleEmail, sub: googleSub, name: profile.name }, targetStudent, mode);
-            } catch (fe) {
-              setSsoLoading(false);
-              setGoogleMismatchError(fe.message || 'Gagal memverifikasi profil Google.');
             }
+          } else {
+            setSsoLoading(false);
           }
         },
       });
@@ -770,140 +752,76 @@ export default function LoginPortal({ institution: propInstitution, onLoginSucce
     }
   };
 
-  // Proses sukses autentikasi Google untuk ketiga alur: Linking, Verifying, dan SSO Only
-  const processGoogleAuthSuccess = async (googleProfile, targetStudent, mode) => {
+  // Proses autentikasi Google terverifikasi di server untuk seluruh alur: Admin, Linking, Verifying, dan SSO Only
+  const processGoogleAuthSuccess = async (googleCredential, targetStudent, mode) => {
     const student = targetStudent || pendingStudent;
     const currentMode = mode || authStep;
+    const idToken = googleCredential?.idToken || '';
+    const accessToken = googleCredential?.accessToken || '';
 
-    if (!googleProfile.email) {
-      setGoogleMismatchError('Akun Google tidak menyediakan informasi alamat email yang valid.');
+    if (!idToken && !accessToken) {
+      setGoogleMismatchError('Kredensial Google tidak valid untuk diverifikasi di server.');
       return;
     }
 
-    const email = googleProfile.email.trim().toLowerCase();
-    const sub = googleProfile.sub;
-
-    // ─────────────────────────────────────────────────────────────
-    // KASUS 0: SUPERADMIN SSO (Email terdaftar di pengaturan OAuth)
-    // ─────────────────────────────────────────────────────────────
-    if (currentMode === 'superadmin_sso') {
-      const verifiedAdminEmail = (institution?.google_oauth_verified_email || '').trim().toLowerCase();
-      if (!verifiedAdminEmail || email !== verifiedAdminEmail) {
-        setErrorMsg(`Email Google (${email}) tidak cocok dengan email SuperAdmin terdaftar (${verifiedAdminEmail || 'belum diatur'}).`);
-        return;
-      }
-      const allUsers = storageService.getUsers();
-      let adminUser = allUsers.find(u => u.role === 'admin' || u.username === 'admin');
-      if (!adminUser) {
-        adminUser = { id: 'admin', username: 'admin', nama: 'Super Administrator', role: 'admin' };
-      }
-      storageService.setCurrentUser(adminUser);
-      onLogin(adminUser);
-      return;
-    }
-
-    // ─────────────────────────────────────────────────────────────
-    // KASUS 1: PENAUTAN AKUN GOOGLE (GOOGLE LINKING)
-    // Mode login: BOTH. Kredensial No. Ujian/NISN valid, tapi belum punya email/ID Google.
-    // Simpan email & sub ke database, lalu lanjut ke pre-flight!
-    // ─────────────────────────────────────────────────────────────
-    if (currentMode === 'google_linking') {
-      // Cek apakah email telah digunakan di akun peserta lain
-      const existingOther = await storageService.getUserByEmailFromServer(email);
-      if (existingOther && String(existingOther.id) !== String(student.id)) {
-        setGoogleMismatchError(
-          `Akun Google (${email}) sudah digunakan oleh peserta lain atas nama "${existingOther.nama || 'Peserta Lain'}" (NISN: ${existingOther.nisn || existingOther.nis || '-'}). Setiap peserta wajib menggunakan email pribadi yang belum terdaftar di akun lain.`
-        );
+    try {
+      // ─────────────────────────────────────────────────────────────
+      // KASUS 0: SUPERADMIN SSO (Verifikasi penuh di server)
+      // ─────────────────────────────────────────────────────────────
+      if (currentMode === 'superadmin_sso') {
+        const res = await dbService.verifyGoogleLogin({ idToken, accessToken, mode: 'admin' });
+        if (!res?.success || !res?.user) {
+          setErrorMsg(res?.message || 'Verifikasi Google SSO Super Admin gagal di server.');
+          return;
+        }
+        storageService.setCurrentUser(res.user);
+        onLoginSuccess(res.user);
         return;
       }
 
-      const updated = {
-        ...student,
-        google_linked: true,
-        google_id: sub || ('gid_' + Date.now()),
-        google_email: email,
-        google_linked_at: new Date().toISOString(),
-        email: student.email || email,
-        active_device_id: currentDeviceId,
-      };
-      storageService.saveUser(updated);
-      storageService.setCurrentUser(updated);
-      setAuthStep('idle');
-      setPendingStudent(null);
-      setPendingGoogleProfile(null);
-      setGoogleMismatchError('');
-      onLoginSuccess(updated);
-      return;
-    }
-
-    // ─────────────────────────────────────────────────────────────
-    // KASUS 2: VERIFIKASI AKUN GOOGLE (GOOGLE VERIFYING)
-    // Mode login: BOTH. Kredensial valid, data email sudah ada di database.
-    // Cek apakah email Google yang login SAMA dengan yang di database.
-    // ─────────────────────────────────────────────────────────────
-    if (currentMode === 'google_verifying') {
-      const expectedEmail = (student.google_email || student.email || '').trim().toLowerCase();
-      const actualEmail = email;
-
-      if (expectedEmail && actualEmail !== expectedEmail) {
-        setGoogleMismatchError(
-          `Email Google yang digunakan (${actualEmail}) tidak terdaftar untuk peserta ${student.nama} (${student.nisn || student.nomor_ujian}). Silakan gunakan email terdaftar: ${expectedEmail}`
-        );
+      // ─────────────────────────────────────────────────────────────
+      // KASUS 1 & 2: PENAUTAN / VERIFIKASI AKUN GOOGLE PESERTA DI SERVER
+      // ─────────────────────────────────────────────────────────────
+      if (currentMode === 'google_linking' || currentMode === 'google_verifying') {
+        if (!student?.id) {
+          setGoogleMismatchError('Data peserta sesi login tidak ditemukan. Silakan ulangi login.');
+          return;
+        }
+        const res = await dbService.verifyGoogleLink({
+          userId: student.id,
+          idToken,
+          accessToken,
+        });
+        if (!res?.success || !res?.user) {
+          setGoogleMismatchError(res?.message || 'Verifikasi penautan akun Google gagal di server.');
+          return;
+        }
+        const updated = {
+          ...res.user,
+          active_device_id: currentDeviceId,
+        };
+        storageService.saveUser(updated);
+        storageService.setCurrentUser(updated);
+        setAuthStep('idle');
+        setPendingStudent(null);
+        setPendingGoogleProfile(null);
+        setGoogleMismatchError('');
+        onLoginSuccess(updated);
         return;
       }
 
-      // Email cocok dan data diri cocok! Lanjut ke pre-flight
-      const updated = {
-        ...student,
-        active_device_id: currentDeviceId,
-        ...(student.google_linked ? {} : {
-          google_linked: true,
-          google_id: sub || student.google_id || ('gid_' + Date.now()),
-          google_email: email,
-          google_linked_at: new Date().toISOString(),
-        }),
-      };
-      storageService.saveUser(updated);
-      storageService.setCurrentUser(updated);
-      setAuthStep('idle');
-      setPendingStudent(null);
-      setPendingGoogleProfile(null);
-      setGoogleMismatchError('');
-      onLoginSuccess(updated);
-      return;
-    }
-
-    // ─────────────────────────────────────────────────────────────
-    // KASUS 3: LOGIN DENGAN SSO ONLY (SSO_ONLY)
-    // Peserta klik "Masuk dengan Akun Google Peserta".
-    // Cek apakah email terdaftar di database peserta.
-    // Jika ada: Munculkan Konfirmasi Identitas Peserta.
-    // Jika tidak ada: Peringatan email tidak terdaftar.
-    // ─────────────────────────────────────────────────────────────
-    if (currentMode === 'sso_login' || institution?.auth_method === 'SSO_ONLY') {
-      const emailLower = email;
-      storageService.getUserByEmailFromServer(emailLower).then((matched) => {
-        if (!matched || matched.role !== 'student') {
-          setErrorMsg(
-            `Akun Google (${emailLower}) tidak terdaftar dalam database peserta ujian sekolah. Silakan gunakan akun Google resmi yang terdaftar, atau hubungi Admin/Proktor.`
-          );
+      // ─────────────────────────────────────────────────────────────
+      // KASUS 3: LOGIN DENGAN SSO ONLY (Verifikasi penuh di server)
+      // ─────────────────────────────────────────────────────────────
+      if (currentMode === 'sso_login' || institution?.auth_method === 'SSO_ONLY') {
+        const res = await dbService.verifyGoogleLogin({ idToken, accessToken, mode: 'student' });
+        if (!res?.success || !res?.user) {
+          setErrorMsg(res?.message || 'Akun Google tidak terdaftar atau verifikasi server gagal.');
           setAuthStep('idle');
           return;
         }
 
-        const isVerified = matched.is_verified === true || matched.is_verified === 'true' || matched.is_verified === 1 || matched.is_verified === undefined;
-        const isActive = matched.is_active === true || matched.is_active === 'true' || matched.is_active === 1 || matched.is_active === undefined;
-
-        if (!isVerified) {
-          setErrorMsg('Akun peserta Anda belum diverifikasi oleh panitia ujian sekolah.');
-          setAuthStep('idle');
-          return;
-        }
-        if (!isActive) {
-          setErrorMsg('Akun peserta Anda dinonaktifkan oleh pihak sekolah.');
-          setAuthStep('idle');
-          return;
-        }
+        const matched = res.user;
         const isDeviceLockEnabled = institution?.lock_device_enabled !== false;
         if (isDeviceLockEnabled && matched.active_device_id && matched.active_device_id !== currentDeviceId) {
           setErrorMsg(`Akun terkunci di perangkat lain (${matched.active_device_id}). Sesuai kebijakan sekolah, akun Anda terikat pada 1 perangkat. Hubungi pengawas untuk Reset Login Perangkat.`);
@@ -911,23 +829,26 @@ export default function LoginPortal({ institution: propInstitution, onLoginSucce
           return;
         }
 
-        // Tampilkan Modal Konfirmasi Identitas Peserta
         setPendingStudent(matched);
-        setPendingGoogleProfile(googleProfile);
+        setPendingGoogleProfile({ email: res.verifiedEmail || matched.google_email, sub: matched.google_id });
         setAuthStep('sso_confirm_identity');
-      });
+      }
+    } catch (err) {
+      const msg = err?.message || 'Verifikasi Google SSO di server gagal.';
+      if (currentMode === 'google_linking' || currentMode === 'google_verifying') {
+        setGoogleMismatchError(msg);
+      } else {
+        setErrorMsg(msg);
+        setAuthStep('idle');
+      }
     }
   };
 
-  // Konfirmasi Identitas Peserta pada Mode SSO_ONLY
+  // Konfirmasi Identitas Peserta pada Mode SSO_ONLY (identitas & penautan sudah terverifikasi server)
   const handleConfirmSsoIdentity = () => {
-    if (!pendingStudent || !pendingGoogleProfile) return;
+    if (!pendingStudent) return;
     const updated = {
       ...pendingStudent,
-      google_linked: true,
-      google_id: pendingGoogleProfile.sub || pendingStudent.google_id || ('gid_' + Date.now()),
-      google_email: pendingGoogleProfile.email,
-      google_linked_at: new Date().toISOString(),
       active_device_id: currentDeviceId,
     };
     storageService.saveUser(updated);

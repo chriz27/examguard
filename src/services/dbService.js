@@ -939,12 +939,42 @@ export const dbService = {
     try {
       if (typeof sessionStorage !== 'undefined') {
         Object.keys(sessionStorage).forEach((k) => {
-          if (k.startsWith('examguard_gps_bypassed_')) {
+          if (k.startsWith('examguard_gps_bypassed_') || k.startsWith('examguard_google_sso_verified_')) {
             sessionStorage.removeItem(k);
           }
         });
       }
     } catch { }
+  },
+
+  // ── Tahap 5: Verifikasi Google SSO di Server ───────────────────────────────
+  async verifyGoogleLogin({ idToken = '', accessToken = '', mode = 'student' } = {}) {
+    const res = await _fetch('/auth/google-login', {
+      method: 'POST',
+      body: JSON.stringify({ idToken, accessToken, mode }),
+    });
+    if (res?.token) {
+      setAuthToken(res.token);
+    }
+    return res;
+  },
+
+  async verifyGoogleLink({ userId, idToken = '', accessToken = '' } = {}) {
+    const res = await _fetch('/auth/google-link', {
+      method: 'POST',
+      body: JSON.stringify({ userId, idToken, accessToken }),
+    });
+    if (res?.token) {
+      setAuthToken(res.token);
+    }
+    return res;
+  },
+
+  async verifyAdminGoogleOAuth({ idToken = '', accessToken = '', clientId = '', clientSecret = '' } = {}) {
+    return _fetch('/auth/google-admin-verify', {
+      method: 'POST',
+      body: JSON.stringify({ idToken, accessToken, clientId, clientSecret }),
+    });
   },
 
   getDeviceId() {

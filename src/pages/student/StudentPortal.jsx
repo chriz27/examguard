@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import { startPresenceLoop } from '../../utils/presenceClient';
+import { createGpsStabilityState, evaluateGpsSample, evaluateGpsError } from '../../utils/gpsStability';
 import {
   Shield,
   Clock,
@@ -623,7 +624,22 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
     setShowGoogleLoginModal(true);
   };
 
-  // Otomatis picu Google One Tap saat preflight jika Google SSO belum terverifikasi
+  // Ref state stabilitas GPS multi-sampel & hysteresis (Tahap 5)
+  const gpsStabilityRef = useRef(createGpsStabilityState({ maxRadiusMeters: institution?.max_radius_meters || 200 }));
+
+  useEffect(() => {
+    const targetRadius = Math.max(20, Number(institution?.max_radius_meters) || 200);
+    if (gpsStabilityRef.current.maxRadiusMeters !== targetRadius) {
+      const prev = gpsStabilityRef.current;
+      gpsStabilityRef.current = {
+        ...createGpsStabilityState({ maxRadiusMeters: targetRadius }),
+        wasEverInside: prev.wasEverInside,
+        lastValidSample: prev.lastValidSample,
+      };
+    }
+  }, [institution?.max_radius_meters]);
+
+  // Otomatis picu Google One Tap saat preflight jika Google SSO belum terverifikasi di server
   const triggerGoogleOneTapPreflight = async () => {
     if (!institution?.google_client_id?.trim()) return;
     try {
@@ -649,49 +665,33 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
       if (!window.google?.accounts?.id) return;
       window.google.accounts.id.initialize({
         client_id: institution.google_client_id.trim(),
-        callback: (response) => {
+        callback: async (response) => {
           if (response.credential) {
             try {
-              const base64Url = response.credential.split('.')[1];
-              const base64 = base64Url.replace(/-/g, '+').replace(/_/g, '/');
-              const jsonPayload = decodeURIComponent(
-                atob(base64)
-                  .split('')
-                  .map((c) => '%' + ('00' + c.charCodeAt(0).toString(16)).slice(-2))
-                  .join('')
-              );
-              const payload = JSON.parse(jsonPayload);
-              const googleEmail = (payload.email || '').toLowerCase().trim();
-              const googleSub = payload.sub || ('gid_' + Date.now());
-
-              const updatedUser = {
-                ...currentUser,
-                google_linked: true,
-                google_id: googleSub,
-                google_email: googleEmail,
-                google_linked_at: new Date().toISOString(),
-                email: currentUser.email || googleEmail,
-              };
-
-              storageService.saveUser(updatedUser);
+              const verifyRes = await dbService.verifyGoogleLink({
+                userId: currentUser?.id,
+                idToken: response.credential,
+              });
+              if (!verifyRes?.success || !verifyRes?.user) {
+                showNotification(verifyRes?.message || 'Verifikasi Google One Tap di server gagal.', 'error');
+                return;
+              }
+              const updatedUser = verifyRes.user;
               storageService.setCurrentUser(updatedUser);
               setCurrentUser(updatedUser);
-              try {
-                sessionStorage.setItem(`examguard_google_sso_verified_${currentUser.id}`, 'true');
-              } catch { }
 
               setPreflightStatus((prev) => ({
                 ...prev,
                 google_sso: {
                   checking: false,
                   passed: true,
-                  message: `Akun Google SSO terverifikasi: ${googleEmail}`,
+                  message: `Akun Google SSO terverifikasi server: ${updatedUser.google_email || updatedUser.email}`,
                 },
               }));
-              showNotification(`Google One Tap berhasil! Akun ${googleEmail} telah tertaut.`, 'success');
+              showNotification(`Google One Tap berhasil diverifikasi server! Akun ${updatedUser.google_email} telah tertaut.`, 'success');
               setRecheckTrigger((prev) => prev + 1);
             } catch (e) {
-              console.warn('[OneTap Preflight] Parse error:', e);
+              showNotification(e?.message || 'Gagal memverifikasi Google One Tap di server.', 'error');
             }
           }
         },
@@ -722,7 +722,6 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
 
     setIsGoogleLoginSubmitting(true);
     try {
-      // Pastikan library Google GIS termuat
       if (!window.google?.accounts?.oauth2) {
         await new Promise((resolve, reject) => {
           let s = document.getElementById('google-jssdk-portal');
@@ -756,70 +755,42 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
           }
           if (response.access_token) {
             try {
-              const res = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
-                headers: { Authorization: `Bearer ${response.access_token}` },
+              // Tahap 5: Verifikasi & penautan penuh di sisi server (bukan ditetapkan browser)
+              const verifyRes = await dbService.verifyGoogleLink({
+                userId: currentUser?.id,
+                accessToken: response.access_token,
               });
-              if (!res.ok) throw new Error('Gagal mengambil profil akun Google dari server Google.');
-              const profile = await res.json();
-              const googleEmail = profile.email?.trim().toLowerCase();
-              const googleSub = profile.sub;
-
-              // 1. Cek apakah email Google yang dipilih telah digunakan oleh akun peserta lain di sistem
-              const existingOtherUser = await storageService.getUserByEmailFromServer(googleEmail);
-              if (existingOtherUser && String(existingOtherUser.id) !== String(currentUser.id)) {
+              if (!verifyRes?.success || !verifyRes?.user) {
                 setIsGoogleLoginSubmitting(false);
-                setGoogleLoginError(
-                  `Akun Google (${googleEmail}) sudah digunakan oleh peserta lain atas nama "${existingOtherUser.nama || 'Peserta Lain'}" (NISN/ID: ${existingOtherUser.nisn || existingOtherUser.nis || existingOtherUser.nomor_ujian || '-'}). Setiap peserta wajib menggunakan email pribadi unik yang belum dipakai akun lain.`
-                );
+                setGoogleLoginError(verifyRes?.message || 'Verifikasi akun Google di server gagal.');
                 return;
               }
 
-              // 2. Validasi langsung dengan data email terdaftar jika peserta sudah memiliki email di profil
-              const registeredEmail = (currentUser?.email || currentUser?.google_email || '').trim().toLowerCase();
-              if (registeredEmail && googleEmail !== registeredEmail) {
-                setIsGoogleLoginSubmitting(false);
-                setGoogleLoginError(
-                  `Akun Google yang Anda pilih (${googleEmail}) tidak cocok dengan email terdaftar untuk peserta ${currentUser.nama} (${registeredEmail}). Silakan masuk dengan akun Google yang sesuai.`
-                );
-                return;
-              }
+              const updatedUser = verifyRes.user;
+              const googleEmail = updatedUser.google_email || verifyRes.verifiedEmail || updatedUser.email;
 
-              // Simpan data tautan akun Google ke database SQLite
-              const updatedUser = {
-                ...currentUser,
-                google_linked: true,
-                google_id: googleSub || ('gid_' + Date.now()),
-                google_email: googleEmail,
-                google_linked_at: new Date().toISOString(),
-                email: currentUser.email || googleEmail,
-              };
-
-              storageService.saveUser(updatedUser);
               storageService.setCurrentUser(updatedUser);
               setCurrentUser(updatedUser);
-              try {
-                sessionStorage.setItem(`examguard_google_sso_verified_${currentUser.id}`, 'true');
-              } catch { }
 
               setPreflightStatus((prev) => ({
                 ...prev,
                 google_sso: {
                   checking: false,
                   passed: true,
-                  message: `Akun Google SSO terverifikasi: ${googleEmail}`,
+                  message: `Akun Google SSO terverifikasi server: ${googleEmail}`,
                 },
               }));
 
               setIsGoogleLoginSubmitting(false);
               setShowGoogleLoginModal(false);
-              showNotification(`Akun Google (${googleEmail}) berhasil diverifikasi untuk sesi ini! Checklist telah terkonfirmasi hijau.`, 'success');
-
-              // Memicu re-evaluasi seluruh sensor & izin agar allPreflightPassed terevaluasi
+              showNotification(`Akun Google (${googleEmail}) berhasil diverifikasi oleh server!`, 'success');
               setRecheckTrigger((prev) => prev + 1);
             } catch (err) {
               setIsGoogleLoginSubmitting(false);
-              setGoogleLoginError(err.message || 'Gagal memverifikasi profil Google.');
+              setGoogleLoginError(err.message || 'Gagal memverifikasi profil Google di server.');
             }
+          } else {
+            setIsGoogleLoginSubmitting(false);
           }
         },
       });
@@ -1566,16 +1537,16 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
         },
       }));
     } else {
-      const isSessionSsoVerified = typeof window !== 'undefined' && sessionStorage.getItem(`examguard_google_sso_verified_${currentUser?.id}`) === 'true';
-      const isGoogleLinked = Boolean((currentUser?.google_linked && (currentUser?.google_email || currentUser?.google_id)) || isSessionSsoVerified);
+      // Tahap 5: Status SSO hanya bersumber dari verifikasi server (tidak lagi percaya flag sessionStorage lokal)
+      const isGoogleLinked = Boolean(currentUser?.google_linked && (currentUser?.google_email || currentUser?.google_id));
       setPreflightStatus((prev) => ({
         ...prev,
         google_sso: {
           checking: false,
           passed: isGoogleLinked,
           message: isGoogleLinked
-            ? `Akun Google SSO terverifikasi: ${currentUser.google_email || currentUser.email}`
-            : 'Akun belum ditautkan dengan Google SSO. Klik tombol Login Google di bawah untuk memverifikasi akun Google pada sesi ini.',
+            ? `Akun Google SSO terverifikasi server: ${currentUser.google_email || currentUser.email}`
+            : 'Akun belum tertaut / telah direset pengawas. Klik Login Google di bawah untuk verifikasi server.',
         },
       }));
     }
@@ -1661,28 +1632,21 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
         (pos) => {
           const studentLat = pos.coords.latitude;
           const studentLng = pos.coords.longitude;
-          const accuracy = Math.round(pos.coords.accuracy || 0); // Radius presisi hardware GPS HP
+          const accuracy = Math.round(pos.coords.accuracy || 0);
           setStudentCoords({ lat: studentLat, lng: studentLng, accuracy });
           const targetLat = institution?.center_lat || -6.2088;
           const targetLng = institution?.center_lng || 106.8456;
-          const dist = Math.round(calculateHaversineDistance(
-            targetLat,
-            targetLng,
-            studentLat,
-            studentLng
-          ));
-          const maxRadius = institution?.max_radius_meters || 200;
 
-          // Toleransi cerdas akurasi sensor HP: jika jarak bersih (jarak - toleransi sensor) masuk radius
-          const effectiveDistance = Math.max(0, dist - accuracy);
-          const isWithin = dist <= maxRadius || effectiveDistance <= maxRadius;
+          const nextGps = evaluateGpsSample(
+            gpsStabilityRef.current,
+            { lat: studentLat, lng: studentLng, accuracy, timestamp: Date.now() },
+            { lat: targetLat, lng: targetLng }
+          );
+          gpsStabilityRef.current = nextGps;
 
           const isDefaultJakarta = Math.abs(targetLat - (-6.2088)) < 0.001 && Math.abs(targetLng - 106.8456) < 0.001;
-          let msg = isWithin
-            ? `Dalam radius sekolah (${dist}m, akurasi GPS: ±${accuracy}m)`
-            : `Di luar radius sekolah (${dist}m, batas max: ${maxRadius}m, akurasi: ±${accuracy}m)`;
-
-          if (!isWithin && isDefaultJakarta && dist > 5000) {
+          let msg = nextGps.message;
+          if (!nextGps.passed && isDefaultJakarta && (nextGps.distance || 0) > 5000) {
             msg += ' (Catatan: Titik sekolah di admin masih default Monas Jakarta)';
           }
 
@@ -1690,32 +1654,29 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
             ...prev,
             gps: {
               checking: false,
-              passed: isWithin,
-              distance: dist,
-              accuracy,
+              passed: nextGps.passed,
+              status: nextGps.status,
+              distance: nextGps.distance,
+              accuracy: nextGps.accuracy,
               message: msg,
             },
           }));
         },
         (err) => {
-          let msg = 'Izin lokasi belum diberikan: ' + err.message;
-          if (err.code === 1) {
-            if (isInsecureContext && isLocalLan) {
-              msg = 'Akses GPS dibatasi peramban pada HTTP LAN non-HTTPS. Hubungkan ke Wi-Fi sekolah atau gunakan HTTPS.';
-            } else {
-              msg = 'Izin lokasi GPS ditolak oleh peramban. Buka setelan izin situs atau ikon gembok untuk mengizinkan.';
-            }
-          } else if (err.code === 2) {
-            msg = 'Layanan GPS perangkat mati. Aktifkan Lokasi/GPS pada HP Anda.';
-          } else if (err.code === 3) {
-            msg = 'Pencarian satelit GPS timeout. Klik tombol periksa ulang.';
+          const nextGps = evaluateGpsError(gpsStabilityRef.current, err.code, err.message, Date.now());
+          gpsStabilityRef.current = nextGps;
+          let msg = nextGps.message;
+          if (err.code === 1 && isInsecureContext && isLocalLan) {
+            msg = 'Akses GPS dibatasi peramban pada HTTP LAN non-HTTPS. Hubungkan ke Wi-Fi sekolah atau gunakan HTTPS.';
           }
           setPreflightStatus((prev) => ({
             ...prev,
             gps: {
               checking: false,
-              passed: false,
-              distance: null,
+              passed: nextGps.passed,
+              status: nextGps.status,
+              distance: nextGps.distance,
+              accuracy: nextGps.accuracy,
               message: msg,
             },
           }));
@@ -1890,19 +1851,17 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
         setStudentCoords({ lat: studentLat, lng: studentLng, accuracy });
         const targetLat = institution?.center_lat || -6.2088;
         const targetLng = institution?.center_lng || 106.8456;
-        const dist = Math.round(calculateHaversineDistance(targetLat, targetLng, studentLat, studentLng));
-        const maxRadius = institution?.max_radius_meters || 200;
 
-        // Toleransi cerdas akurasi sensor HP
-        const effectiveDistance = Math.max(0, dist - accuracy);
-        const isWithin = dist <= maxRadius || effectiveDistance <= maxRadius;
+        const nextGps = evaluateGpsSample(
+          gpsStabilityRef.current,
+          { lat: studentLat, lng: studentLng, accuracy, timestamp: Date.now() },
+          { lat: targetLat, lng: targetLng }
+        );
+        gpsStabilityRef.current = nextGps;
 
         const isDefaultJakarta = Math.abs(targetLat - (-6.2088)) < 0.001 && Math.abs(targetLng - 106.8456) < 0.001;
-        let msg = isWithin
-          ? `Dalam radius sekolah (${dist}m, akurasi GPS: ±${accuracy}m)`
-          : `Di luar radius sekolah (${dist}m, batas max: ${maxRadius}m, akurasi: ±${accuracy}m)`;
-
-        if (!isWithin && isDefaultJakarta && dist > 5000) {
+        let msg = nextGps.message;
+        if (!nextGps.passed && isDefaultJakarta && (nextGps.distance || 0) > 5000) {
           msg += ' (Catatan: Titik sekolah di admin masih default Monas Jakarta)';
         }
 
@@ -1910,29 +1869,37 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
           ...prev,
           gps: {
             checking: false,
-            passed: isWithin,
-            distance: dist,
-            accuracy,
+            passed: nextGps.passed,
+            status: nextGps.status,
+            distance: nextGps.distance,
+            accuracy: nextGps.accuracy,
             message: msg,
           },
         }));
 
-        if (isWithin) {
-          showNotification(`Lokasi GPS HP terverifikasi (${dist}m, akurasi ±${accuracy}m)!`, 'success');
+        if (nextGps.status === 'inside') {
+          showNotification(`Lokasi GPS terverifikasi (${nextGps.distance}m, akurasi ±${accuracy}m)!`, 'success');
+        } else if (nextGps.status === 'inconclusive') {
+          showNotification(msg, 'info');
         } else {
-          showNotification(`Di luar radius: ${dist}m (Maks ${maxRadius}m, akurasi ±${accuracy}m)`, 'error');
+          showNotification(msg, 'error');
         }
       },
       (err) => {
-        let msg = 'Izin lokasi belum diberikan: ' + err.message;
-        if (err.code === 1) msg = 'Izin lokasi GPS ditolak oleh browser. Buka setelan izin situs di URL bar.';
-        else if (err.code === 2) msg = 'Layanan GPS perangkat mati. Aktifkan GPS pada HP Anda.';
-        else if (err.code === 3) msg = 'Waktu pencarian koordinat GPS habis. Coba lagi.';
+        const nextGps = evaluateGpsError(gpsStabilityRef.current, err.code, err.message, Date.now());
+        gpsStabilityRef.current = nextGps;
         setPreflightStatus((prev) => ({
           ...prev,
-          gps: { checking: false, passed: false, distance: null, message: msg },
+          gps: {
+            checking: false,
+            passed: nextGps.passed,
+            status: nextGps.status,
+            distance: nextGps.distance,
+            accuracy: nextGps.accuracy,
+            message: nextGps.message,
+          },
         }));
-        showNotification(msg, 'error');
+        showNotification(nextGps.message, nextGps.passed ? 'info' : 'error');
       },
       { enableHighAccuracy: true, timeout: 15000, maximumAge: 0 }
     );
@@ -6777,6 +6744,22 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
             </div>
           ))}
         </div>
+
+        {/* Pengingat Akun Google Wajib pada Google Form (Tahap 5) */}
+        {(currentUser?.google_email || (currentUser?.email && currentUser.email !== '-' && currentUser.email !== 'student@gmail.com')) && (
+          <div className="relative z-20 bg-blue-50/95 border-b border-blue-200 px-3 py-1.5 flex flex-wrap items-center justify-between gap-2 text-[11px] text-blue-900 shrink-0">
+            <div className="flex items-center gap-1.5 min-w-0">
+              <ShieldCheck className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+              <span className="truncate">
+                Akun Google wajib di Form:{' '}
+                <strong className="font-mono text-blue-950">{currentUser.google_email || currentUser.email}</strong>
+              </span>
+            </div>
+            <span className="text-[10px] text-blue-700">
+              Pastikan email yang tampil di bagian atas Google Form sesuai dengan akun ini.
+            </span>
+          </div>
+        )}
 
         {activeExam?.gform_base_url ? (
           <iframe

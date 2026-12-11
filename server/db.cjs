@@ -21,6 +21,7 @@
 const path = require('path');
 const fs   = require('fs');
 const { validateParticipants } = require('./participant-validation.cjs');
+const { verifyGoogleCredential, setCustomGoogleVerifier } = require('./google-sso.cjs');
 
 const DB_PATH = process.env.EXAMGUARD_DB_PATH || path.resolve(__dirname, '..', 'examguard.db');
 
@@ -1300,13 +1301,217 @@ const dbApi = {
   resetStudentSSO(studentId) {
     const user = this.getUserById(studentId);
     if (!user) throw new Error('Data peserta tidak ditemukan.');
-    // Pertahankan email profil peserta; hanya putus tautan Google SSO
+    // Pertahankan email profil peserta; hanya putus tautan Google SSO & bersihkan sesi presence terkait
     if (!user.password) {
       this.saveUser({ id: studentId, google_linked: false, google_id: null, google_email: null, google_linked_at: null, password: safeStr(user.nis || user.nisn, '').trim() });
     } else {
       this.saveUser({ id: studentId, google_linked: false, google_id: null, google_email: null, google_linked_at: null });
     }
+    try {
+      db.prepare('DELETE FROM user_presence WHERE user_id = ?').run(String(studentId));
+    } catch {}
     return this.getUserById(studentId);
+  },
+
+  // ── Tahap 5: Verifikasi Google SSO di Server (Admin & Peserta) ────────────
+  async verifyAndLoginGoogle({ idToken = '', accessToken = '', mode = 'student' } = {}) {
+    const inst = this.getInstitution() || {};
+    const verified = await verifyGoogleCredential({
+      idToken,
+      accessToken,
+      expectedClientId: inst.google_client_id || '',
+    });
+    if (!verified.success) {
+      return { success: false, statusCode: verified.statusCode || 401, message: verified.message };
+    }
+    const { email, sub } = verified.profile;
+    const nowIso = new Date().toISOString();
+
+    if (mode === 'admin') {
+      const verifiedAdminEmail = String(inst.google_oauth_verified_email || '').trim().toLowerCase();
+      if (!inst.google_oauth_verified || !verifiedAdminEmail) {
+        return {
+          success: false,
+          statusCode: 403,
+          message: 'Google SSO Super Admin belum terverifikasi di server. Silakan verifikasi melalui Pengaturan Instansi.',
+        };
+      }
+      if (email !== verifiedAdminEmail) {
+        return {
+          success: false,
+          statusCode: 403,
+          message: `Akses ditolak! Email Google (${email}) tidak cocok dengan email Super Admin terverifikasi (${verifiedAdminEmail}).`,
+        };
+      }
+      const adminRow = db.prepare("SELECT * FROM users WHERE role = 'admin' LIMIT 1").get();
+      if (!adminRow) {
+        return { success: false, statusCode: 404, message: 'Akun Super Admin tidak ditemukan di database.' };
+      }
+      const adminUser = rowToUser(adminRow);
+      return { success: true, statusCode: 200, user: adminUser, verifiedEmail: email };
+    }
+
+    // Mode peserta: cari berdasarkan google_email atau email profil (case-insensitive)
+    const studentRow = db.prepare(`
+      SELECT * FROM users
+      WHERE role = 'student'
+        AND (LOWER(COALESCE(google_email, '')) = LOWER(?) OR LOWER(COALESCE(email, '')) = LOWER(?))
+      LIMIT 1
+    `).get(email, email);
+
+    if (!studentRow) {
+      return {
+        success: false,
+        statusCode: 404,
+        message: `Akun Google "${email}" belum terdaftar di basis data peserta. Hubungi panitia/proktor.`,
+      };
+    }
+
+    const stu = rowToUser(studentRow);
+    if (!stu.is_active) {
+      return { success: false, statusCode: 403, message: 'Akun peserta dinonaktifkan oleh pengawas/admin.' };
+    }
+    if (!stu.is_verified) {
+      return { success: false, statusCode: 403, message: 'Akun peserta belum diverifikasi oleh admin.' };
+    }
+
+    // Pastikan email/sub Google tidak tertaut ke peserta lain
+    const conflict = db.prepare(`
+      SELECT id, nama FROM users
+      WHERE role = 'student' AND id != ?
+        AND (LOWER(COALESCE(google_email, '')) = LOWER(?) OR (google_id IS NOT NULL AND google_id = ?))
+      LIMIT 1
+    `).get(stu.id, email, sub);
+    if (conflict) {
+      return {
+        success: false,
+        statusCode: 409,
+        message: `Akun Google "${email}" sudah tertaut ke peserta lain (${conflict.nama}).`,
+      };
+    }
+
+    // Perbarui penautan terverifikasi di server
+    db.prepare(`
+      UPDATE users
+      SET google_linked = 1,
+          google_id = ?,
+          google_email = ?,
+          google_linked_at = COALESCE(google_linked_at, ?),
+          updated_at = ?
+      WHERE id = ?
+    `).run(sub, email, nowIso, nowIso, stu.id);
+
+    const updated = this.getUserById(stu.id);
+    return { success: true, statusCode: 200, user: updated, verifiedEmail: email };
+  },
+
+  async verifyAndLinkStudentGoogle({ userId, idToken = '', accessToken = '' } = {}) {
+    if (!userId) {
+      return { success: false, statusCode: 400, message: 'ID peserta wajib disertakan.' };
+    }
+    const stu = this.getUserById(userId);
+    if (!stu || stu.role !== 'student') {
+      return { success: false, statusCode: 404, message: 'Data peserta tidak ditemukan.' };
+    }
+    if (!stu.is_active) {
+      return { success: false, statusCode: 403, message: 'Akun peserta dinonaktifkan.' };
+    }
+
+    const inst = this.getInstitution() || {};
+    const verified = await verifyGoogleCredential({
+      idToken,
+      accessToken,
+      expectedClientId: inst.google_client_id || '',
+    });
+    if (!verified.success) {
+      return { success: false, statusCode: verified.statusCode || 401, message: verified.message };
+    }
+
+    const { email, sub } = verified.profile;
+    const nowIso = new Date().toISOString();
+
+    // Jika peserta sudah tertaut ke Google email lain, tolak kecuali sudah di-reset oleh admin
+    if (stu.google_linked && stu.google_email && stu.google_email.trim().toLowerCase() !== email) {
+      return {
+        success: false,
+        statusCode: 403,
+        message: `Akun ini sudah tertaut ke "${stu.google_email}". Gunakan akun Google tersebut atau minta pengawas melakukan Reset SSO.`,
+      };
+    }
+
+    // Jika peserta sudah punya email profil resmi di database (bukan placeholder), pastikan cocok
+    const registeredEmail = String(stu.email || '').trim().toLowerCase();
+    if (registeredEmail && registeredEmail !== '-' && registeredEmail !== 'student@gmail.com' && registeredEmail !== email) {
+      return {
+        success: false,
+        statusCode: 403,
+        message: `Email Google "${email}" tidak sesuai dengan email terdaftar Anda (${registeredEmail}).`,
+      };
+    }
+
+    // Pastikan email/sub Google belum dipakai peserta lain
+    const conflict = db.prepare(`
+      SELECT id, nama FROM users
+      WHERE role = 'student' AND id != ?
+        AND (LOWER(COALESCE(google_email, '')) = LOWER(?) OR (google_id IS NOT NULL AND google_id = ?))
+      LIMIT 1
+    `).get(stu.id, email, sub);
+    if (conflict) {
+      return {
+        success: false,
+        statusCode: 409,
+        message: `Akun Google "${email}" sudah tertaut dengan peserta lain (${conflict.nama}).`,
+      };
+    }
+
+    db.prepare(`
+      UPDATE users
+      SET google_linked = 1,
+          google_id = ?,
+          google_email = ?,
+          google_linked_at = ?,
+          updated_at = ?
+      WHERE id = ?
+    `).run(sub, email, nowIso, nowIso, stu.id);
+
+    const updated = this.getUserById(stu.id);
+    return { success: true, statusCode: 200, user: updated, verifiedEmail: email };
+  },
+
+  async verifyAndSaveAdminGoogleOAuth({ idToken = '', accessToken = '', clientId = '', clientSecret = '' } = {}) {
+    const inst = this.getInstitution() || {};
+    const targetClientId = String(clientId || inst.google_client_id || '').trim();
+    if (!targetClientId) {
+      return { success: false, statusCode: 400, message: 'Google OAuth Client ID wajib diisi terlebih dahulu.' };
+    }
+
+    const verified = await verifyGoogleCredential({
+      idToken,
+      accessToken,
+      expectedClientId: targetClientId,
+    });
+    if (!verified.success) {
+      return { success: false, statusCode: verified.statusCode || 401, message: verified.message };
+    }
+
+    const nowIso = new Date().toISOString();
+    const updatedInst = this.updateInstitution({
+      ...inst,
+      google_client_id: targetClientId,
+      google_client_secret: clientSecret !== undefined && clientSecret !== '' ? clientSecret : inst.google_client_secret,
+      google_oauth_enabled: true,
+      google_oauth_verified: true,
+      google_oauth_verified_email: verified.profile.email,
+      google_oauth_verified_at: nowIso,
+    });
+
+    return {
+      success: true,
+      statusCode: 200,
+      institution: updatedInst,
+      verifiedEmail: verified.profile.email,
+      verifiedName: verified.profile.name,
+    };
   },
 
   bulkUsersAction(action, userIds = []) {
@@ -2673,4 +2878,4 @@ function broadcast(event, data) {
   });
 }
 
-module.exports = { db, dbApi, setWss, broadcast, generateUUID };
+module.exports = { db, dbApi, setWss, broadcast, generateUUID, setCustomGoogleVerifier };

@@ -2483,29 +2483,26 @@ export default function AdminDashboard({ currentUser, onLogout }) {
 
           if (response.access_token) {
             try {
-              // 3. Verifikasi profil akun Google dari token yang sah
-              const res = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
-                headers: { Authorization: `Bearer ${response.access_token}` },
+              // 3. Verifikasi kredensial Google di sisi server (Tahap 5: bukan ditetapkan browser)
+              const verifyRes = await dbService.verifyAdminGoogleOAuth({
+                accessToken: response.access_token,
+                clientId,
+                clientSecret: (institution.google_client_secret || '').trim(),
               });
-              if (!res.ok) {
-                throw new Error('Gagal mengambil data profil Google dari server Google.');
+              if (!verifyRes?.success || !verifyRes?.verifiedEmail) {
+                throw new Error(verifyRes?.message || 'Verifikasi Google OAuth di server gagal.');
               }
-              const profile = await res.json();
-              const verifiedEmail = profile.email?.trim().toLowerCase();
+              const verifiedEmail = verifyRes.verifiedEmail;
+              const serverInst = verifyRes.institution || {};
 
-              if (!verifiedEmail) {
-                throw new Error('Akun Google tidak menyediakan email yang valid.');
-              }
-
-              // SUKSES VERIFIKASI DENGAN LOGIN GMAIL SUNGGUHAN:
+              // Sinkronkan juga preferensi auth_method & browser_permissions
               const updated = {
                 ...institution,
+                ...serverInst,
                 google_client_id: clientId,
-                google_client_secret: (institution.google_client_secret || '').trim(),
                 google_oauth_enabled: true,
                 google_oauth_verified: true,
                 google_oauth_verified_email: verifiedEmail,
-                google_oauth_verified_at: new Date().toISOString(),
                 auth_method: institution.auth_method === 'CREDENTIALS_ONLY' ? 'BOTH' : (institution.auth_method || 'BOTH'),
                 browser_permissions: {
                   ...(institution.browser_permissions || {}),
@@ -2515,9 +2512,9 @@ export default function AdminDashboard({ currentUser, onLogout }) {
               setInstitution(updated);
               storageService.updateInstitution(updated);
               refreshData();
-              showNotification(`✓ Google OAuth BERHASIL Diverifikasi! Login akun: ${verifiedEmail}. Status SSO kini AKTIF (ON).`, 'success');
+              showNotification(`✓ Google OAuth BERHASIL Diverifikasi Server! Akun: ${verifiedEmail}. Status SSO kini AKTIF (ON).`, 'success');
             } catch (fetchErr) {
-              showNotification(fetchErr.message || 'Gagal memverifikasi profil akun Google.', 'error');
+              showNotification(fetchErr.message || 'Gagal memverifikasi profil akun Google di server.', 'error');
             } finally {
               setTestingOAuth(false);
             }

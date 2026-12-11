@@ -200,6 +200,47 @@ function examGuardSQLitePlugin() {
         }
       }
 
+      // ── /api/db/auth/google-* (Tahap 5: Verifikasi Google SSO di Server) ──
+      if (url === '/api/db/auth/google-login' && method === 'POST') {
+        const result = await dbApi.verifyAndLoginGoogle({
+          idToken: body.idToken || body.id_token || '',
+          accessToken: body.accessToken || body.access_token || '',
+          mode: body.mode || 'student',
+        });
+        if (result.success && result.user) {
+          broadcast('user_saved', { user: result.user });
+        }
+        return sendJson(res, result.statusCode || (result.success ? 200 : 401), result);
+      }
+
+      if (url === '/api/db/auth/google-link' && method === 'POST') {
+        const result = await dbApi.verifyAndLinkStudentGoogle({
+          userId: body.userId || body.user_id || '',
+          idToken: body.idToken || body.id_token || '',
+          accessToken: body.accessToken || body.access_token || '',
+        });
+        if (result.success && result.user) {
+          broadcast('user_saved', { user: result.user });
+        }
+        return sendJson(res, result.statusCode || (result.success ? 200 : 400), result);
+      }
+
+      if (url === '/api/db/auth/google-admin-verify' && method === 'POST') {
+        if (callerRole === 'proctor' || (callerRole !== null && callerRole !== 'admin')) {
+          return sendJson(res, 403, { success: false, error: 'Akses Ditolak: Hanya Super Admin yang dapat memverifikasi Google OAuth.' });
+        }
+        const result = await dbApi.verifyAndSaveAdminGoogleOAuth({
+          idToken: body.idToken || body.id_token || '',
+          accessToken: body.accessToken || body.access_token || '',
+          clientId: body.clientId || body.google_client_id || '',
+          clientSecret: body.clientSecret || body.google_client_secret || '',
+        });
+        if (result.success && result.institution) {
+          broadcast('institution_updated', { institution: result.institution });
+        }
+        return sendJson(res, result.statusCode || (result.success ? 200 : 400), result);
+      }
+
       // ── /api/db/users ────────────────────────────────────────────────────
       if (url === '/api/db/users' && method === 'GET') {
         return sendJson(res, 200, dbApi.getUsers());
