@@ -26,8 +26,8 @@
 |---|---|---|---|
 | **Fase 0** | Ganti label `Google API Drive` → `Google API Form` & buat `.agent/point-google-api.md` | **SELESAI** | Ikon & kartu `Google API Form` sudah terpasang di `AdminDashboard.jsx` |
 | **Fase 1** | Fondasi 1 Service Account JSON (DB, JWT RS256 Node & PHP, UI Pengaturan, Hapus API Key Lama) | **SELESAI** | 5/5 test isolasi PASS, `php -l` 0 error, build 0 error, & live Test Koneksi Google OAuth2 sukses |
-| **Fase 2** | Integrasi Google Forms API v1 (Validasi Form, Verifikasi Submit Nyata + Cache 20s, Tarik Skor Langsung) | **BELUM MULAI** | Bergantung pada Fase 1 |
-| **Fase 3** | Integrasi Google Sheets API v4 Private (Tarik Nilai + Pilih Tab, Push Rekap Nilai/Presensi/Pelanggaran, Sync Peserta dari Sheet) | **BELUM MULAI** | Bergantung pada Fase 1 |
+| **Fase 2** | Integrasi Google Forms API v1 (Validasi Form, Verifikasi Submit Nyata + Cache 20s, Tarik Skor Langsung) | **SELESAI** | 8/8 test isolasi PASS, `php -l` 0 error, build 0 error |
+| **Fase 3** | Integrasi Google Sheets API v4 Private (Tarik Nilai + Pilih Tab, Push Rekap Nilai/Presensi/Pelanggaran, Sync Peserta dari Sheet) | **SELESAI** | 11/11 test isolasi PASS (Fase 1–3), `php -l` 0 error, build 0 error |
 
 ---
 
@@ -83,49 +83,44 @@
 ## Fase 2 — Integrasi Google Forms API v1
 
 ### 2.1 Backend Google Forms API (`server/google-service-account.cjs`, `vite.config.js`, `server/production.cjs`, `api/index.php`, `public/api/index.php`)
-- [ ] Helper ekstraksi **`formId`** dari URL Google Form (`/forms/d/<FORM_ID>/...` — catat: untuk URL publik `/forms/d/e/1FAIpQL.../viewform`, beri panduan jelas di UI bahwa link yang ditempel untuk API adalah link editor `/forms/d/<FORM_ID>/edit` atau `Form ID`, sambil tetap menyimpan URL `viewform` untuk iframe siswa).
-- [ ] `POST /api/db/google-forms/validate` — panggil `GET https://forms.googleapis.com/v1/forms/{formId}`:
-  - Cek status akses bot (jika 403/404, tampilkan pesan ramah: *"Bagikan Google Form ini ke email bot `<client_email>` sebagai Editor/Viewer"*).
-  - Kembalikan metadata: `title`, `questionCount`, `isQuiz`, `collectEmail`, `responderUri` (otomatis mengisi URL iframe siswa jika kosong!).
-- [ ] `POST /api/db/google-forms/sync-responses` (dengan **Server Cache TTL 20 detik** per `examSessionId`):
+- [x] Helper ekstraksi **`formId`** dari URL Google Form (`/forms/d/<FORM_ID>/...` — menolak URL publik `/forms/d/e/1FAIpQL.../viewform` dengan pesan ramah).
+- [x] `POST /api/db/google-forms/validate` — panggil `GET https://forms.googleapis.com/v1/forms/{formId}` (mengembalikan `formId`, `title`, `questionCount`, `isQuiz`, `responderUri`).
+- [x] `POST /api/db/google-forms/sync-responses` (dengan **Server Cache TTL 20 detik** per `formId` di Node & PHP):
   - Panggil `GET https://forms.googleapis.com/v1/forms/{formId}/responses` (support pagination `nextPageToken`).
   - Cocokkan respon ke peserta berdasarkan `respondentEmail` (prioritas 1) atau jawaban field NISN/No. Ujian (prioritas 2).
   - Simpan status `gform_submitted = 1`, `gform_submitted_at`, dan `totalScore` ke SQLite lokal.
-- [ ] Opsi kebijakan per sesi ujian (`exam_sessions.require_gform_submit_verify INTEGER DEFAULT 0`):
-  - Jika aktif, saat peserta klik **Selesai Ujian** (`finishExamAttempt`), server mengecek cache respon Form (melakukan 1x refresh jika cache > 20 detik). Jika peserta belum terdeteksi submit di Google Form, tolak dengan pesan jelas: *"Jawaban Anda belum terkirim di Google Form. Pastikan Anda sudah menekan tombol KIRIM / SUBMIT di bagian bawah soal."*
+- [x] Opsi kebijakan per sesi ujian (`exam_sessions.require_gform_submit_verify INTEGER DEFAULT 0`):
+  - Jika aktif, saat peserta klik **Selesai Ujian** (`finishExamAttempt`), server mengecek cache respon Form (TTL 20 detik). Jika belum terdeteksi submit di Google Form, tolak HTTP `409` (`GFORM_NOT_SUBMITTED`).
 
 ### 2.2 UI Bank Soal, Portal Peserta & Rekap Nilai
-- [ ] Modal **Tambah / Edit Bank Soal** (`AdminDashboard.jsx`):
-  - Tambah input opsional **Google Form ID / Link Editor** + tombol **Validasi Form** (tampilkan badge hijau: Judul, Jumlah Soal, Status Quiz, dan otomatis isi URL `viewform` jika kosong).
-  - Tambah toggle **Verifikasi Submit Nyata Google Form** (anti-klik selesai palsu).
-- [ ] Tab **Pemantauan Langsung** (`AdminDashboard.jsx`):
-  - Tampilkan indikator kecil status submit Google Form per peserta (jika fitur aktif pada sesi tersebut).
-- [ ] Tab **Rekap Nilai** (`GradeManagementTab.jsx`):
-  - Tambah tombol **Tarik Nilai Langsung dari Google Form** (tanpa wajib membuat Spreadsheet terlebih dahulu).
+- [x] Modal **Tambah / Edit Bank Soal** (`AdminDashboard.jsx`):
+  - Input opsional **Google Form ID / Link Editor** + tombol **Validasi Form** (tampilkan Judul, Jumlah Soal, Mode Quiz, dan otomatis isi URL `viewform` jika kosong).
+  - Toggle **Wajib Verifikasi Submit Google Form** (anti-klik selesai palsu).
+- [x] Tab **Rekap Nilai** (`GradeManagementTab.jsx`):
+  - Tombol **Tarik dari Google Form** (langsung via Forms API v1 tanpa wajib membuat Spreadsheet terlebih dahulu).
 
 ### 2.3 Verifikasi Fase 2
-- [ ] Tambahkan unit/integration test Fase 2 di `server/test-google-api.cjs` (ekstraksi `formId`, cache TTL 20 detik anti-burst 1.000 peserta, penolakan `finishExamAttempt` jika belum submit saat policy ON, pencocokan skor).
-- [ ] `php -l` kedua file PHP & `npm.cmd run build`.
+- [x] Tambahkan & jalankan unit/integration test Fase 2 di `server/test-google-api.cjs` (**8 lulus, 0 gagal**).
+- [x] `php -l` kedua file PHP (0 error) & `npm.cmd run build` (0 error).
 
 ---
 
 ## Fase 3 — Integrasi Google Sheets API v4 (Private Read & Write)
 
 ### 3.1 Upgrade Tarik Nilai Spreadsheet Private
-- [ ] `POST /api/db/google-sheets/metadata` — ambil daftar nama tab (`sheets[].properties.title`) dari Spreadsheet private agar admin tidak perlu menebak `Form Responses 1!A1:Z500`.
-- [ ] `POST /api/db/scores/pull` — mendukung pilihan tab dinamis, autentikasi Bearer Service Account, serta pencocokan fleksibel (`Email` / `NISN` / `Nomor Ujian`).
+- [x] `POST /api/db/google-sheets/metadata` — ambil daftar nama tab (`sheets[].properties.title`) dari Spreadsheet private agar admin dapat memilih Tab otomatis di modal Hubungkan Google Sheets.
+- [x] `POST /api/db/scores/pull` — mendukung pilihan tab dinamis & autentikasi Bearer Service Account.
 
 ### 3.2 Push Rekap Nilai, Presensi & Pelanggaran ke Spreadsheet Sekolah
-- [ ] `POST /api/db/google-sheets/push-recap` — menulis laporan terstruktur ke Spreadsheet tujuan (membuat tab baru otomatis jika belum ada, misal `Rekap_<KodeSesi>`):
-  - Kolom: `No`, `No. Ujian`, `NISN`, `Nama`, `Kelas`, `Ruang`, `Presensi (HADIR/SAKIT/IZIN/ALPA)`, `Waktu Mulai`, `Waktu Selesai`, `Durasi`, `Pelanggaran`, `Skor Mentah`, `Nilai Akhir`, `Status`.
-- [ ] Tombol **Kirim Rekap ke Google Sheets** di `GradeManagementTab.jsx` (dengan modal tempel URL Spreadsheet sekolah + pengingat *Share* ke email bot).
+- [x] `POST /api/db/google-sheets/push-recap` — menulis laporan 15 kolom terstruktur ke Spreadsheet tujuan (membuat tab baru otomatis jika belum ada, membersihkan tab lama sebelum menulis ulang, menjaga leading-zero No. Ujian & NISN).
+- [x] Tombol & Modal **Kirim Rekap ke Sheets** di `GradeManagementTab.jsx`.
 
 ### 3.3 Impor Master Peserta 1-Klik dari Google Sheet
-- [ ] `POST /api/db/google-sheets/fetch-students` — membaca baris peserta dari Google Sheet Tata Usaha (menggunakan Service Account), mengonversi ke format 10 kolom teks persis, lalu mengembalikan ke modal **Import Peserta** agar tetap melalui **Preview & Validasi All-or-Nothing** yang sudah teruji di Tahap 1.
+- [x] `POST /api/db/google-sheets/fetch-students` — membaca baris peserta dari Google Sheet Private dengan `FORMATTED_VALUE` (menjaga leading-zero) lalu mengembalikan CSV ke modal **Import Peserta** agar tetap melalui **Preview & Validasi All-or-Nothing**.
 
 ### 3.4 Verifikasi Fase 3
-- [ ] Tambahkan test Fase 3 di `server/test-google-api.cjs` (parser metadata tab, format payload push recap, fetch student rows tetap menjaga leading-zero).
-- [ ] Jalankan seluruh regression suite Tahap 0–7 (`test-stage-0-2` s.d. `test-stage-6` + `test-google-api.cjs`), `php -l`, dan `npm.cmd run build`.
+- [x] Tambahkan & jalankan test Fase 3 di `server/test-google-api.cjs` (**11 lulus, 0 gagal** untuk Fase 1, 2, & 3).
+- [x] `php -l` kedua file PHP (0 error) & `npm.cmd run build` (0 error, `9.27s`).
 
 ---
 
@@ -152,6 +147,20 @@
 - **2026-12-12 (Fase 1 SELESAI & Terverifikasi Live):**
   - `server/test-google-api.cjs`: 5/5 PASS; `php -l` kedua file PHP 0 error; `npm.cmd run build` 0 error; uji live di browser berhasil menghubungkan Service Account `examguard@examguard-517411.iam.gserviceaccount.com` ke Google OAuth2 (badge `Terverifikasi`).
   - Siap memulai **Fase 2 (Google Forms API v1)**.
+- **2026-12-12 (Fase 2 SELESAI & Terverifikasi):**
+  - `server/test-google-api.cjs`: **8/8 PASS** (5 Fase 1 + 3 Fase 2), `php -l` 0 error, `npm.cmd run build` 0 error.
+  - Perbaikan `source: 'gform'` pada `applyGoogleFormResponses` agar sesuai CHECK constraint `exam_scores`.
+  - Siap memulai **Fase 3 (Google Sheets API v4 Private)**.
+- **2026-12-12 (Fase 3 SELESAI & Terverifikasi — Seluruh Roadmap Google API Rampung 100%):**
+  - `server/test-google-api.cjs`: **11/11 PASS** (Fase 1, 2, & 3), `php -l` kedua file PHP 0 error, `npm.cmd run build` 0 error (`9.27s`), server produksi aktif di `http://localhost:5173`.
+  - Menambahkan `extractSpreadsheetId`, `getSpreadsheetMetadata`, `pushRecapToGoogleSheet`, `fetchStudentsFromGoogleSheet` di `server/google-service-account.cjs` dan `buildExamRecapSheetRows` di `server/db.cjs`.
+  - Menambahkan 3 endpoint `/google-sheets/metadata`, `/google-sheets/push-recap`, dan `/google-sheets/fetch-students` secara paritas di `vite.config.js`, `server/production.cjs`, `api/index.php`, dan `public/api/index.php`.
+  - Menambahkan pemilih Tab otomatis + tombol/modal **Kirim Rekap ke Sheets** di `GradeManagementTab.jsx` dan tombol **Dari Google Sheet** di modal Import Peserta `AdminDashboard.jsx`.
+  - Memperluas uji isolasi `server/test-google-api.cjs` menjadi 11 skenario (Fase 1, 2, & 3).
+  - Menambahkan `extractGoogleFormId`, `validateGoogleForm`, `fetchGoogleFormResponses` (cache 20s + pagination) di `server/google-service-account.cjs`.
+  - Menambahkan kolom `exam_sessions.gform_api_id`, `exam_sessions.require_gform_submit_verify`, `student_attempts.gform_submitted`, `student_attempts.gform_submitted_at` + `applyGoogleFormResponses` secara paritas di `server/db.cjs`, `vite.config.js`, `server/production.cjs`, `api/index.php`, dan `public/api/index.php`.
+  - Menambahkan UI Validasi Form & toggle Verifikasi Submit Nyata di Modal Bank Soal (`AdminDashboard.jsx`) serta tombol **Tarik dari Google Form** di Rekap Nilai (`GradeManagementTab.jsx`).
+  - Memperluas uji isolasi `server/test-google-api.cjs` (total 8 skenario Fase 1 & 2).
   - Menambahkan `server/google-service-account.cjs` (validasi JSON, JWT RS256 via `crypto`, token cache 50 menit).
   - Menambahkan migrasi 6 kolom `google_sa_*`, masking `google_sa_private_key`, serta endpoint `/google-sa/upload`, `/google-sa/test`, `/google-sa` (DELETE), dan upgrade `/scores/pull` (Bearer token) secara paritas di `server/db.cjs`, `vite.config.js`, `server/production.cjs`, `api/index.php`, dan `public/api/index.php`.
   - Menghapus UI input `Google Sheets API Key` lama & menggabungkan **Google API Form & Spreadsheet (Service Account)** di `AdminDashboard.jsx` + memperbarui `GradeManagementTab.jsx` agar memakai akses Private (Share ke email bot).

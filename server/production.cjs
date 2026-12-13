@@ -438,6 +438,31 @@ const server = http.createServer(async (req, res) => {
             return sendJson(res, r.statusCode || (r.success ? 200 : 400), r);
           }
           if (sub === '/finish') {
+            // Fase 2: Verifikasi Submit Nyata Google Form (jika diaktifkan per sesi ujian)
+            const examCfg = dbApi.getExamSessionById(examId);
+            const saSec = dbApi.getGoogleServiceAccountSecret();
+            if (
+              examCfg &&
+              examCfg.require_gform_submit_verify &&
+              examCfg.gform_api_id &&
+              saSec.verified &&
+              saSec.enabled &&
+              !dbApi.hasStudentSubmittedGForm(studentId, examId)
+            ) {
+              try {
+                const syncRes = await googleSA.fetchGoogleFormResponses(saSec, examCfg.gform_api_id, { ttlMs: 20_000 });
+                dbApi.applyGoogleFormResponses(examId, syncRes.responses, { syncScores: false });
+              } catch (syncErr) {
+                console.warn('[Google Forms API] Gagal verifikasi submit saat finish:', syncErr?.message || syncErr);
+              }
+              if (!dbApi.hasStudentSubmittedGForm(studentId, examId)) {
+                return sendJson(res, 409, {
+                  success: false,
+                  code: 'GFORM_NOT_SUBMITTED',
+                  message: 'Jawaban Anda belum terdeteksi terkirim di Google Form. Pastikan Anda sudah menekan tombol KIRIM / SUBMIT di bagian bawah soal lalu coba lagi.',
+                });
+              }
+            }
             const r = dbApi.finishExamAttempt(studentId, examId, {
               attemptRevision: body.attemptRevision ?? body.attempt_revision,
               timeSpentSeconds: body.timeSpentSeconds ?? body.time_spent_seconds,
@@ -666,6 +691,97 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 200, { success: true, institution: inst });
       }
 
+      // Google Forms API v1 (Fase 2)
+      if (pathname === '/api/db/google-forms/validate' && method === 'POST') {
+        if (callerRole === 'proctor' || (callerRole !== null && callerRole !== 'admin')) {
+          return sendJson(res, 403, { error: 'Akses Ditolak: Hanya Super Admin yang dapat memvalidasi Google Form.' });
+        }
+        const formUrlOrId = body?.formUrl || body?.formId || body?.gform_api_id || '';
+        const saSecret = dbApi.getGoogleServiceAccountSecret();
+        try {
+          const meta = await googleSA.validateGoogleForm(saSecret, formUrlOrId);
+          return sendJson(res, 200, { success: true, ...meta });
+        } catch (err) {
+          return sendJson(res, 400, { success: false, error: err?.message || 'Gagal memvalidasi Google Form.' });
+        }
+      }
+
+      if (pathname === '/api/db/google-forms/sync-responses' && method === 'POST') {
+        const examSessionId = body?.examSessionId || body?.exam_session_id || '';
+        const exam = dbApi.getExamSessionById(examSessionId);
+        if (!exam) return sendJson(res, 404, { error: 'Sesi ujian tidak ditemukan.' });
+        const targetForm = (body?.formUrl || body?.formId || exam.gform_api_id || '').trim();
+        if (!targetForm) {
+          return sendJson(res, 400, { error: 'Google Form ID / Link Editor belum diisi pada Bank Soal sesi ujian ini.' });
+        }
+        const saSecret = dbApi.getGoogleServiceAccountSecret();
+        try {
+          const fetched = await googleSA.fetchGoogleFormResponses(saSecret, targetForm, {
+            forceRefresh: Boolean(body?.forceRefresh),
+            ttlMs: 20_000,
+          });
+          const applied = dbApi.applyGoogleFormResponses(examSessionId, fetched.responses, {
+            syncScores: body?.syncScores !== false,
+          });
+          return sendJson(res, 200, {
+            ...applied,
+            formId: fetched.formId,
+            fromCache: fetched.fromCache,
+            fetchedAt: fetched.fetchedAt,
+          });
+        } catch (err) {
+          return sendJson(res, 400, { success: false, error: err?.message || 'Gagal menyinkronkan respon Google Form.' });
+        }
+      }
+
+      // Google Sheets API v4 (Fase 3 — Metadata, Push Rekap, Fetch Peserta)
+      if (pathname === '/api/db/google-sheets/metadata' && method === 'POST') {
+        const spreadsheetUrl = body?.spreadsheetUrl || body?.url || '';
+        const saSecret = dbApi.getGoogleServiceAccountSecret();
+        try {
+          const meta = await googleSA.getSpreadsheetMetadata(saSecret, spreadsheetUrl);
+          return sendJson(res, 200, { success: true, ...meta });
+        } catch (err) {
+          return sendJson(res, 400, { success: false, error: err?.message || 'Gagal membaca metadata Spreadsheet.' });
+        }
+      }
+
+      if (pathname === '/api/db/google-sheets/push-recap' && method === 'POST') {
+        const examSessionId = body?.examSessionId || body?.exam_session_id || '';
+        const spreadsheetUrl = body?.spreadsheetUrl || body?.url || '';
+        const recap = dbApi.buildExamRecapSheetRows(examSessionId);
+        if (!recap.success) {
+          return sendJson(res, 404, { success: false, error: recap.error });
+        }
+        const saSecret = dbApi.getGoogleServiceAccountSecret();
+        try {
+          const pushed = await googleSA.pushRecapToGoogleSheet(saSecret, {
+            spreadsheetUrl: spreadsheetUrl || recap.exam.respon_base_url || '',
+            sheetTitle: body?.sheetTitle || recap.defaultSheetTitle,
+            rows: recap.rows,
+          });
+          return sendJson(res, 200, { success: true, ...pushed, totalStudents: Math.max(0, recap.rows.length - 1) });
+        } catch (err) {
+          return sendJson(res, 400, { success: false, error: err?.message || 'Gagal mengirim rekap ke Google Sheets.' });
+        }
+      }
+
+      if (pathname === '/api/db/google-sheets/fetch-students' && method === 'POST') {
+        if (callerRole === 'proctor' || (callerRole !== null && callerRole !== 'admin')) {
+          return sendJson(res, 403, { error: 'Akses Ditolak: Hanya Super Admin yang dapat mengimpor peserta dari Google Sheet.' });
+        }
+        const saSecret = dbApi.getGoogleServiceAccountSecret();
+        try {
+          const fetched = await googleSA.fetchStudentsFromGoogleSheet(saSecret, {
+            spreadsheetUrl: body?.spreadsheetUrl || body?.url || '',
+            sheetTitle: body?.sheetTitle || '',
+          });
+          return sendJson(res, 200, { success: true, ...fetched });
+        } catch (err) {
+          return sendJson(res, 400, { success: false, error: err?.message || 'Gagal membaca daftar peserta dari Google Sheet.' });
+        }
+      }
+
       // Exam Scores (v1.4)
       if (pathname.startsWith('/api/db/scores')) {
         if (pathname.startsWith('/api/db/scores/student/')) {
@@ -768,10 +884,18 @@ const server = http.createServer(async (req, res) => {
                     }
 
                     let rawScore = 0;
+                    let detectedMax = Number(exam.score_max) || 100;
                     if (scoreColIdx !== -1 && row[scoreColIdx]) {
-                      const scoreStr = String(row[scoreColIdx]).replace(',', '.');
-                      const parsed = parseFloat(scoreStr.match(/[0-9.]+/)?.[0] || '0');
-                      rawScore = isNaN(parsed) ? 0 : parsed;
+                      const scoreStr = String(row[scoreColIdx]).replace(/,/g, '.').trim();
+                      const slashMatch = scoreStr.match(/([0-9.]+)\s*\/\s*([0-9.]+)/);
+                      if (slashMatch) {
+                        rawScore = parseFloat(slashMatch[1]) || 0;
+                        const sheetMax = parseFloat(slashMatch[2]) || 0;
+                        if (sheetMax > 0) detectedMax = sheetMax;
+                      } else {
+                        const parsed = parseFloat(scoreStr.match(/[0-9.]+/)?.[0] || '0');
+                        rawScore = isNaN(parsed) ? 0 : parsed;
+                      }
                     }
 
                     const subTime = timestampColIdx !== -1 && row[timestampColIdx] ? String(row[timestampColIdx]) : new Date().toISOString();
@@ -781,7 +905,7 @@ const server = http.createServer(async (req, res) => {
                       student_id: matchedUser ? matchedUser.id : null,
                       student_email: email,
                       score_raw: rawScore,
-                      score_max: exam.score_max || 100,
+                      score_max: detectedMax,
                       submission_time: subTime,
                       source: 'gform',
                       status: exam.score_status || 'draft',

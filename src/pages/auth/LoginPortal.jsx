@@ -25,6 +25,7 @@ import QrScannerModal from '../../components/common/QrScannerModal';
 import { storageService, getOrCreateDeviceId, getDeviceClientInfo } from '../../services/storageService';
 import { dbService } from '../../services/dbService';
 import { APP_VERSION } from '../../constants/appVersion';
+import { runOnceOriginHealthCheck } from '../../utils/originFeatureGuard';
 
 // Icon Google OAuth Resmi (Multi-warna)
 function GoogleBrandIcon({ className = 'w-4 h-4' }) {
@@ -58,6 +59,37 @@ export default function LoginPortal({ institution: propInstitution, onLoginSucce
       setInstState(propInstitution);
     }
   }, [propInstitution]);
+
+  // Cek 1x validitas OAuth & Fraud Defense ketika URL HTTPS publik berubah (skip untuk localhost / IP lokal)
+  useEffect(() => {
+    if (!instState || (!instState.google_oauth_enabled && !instState.recaptcha_enabled)) return;
+    let cancelled = false;
+    runOnceOriginHealthCheck(instState, {
+      persistUpdate: async (nextInst) => {
+        storageService.updateInstitution(nextInst);
+        try {
+          return await dbService.updateInstitution(nextInst);
+        } catch {
+          return nextInst;
+        }
+      },
+    }).then((res) => {
+      if (cancelled || !res?.changed || !res.updatedInstitution) return;
+      setInstState(res.updatedInstitution);
+      if (res.disabledFeatures?.length > 0) {
+        setRecaptchaError(false);
+        setErrorMsg(
+          `URL HTTPS berubah (${res.currentOrigin}). Fitur ${res.disabledFeatures.join(' & ')} dinonaktifkan sementara hingga diverifikasi ulang di Pengaturan Admin.`
+        );
+      }
+    });
+    return () => { cancelled = true; };
+  }, [
+    instState?.google_oauth_enabled,
+    instState?.recaptcha_enabled,
+    instState?.google_oauth_verified_origin,
+    instState?.recaptcha_verified_origin,
+  ]);
 
   useEffect(() => {
     const handleSync = () => {

@@ -187,6 +187,423 @@ function clearServiceAccountTokenCache(clientEmail = '') {
   }
 }
 
+// ─── Google Forms API v1 Helpers (Fase 2) ────────────────────────────────────
+// Cache respon per formId (TTL default 20 detik) agar aman untuk 1.000 peserta
+const formResponseCache = new Map();
+
+/**
+ * Ekstrak Form ID resmi dari URL Editor Google Form atau ID mentah.
+ * Catatan Google Forms API:
+ *   - VALID  : https://docs.google.com/forms/d/<FORM_ID>/edit
+ *   - INVALID: https://docs.google.com/forms/d/e/1FAIpQL.../viewform (responder URL)
+ */
+function extractGoogleFormId(rawInput) {
+  const input = String(rawInput || '').trim();
+  if (!input) {
+    return { ok: false, error: 'URL Editor Google Form atau Form ID belum diisi.' };
+  }
+
+  // Deteksi URL responder publik (/forms/d/e/1FAIpQL...)
+  if (/\/forms\/d\/e\//i.test(input) || /^1FAIpQL/i.test(input)) {
+    return {
+      ok: false,
+      isResponderUrl: true,
+      error: 'Link yang ditempel adalah link publik siswa (/forms/d/e/...). Google Forms API membutuhkan link editor (/forms/d/<FORM_ID>/edit) yang sudah dibagikan ke email bot Service Account.',
+    };
+  }
+
+  const editorMatch = input.match(/\/forms\/d\/([a-zA-Z0-9_-]{15,})/);
+  if (editorMatch && editorMatch[1]) {
+    return { ok: true, formId: editorMatch[1] };
+  }
+
+  // Raw Form ID (tanpa slash)
+  if (/^[a-zA-Z0-9_-]{15,120}$/.test(input)) {
+    return { ok: true, formId: input };
+  }
+
+  return {
+    ok: false,
+    error: 'Format Google Form ID / URL Editor tidak dikenali. Gunakan link editor seperti https://docs.google.com/forms/d/<FORM_ID>/edit.',
+  };
+}
+
+/**
+ * Validasi struktur Google Form via GET https://forms.googleapis.com/v1/forms/{formId}
+ */
+async function validateGoogleForm(saConfig, formUrlOrId, options = {}) {
+  const extracted = extractGoogleFormId(formUrlOrId);
+  if (!extracted.ok) {
+    throw new Error(extracted.error);
+  }
+  const fetchImpl = options.fetchImpl || global.fetch;
+  const accessToken = await getServiceAccountAccessToken(saConfig, {
+    fetchImpl,
+    scopes: ['https://www.googleapis.com/auth/forms.body.readonly'],
+  });
+
+  const formId = extracted.formId;
+  const url = `https://forms.googleapis.com/v1/forms/${encodeURIComponent(formId)}`;
+  const resp = await fetchImpl(url, {
+    method: 'GET',
+    headers: { Authorization: `Bearer ${accessToken}` },
+  });
+  const data = await resp.json().catch(() => ({}));
+
+  if (!resp.ok || data.error) {
+    const code = Number(data?.error?.code || resp.status || 400);
+    const botEmail = saConfig?.google_sa_client_email || saConfig?.client_email || '';
+    if (code === 403 || code === 404) {
+      throw new Error(
+        `Akses Google Form ditolak (HTTP ${code}). Pastikan Google Form sudah dibagikan (Tambahkan Kolaborator/Editor) ke email bot: ${botEmail}`
+      );
+    }
+    throw new Error(`Google Forms API: ${data?.error?.message || `HTTP ${code}`}`);
+  }
+
+  const items = Array.isArray(data.items) ? data.items : [];
+  let questionCount = 0;
+  let validQuestionCount = 0;
+  let maxScore = 0;
+  const checkQuestion = (q) => {
+    if (!q) return;
+    questionCount++;
+    const pts = Number(q?.grading?.pointValue || 0);
+    const answers = q?.grading?.correctAnswers?.answers;
+    const hasKey = Array.isArray(answers) && answers.length > 0;
+    if (!Number.isNaN(pts) && pts > 0) {
+      maxScore += pts;
+      if (hasKey) validQuestionCount++;
+    }
+  };
+  for (const it of items) {
+    if (!it) continue;
+    if (it.questionItem?.question) {
+      checkQuestion(it.questionItem.question);
+    } else if (Array.isArray(it.questionGroupItem?.questions)) {
+      for (const q of it.questionGroupItem.questions) {
+        checkQuestion(q);
+      }
+    }
+  }
+  const isQuiz = Boolean(data?.settings?.quizSettings?.isQuiz);
+  const title = String(data?.info?.title || data?.info?.documentTitle || 'Tanpa Judul').trim();
+  const responderUri = String(data?.responderUri || '').trim();
+
+  return {
+    formId,
+    title,
+    questionCount,
+    validQuestionCount,
+    totalItems: items.length,
+    isQuiz,
+    maxScore,
+    responderUri,
+  };
+}
+
+/**
+ * Tarik daftar respon Google Form dengan Server Cache TTL 20 detik (aman untuk 1.000 peserta).
+ * Mengembalikan { formId, fromCache, fetchedAt, responses: [{ responseId, respondentEmail, lastSubmittedTime, totalScore, textValues }] }.
+ */
+async function fetchGoogleFormResponses(saConfig, formUrlOrId, options = {}) {
+  const extracted = extractGoogleFormId(formUrlOrId);
+  if (!extracted.ok) {
+    throw new Error(extracted.error);
+  }
+  const formId = extracted.formId;
+  const ttlMs = Number(options.ttlMs) > 0 ? Number(options.ttlMs) : 20_000;
+  const forceRefresh = Boolean(options.forceRefresh);
+  const fetchImpl = options.fetchImpl || global.fetch;
+  const nowMs = Date.now();
+
+  if (!forceRefresh) {
+    const cached = formResponseCache.get(formId);
+    if (cached && cached.expiresAtMs > nowMs) {
+      return {
+        formId,
+        fromCache: true,
+        fetchedAt: cached.fetchedAt,
+        responses: cached.responses,
+      };
+    }
+  }
+
+  const accessToken = await getServiceAccountAccessToken(saConfig, {
+    fetchImpl,
+    scopes: ['https://www.googleapis.com/auth/forms.responses.readonly'],
+  });
+
+  const collected = [];
+  let pageToken = '';
+  let guardPages = 0;
+
+  while (guardPages < 15) {
+    guardPages++;
+    const qs = pageToken ? `?pageSize=500&pageToken=${encodeURIComponent(pageToken)}` : '?pageSize=500';
+    const url = `https://forms.googleapis.com/v1/forms/${encodeURIComponent(formId)}/responses${qs}`;
+    const resp = await fetchImpl(url, {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${accessToken}` },
+    });
+    const data = await resp.json().catch(() => ({}));
+
+    if (!resp.ok || data.error) {
+      const code = Number(data?.error?.code || resp.status || 400);
+      const botEmail = saConfig?.google_sa_client_email || saConfig?.client_email || '';
+      if (code === 403 || code === 404) {
+        throw new Error(
+          `Akses respon Google Form ditolak (HTTP ${code}). Pastikan Google Form sudah dibagikan (Kolaborator/Editor) ke email bot: ${botEmail}`
+        );
+      }
+      throw new Error(`Google Forms API Responses: ${data?.error?.message || `HTTP ${code}`}`);
+    }
+
+    const batch = Array.isArray(data.responses) ? data.responses : [];
+    for (const r of batch) {
+      const textValues = [];
+      if (r.answers && typeof r.answers === 'object') {
+        for (const ans of Object.values(r.answers)) {
+          const vals = ans?.textAnswers?.answers;
+          if (Array.isArray(vals)) {
+            for (const v of vals) {
+              const s = String(v?.value || '').trim();
+              if (s) textValues.push(s);
+            }
+          }
+        }
+      }
+      collected.push({
+        responseId: String(r.responseId || ''),
+        respondentEmail: String(r.respondentEmail || '').trim().toLowerCase(),
+        createTime: String(r.createTime || ''),
+        lastSubmittedTime: String(r.lastSubmittedTime || r.createTime || ''),
+        totalScore: r.totalScore !== undefined && r.totalScore !== null ? Number(r.totalScore) : null,
+        textValues,
+      });
+    }
+
+    if (data.nextPageToken) {
+      pageToken = String(data.nextPageToken);
+    } else {
+      break;
+    }
+  }
+
+  const fetchedAt = new Date(nowMs).toISOString();
+  formResponseCache.set(formId, {
+    expiresAtMs: nowMs + ttlMs,
+    fetchedAt,
+    responses: collected,
+  });
+
+  return {
+    formId,
+    fromCache: false,
+    fetchedAt,
+    responses: collected,
+  };
+}
+
+function clearFormResponseCache(formId = '') {
+  if (!formId) {
+    formResponseCache.clear();
+    return;
+  }
+  formResponseCache.delete(String(formId).trim());
+}
+
+// ─── Google Sheets API v4 Helpers (Fase 3 — Private Read & Write) ────────────
+
+function extractSpreadsheetId(rawInput) {
+  const input = String(rawInput || '').trim();
+  if (!input) {
+    return { ok: false, error: 'URL atau ID Google Spreadsheet belum diisi.' };
+  }
+  const urlMatch = input.match(/\/spreadsheets\/d\/([a-zA-Z0-9_-]{15,})/);
+  if (urlMatch && urlMatch[1]) {
+    return { ok: true, spreadsheetId: urlMatch[1] };
+  }
+  const idMatch = input.match(/^([a-zA-Z0-9_-]{20,120})$/);
+  if (idMatch && idMatch[1]) {
+    return { ok: true, spreadsheetId: idMatch[1] };
+  }
+  return {
+    ok: false,
+    error: 'Format URL / ID Google Spreadsheet tidak valid. Tempel link seperti https://docs.google.com/spreadsheets/d/<ID>/edit.',
+  };
+}
+
+function sanitizeSheetTitle(rawTitle, fallback = 'Rekap_ExamGuard') {
+  const cleaned = String(rawTitle || '')
+    .replace(/[\\/?*[\]:]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 80);
+  return cleaned || fallback;
+}
+
+function escapeCsvCell(val) {
+  const s = String(val === null || val === undefined ? '' : val).trim();
+  if (s.includes(',') || s.includes('"') || s.includes('\n') || s.includes('\r')) {
+    return `"${s.replace(/"/g, '""')}"`;
+  }
+  return s;
+}
+
+async function getSpreadsheetMetadata(saConfig, spreadsheetUrlOrId, options = {}) {
+  const extracted = extractSpreadsheetId(spreadsheetUrlOrId);
+  if (!extracted.ok) throw new Error(extracted.error);
+  const fetchImpl = options.fetchImpl || global.fetch;
+  const accessToken = await getServiceAccountAccessToken(saConfig, {
+    fetchImpl,
+    scopes: ['https://www.googleapis.com/auth/spreadsheets'],
+  });
+
+  const sid = extracted.spreadsheetId;
+  const url = `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(sid)}?fields=properties.title,sheets.properties(sheetId,title,gridProperties)`;
+  const resp = await fetchImpl(url, {
+    method: 'GET',
+    headers: { Authorization: `Bearer ${accessToken}` },
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok || data.error) {
+    const code = Number(data?.error?.code || resp.status || 400);
+    const botEmail = saConfig?.google_sa_client_email || saConfig?.client_email || '';
+    if (code === 403 || code === 404) {
+      throw new Error(`Akses Spreadsheet ditolak (HTTP ${code}). Pastikan file Spreadsheet sudah dibagikan (Share) ke email bot: ${botEmail}`);
+    }
+    throw new Error(`Google Sheets API: ${data?.error?.message || `HTTP ${code}`}`);
+  }
+
+  const sheets = (Array.isArray(data.sheets) ? data.sheets : []).map((s) => ({
+    sheetId: s?.properties?.sheetId ?? 0,
+    title: String(s?.properties?.title || 'Sheet1'),
+    rowCount: s?.properties?.gridProperties?.rowCount ?? 0,
+  }));
+
+  return {
+    spreadsheetId: sid,
+    title: String(data?.properties?.title || 'Tanpa Judul'),
+    sheets,
+  };
+}
+
+async function pushRecapToGoogleSheet(saConfig, { spreadsheetUrl, sheetTitle, rows }, options = {}) {
+  const fetchImpl = options.fetchImpl || global.fetch;
+  const meta = await getSpreadsheetMetadata(saConfig, spreadsheetUrl, { fetchImpl });
+  const targetTitle = sanitizeSheetTitle(sheetTitle, 'Rekap_ExamGuard');
+  const accessToken = await getServiceAccountAccessToken(saConfig, {
+    fetchImpl,
+    scopes: ['https://www.googleapis.com/auth/spreadsheets'],
+  });
+
+  const existingTab = meta.sheets.find((s) => s.title.toLowerCase() === targetTitle.toLowerCase());
+  const finalTitle = existingTab ? existingTab.title : targetTitle;
+  let createdTab = false;
+
+  if (!existingTab) {
+    const addUrl = `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(meta.spreadsheetId)}:batchUpdate`;
+    const addResp = await fetchImpl(addUrl, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        requests: [{ addSheet: { properties: { title: finalTitle } } }],
+      }),
+    });
+    const addData = await addResp.json().catch(() => ({}));
+    if (!addResp.ok || addData.error) {
+      const code = Number(addData?.error?.code || addResp.status || 400);
+      const botEmail = saConfig?.google_sa_client_email || saConfig?.client_email || '';
+      if (code === 403) {
+        throw new Error(`Bot tidak memiliki izin tulis (Editor) pada Spreadsheet. Ubah hak akses ${botEmail} menjadi Editor.`);
+      }
+      throw new Error(`Gagal membuat tab "${finalTitle}": ${addData?.error?.message || `HTTP ${code}`}`);
+    }
+    createdTab = true;
+  } else {
+    // Kosongkan isi tab lama sebelum menulis ulang agar tidak menyisakan baris basi
+    const clearRange = encodeURIComponent(`'${finalTitle.replace(/'/g, "''")}'!A:Z`);
+    const clearUrl = `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(meta.spreadsheetId)}/values/${clearRange}:clear`;
+    await fetchImpl(clearUrl, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${accessToken}`, 'Content-Type': 'application/json' },
+      body: '{}',
+    });
+  }
+
+  const writeRange = encodeURIComponent(`'${finalTitle.replace(/'/g, "''")}'!A1`);
+  const writeUrl = `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(meta.spreadsheetId)}/values/${writeRange}?valueInputOption=USER_ENTERED`;
+  const writeResp = await fetchImpl(writeUrl, {
+    method: 'PUT',
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      majorDimension: 'ROWS',
+      values: Array.isArray(rows) ? rows : [],
+    }),
+  });
+  const writeData = await writeResp.json().catch(() => ({}));
+  if (!writeResp.ok || writeData.error) {
+    const code = Number(writeData?.error?.code || writeResp.status || 400);
+    const botEmail = saConfig?.google_sa_client_email || saConfig?.client_email || '';
+    if (code === 403) {
+      throw new Error(`Bot tidak memiliki izin tulis (Editor) pada Spreadsheet. Ubah hak akses ${botEmail} menjadi Editor.`);
+    }
+    throw new Error(`Gagal menulis rekap ke Google Sheets: ${writeData?.error?.message || `HTTP ${code}`}`);
+  }
+
+  return {
+    spreadsheetId: meta.spreadsheetId,
+    spreadsheetTitle: meta.title,
+    sheetTitle: finalTitle,
+    createdTab,
+    updatedRows: writeData.updatedRows ?? (Array.isArray(rows) ? rows.length : 0),
+  };
+}
+
+async function fetchStudentsFromGoogleSheet(saConfig, { spreadsheetUrl, sheetTitle = '' }, options = {}) {
+  const fetchImpl = options.fetchImpl || global.fetch;
+  const meta = await getSpreadsheetMetadata(saConfig, spreadsheetUrl, { fetchImpl });
+  const chosenTab = sheetTitle && meta.sheets.some((s) => s.title === sheetTitle)
+    ? sheetTitle
+    : (meta.sheets[0]?.title || 'Sheet1');
+
+  const accessToken = await getServiceAccountAccessToken(saConfig, {
+    fetchImpl,
+    scopes: ['https://www.googleapis.com/auth/spreadsheets'],
+  });
+
+  const range = encodeURIComponent(`'${chosenTab.replace(/'/g, "''")}'!A1:Z2500`);
+  const url = `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(meta.spreadsheetId)}/values/${range}?valueRenderOption=FORMATTED_VALUE`;
+  const resp = await fetchImpl(url, {
+    method: 'GET',
+    headers: { Authorization: `Bearer ${accessToken}` },
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok || data.error) {
+    throw new Error(`Google Sheets API: ${data?.error?.message || `HTTP ${resp.status}`}`);
+  }
+
+  const values = Array.isArray(data.values) ? data.values : [];
+  const nonEmptyRows = values.filter((row) => Array.isArray(row) && row.some((c) => String(c || '').trim() !== ''));
+  const csvLines = nonEmptyRows.map((row) => row.map(escapeCsvCell).join(','));
+
+  return {
+    spreadsheetId: meta.spreadsheetId,
+    spreadsheetTitle: meta.title,
+    sheetTitle: chosenTab,
+    sheets: meta.sheets,
+    rowCount: Math.max(0, nonEmptyRows.length - 1),
+    csvText: csvLines.join('\n'),
+  };
+}
+
 module.exports = {
   GOOGLE_OAUTH_TOKEN_URL,
   DEFAULT_GOOGLE_SA_SCOPES,
@@ -194,4 +611,13 @@ module.exports = {
   createServiceAccountJwt,
   getServiceAccountAccessToken,
   clearServiceAccountTokenCache,
+  extractGoogleFormId,
+  validateGoogleForm,
+  fetchGoogleFormResponses,
+  clearFormResponseCache,
+  extractSpreadsheetId,
+  sanitizeSheetTitle,
+  getSpreadsheetMetadata,
+  pushRecapToGoogleSheet,
+  fetchStudentsFromGoogleSheet,
 };

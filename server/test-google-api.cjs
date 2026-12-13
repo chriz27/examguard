@@ -145,7 +145,241 @@ async function test(name, fn) {
     assert.strictEqual(clearedInst.google_sa_verified, false);
   });
 
-  console.log(`\nRingkasan Fase 1: ${passed} lulus, ${failed} gagal.\n`);
+  console.log('\nBagian B — Fase 2 (Google Forms API v1, Cache 20s, & Verifikasi Submit):');
+
+  await test('extractGoogleFormId menerima URL editor & menolak URL responder (/forms/d/e/...)', () => {
+    const ok1 = googleSA.extractGoogleFormId('https://docs.google.com/forms/d/1AbCdEfGhIjKlMnOpQrStUvWxYz123456/edit#responses');
+    assert.strictEqual(ok1.ok, true);
+    assert.strictEqual(ok1.formId, '1AbCdEfGhIjKlMnOpQrStUvWxYz123456');
+
+    const ok2 = googleSA.extractGoogleFormId('1AbCdEfGhIjKlMnOpQrStUvWxYz123456');
+    assert.strictEqual(ok2.ok, true);
+
+    const bad = googleSA.extractGoogleFormId('https://docs.google.com/forms/d/e/1FAIpQLSeDummyResponderId123456/viewform');
+    assert.strictEqual(bad.ok, false);
+    assert.strictEqual(bad.isResponderUrl, true);
+  });
+
+  await test('validateGoogleForm membaca judul, jumlah soal, mode Quiz, & responderUri dari Forms API', async () => {
+    dbApi.saveGoogleServiceAccount(validSaJson);
+    dbApi.setGoogleServiceAccountStatus({ enabled: true, verified: true, verified_at: new Date().toISOString() });
+    googleSA.clearServiceAccountTokenCache();
+
+    const mockFetch = async (url) => {
+      if (url === googleSA.GOOGLE_OAUTH_TOKEN_URL) {
+        return { ok: true, status: 200, json: async () => ({ access_token: 'ya29.forms-token', expires_in: 3600 }) };
+      }
+      if (url.includes('/v1/forms/1FormTestValidId123456')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            formId: '1FormTestValidId123456',
+            info: { title: 'UTS Matematika Kelas 9' },
+            settings: { quizSettings: { isQuiz: true } },
+            responderUri: 'https://docs.google.com/forms/d/e/1FAIpQLSeValid/viewform',
+            items: [
+              { itemId: '0', questionItem: { question: { questionId: 'qIdentitas' } } },
+              { itemId: '1', questionItem: { question: { questionId: 'q1', grading: { pointValue: 15, correctAnswers: { answers: [{ value: 'A' }] } } } } },
+              { itemId: '2', questionItem: { question: { questionId: 'q2', grading: { pointValue: 25, correctAnswers: { answers: [{ value: 'B' }] } } } } },
+              { itemId: '3', textItem: {} },
+            ],
+          }),
+        };
+      }
+      return { ok: false, status: 404, json: async () => ({ error: { code: 404, message: 'Not Found' } }) };
+    };
+
+    const meta = await googleSA.validateGoogleForm(dbApi.getGoogleServiceAccountSecret(), 'https://docs.google.com/forms/d/1FormTestValidId123456/edit', { fetchImpl: mockFetch });
+    assert.strictEqual(meta.title, 'UTS Matematika Kelas 9');
+    assert.strictEqual(meta.questionCount, 3);
+    assert.strictEqual(meta.validQuestionCount, 2, 'validQuestionCount hanya menghitung soal yang punya nilai > 0 DAN kunci jawaban');
+    assert.strictEqual(meta.isQuiz, true);
+    assert.strictEqual(meta.maxScore, 40, 'maxScore harus menjumlahkan seluruh grading.pointValue');
+    assert.strictEqual(meta.responderUri, 'https://docs.google.com/forms/d/e/1FAIpQLSeValid/viewform');
+  });
+
+  await test('fetchGoogleFormResponses menggunakan Server Cache 20s (anti-burst 1.000 peserta) & applyGoogleFormResponses menandai submit + skor', async () => {
+    const s1Res = dbApi.addStudent({ nama: 'Budi', nisn: '0099887766', nis: '7701', kelas: '9A', tingkat: 9, email: 'budi@sekolah.sch.id' });
+    const s2Res = dbApi.addStudent({ nama: 'Siti', nisn: '0011223344', nis: '7702', kelas: '9A', tingkat: 9, email: 'siti@sekolah.sch.id' });
+    assert.strictEqual(s1Res.success, true, s1Res.message || 'Gagal tambah s1');
+    assert.strictEqual(s2Res.success, true, s2Res.message || 'Gagal tambah s2');
+    const s1 = s1Res.user;
+    const s2 = s2Res.user;
+    const exam = dbApi.saveExamSession({
+      title: 'UTS IPA',
+      subject: 'IPA',
+      grade_level: 9,
+      gform_base_url: 'https://docs.google.com/forms/d/e/1FAIpQLSeValid/viewform',
+      gform_api_id: '1FormRespCacheTest12345',
+      require_gform_submit_verify: true,
+      score_max: 100,
+    });
+    dbApi.startExamAttempt(s1.id, exam.id, { bypassSchedule: true });
+    dbApi.startExamAttempt(s2.id, exam.id, { bypassSchedule: true });
+
+    assert.strictEqual(dbApi.hasStudentSubmittedGForm(s1.id, exam.id), false);
+
+    let apiHits = 0;
+    const mockFetch = async (url) => {
+      if (url === googleSA.GOOGLE_OAUTH_TOKEN_URL) {
+        return { ok: true, status: 200, json: async () => ({ access_token: 'ya29.resp-token', expires_in: 3600 }) };
+      }
+      apiHits++;
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          responses: [
+            {
+              responseId: 'resp-1',
+              respondentEmail: 'budi@sekolah.sch.id',
+              lastSubmittedTime: '2026-12-12T01:00:00Z',
+              totalScore: 85,
+            },
+            {
+              responseId: 'resp-2',
+              respondentEmail: '',
+              lastSubmittedTime: '2026-12-12T01:02:00Z',
+              totalScore: 92,
+              answers: { qNisn: { textAnswers: { answers: [{ value: '0011223344' }] } } },
+            },
+          ],
+        }),
+      };
+    };
+
+    googleSA.clearFormResponseCache();
+    const secret = dbApi.getGoogleServiceAccountSecret();
+    const f1 = await googleSA.fetchGoogleFormResponses(secret, exam.gform_api_id, { fetchImpl: mockFetch, ttlMs: 20_000 });
+    const f2 = await googleSA.fetchGoogleFormResponses(secret, exam.gform_api_id, { fetchImpl: mockFetch, ttlMs: 20_000 });
+    assert.strictEqual(f1.fromCache, false);
+    assert.strictEqual(f2.fromCache, true);
+    assert.strictEqual(apiHits, 1, 'Panggilan kedua dalam 20 detik wajib dilayani cache server');
+
+    const applied = dbApi.applyGoogleFormResponses(exam.id, f1.responses, { syncScores: true });
+    assert.strictEqual(applied.matchedStudents, 2);
+    assert.strictEqual(applied.updatedScores, 2);
+    assert.strictEqual(dbApi.hasStudentSubmittedGForm(s1.id, exam.id), true);
+    assert.strictEqual(dbApi.hasStudentSubmittedGForm(s2.id, exam.id), true);
+    const savedScores = dbApi.getScores(exam.id);
+    assert.strictEqual(savedScores.length, 2);
+  });
+
+  console.log('\nBagian C — Fase 3 (Google Sheets API v4 Private: Metadata Tab, Push Rekap, & Fetch Peserta):');
+
+  await test('extractSpreadsheetId & getSpreadsheetMetadata membaca daftar tab Spreadsheet private', async () => {
+    const ex = googleSA.extractSpreadsheetId('https://docs.google.com/spreadsheets/d/1BxiMVs0XRA5nFMdKvBdBZjgmUUqptlbs74OgvE2upms/edit#gid=0');
+    assert.strictEqual(ex.ok, true);
+    assert.strictEqual(ex.spreadsheetId, '1BxiMVs0XRA5nFMdKvBdBZjgmUUqptlbs74OgvE2upms');
+
+    const mockFetch = async (url) => {
+      if (url === googleSA.GOOGLE_OAUTH_TOKEN_URL) {
+        return { ok: true, status: 200, json: async () => ({ access_token: 'ya29.sheets-token', expires_in: 3600 }) };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          properties: { title: 'Rekap Ujian Sekolah 2026' },
+          sheets: [
+            { properties: { sheetId: 0, title: 'Form Responses 1', gridProperties: { rowCount: 1000 } } },
+            { properties: { sheetId: 123, title: 'Data_Peserta', gridProperties: { rowCount: 500 } } },
+          ],
+        }),
+      };
+    };
+
+    const meta = await googleSA.getSpreadsheetMetadata(dbApi.getGoogleServiceAccountSecret(), ex.spreadsheetId, { fetchImpl: mockFetch });
+    assert.strictEqual(meta.title, 'Rekap Ujian Sekolah 2026');
+    assert.strictEqual(meta.sheets.length, 2);
+    assert.strictEqual(meta.sheets[1].title, 'Data_Peserta');
+  });
+
+  await test('buildExamRecapSheetRows & pushRecapToGoogleSheet membuat tab baru & menjaga leading-zero NISN', async () => {
+    const exams = dbApi.getExamSessions();
+    const targetExam = exams.find((e) => e.title === 'UTS IPA');
+    assert.ok(targetExam, 'Exam UTS IPA harus ada');
+
+    const recap = dbApi.buildExamRecapSheetRows(targetExam.id);
+    assert.strictEqual(recap.success, true);
+    assert.strictEqual(recap.rows.length, 3, '1 header + 2 siswa kelas 9');
+    const budiRow = recap.rows.find((r) => r[3] === 'Budi');
+    assert.ok(budiRow, 'Baris Budi harus ada');
+    assert.strictEqual(budiRow[2], "'0099887766", 'NISN wajib berawalan apostrof agar leading-zero terjaga di Sheets');
+    assert.strictEqual(budiRow[8], 'YA', 'Status Submit GForm harus YA');
+
+    let createdSheetCalled = false;
+    let putRowsCount = 0;
+    const mockFetch = async (url, opts = {}) => {
+      if (url === googleSA.GOOGLE_OAUTH_TOKEN_URL) {
+        return { ok: true, status: 200, json: async () => ({ access_token: 'ya29.sheets-push', expires_in: 3600 }) };
+      }
+      if (opts.method === 'GET' && url.includes('fields=properties.title')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ properties: { title: 'Buku Nilai' }, sheets: [{ properties: { sheetId: 0, title: 'Sheet1' } }] }),
+        };
+      }
+      if (opts.method === 'POST' && url.includes(':batchUpdate')) {
+        createdSheetCalled = true;
+        return { ok: true, status: 200, json: async () => ({ replies: [{}] }) };
+      }
+      if (opts.method === 'PUT' && url.includes('valueInputOption=USER_ENTERED')) {
+        const parsed = JSON.parse(opts.body);
+        putRowsCount = parsed.values.length;
+        return { ok: true, status: 200, json: async () => ({ updatedRows: putRowsCount }) };
+      }
+      return { ok: true, status: 200, json: async () => ({}) };
+    };
+
+    const pushed = await googleSA.pushRecapToGoogleSheet(
+      dbApi.getGoogleServiceAccountSecret(),
+      { spreadsheetUrl: '1BxiMVs0XRA5nFMdKvBdBZjgmUUqptlbs74OgvE2upms', sheetTitle: 'Rekap_IPA', rows: recap.rows },
+      { fetchImpl: mockFetch }
+    );
+    assert.strictEqual(createdSheetCalled, true);
+    assert.strictEqual(pushed.createdTab, true);
+    assert.strictEqual(pushed.sheetTitle, 'Rekap_IPA');
+    assert.strictEqual(putRowsCount, 3);
+  });
+
+  await test('fetchStudentsFromGoogleSheet membaca FORMATTED_VALUE dan mengembalikan CSV leading-zero utuh', async () => {
+    const mockFetch = async (url) => {
+      if (url === googleSA.GOOGLE_OAUTH_TOKEN_URL) {
+        return { ok: true, status: 200, json: async () => ({ access_token: 'ya29.sheets-stu', expires_in: 3600 }) };
+      }
+      if (url.includes('fields=properties.title')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ properties: { title: 'Master Siswa TU' }, sheets: [{ properties: { sheetId: 0, title: 'Siswa' } }] }),
+        };
+      }
+      assert.ok(url.includes('valueRenderOption=FORMATTED_VALUE'), 'Harus memakai FORMATTED_VALUE untuk menjaga leading-zero');
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          values: [
+            ['nama', 'nomor_ujian', 'nisn', 'nis', 'jenis_kelamin', 'agama', 'kelas', 'tingkat', 'ruang', 'email'],
+            ['Ahmad, S.Pd', '001-01', '0058291021', '7801', 'L', 'Islam', '9A', '9', 'R1', 'ahmad@sekolah.sch.id'],
+          ],
+        }),
+      };
+    };
+
+    const fetched = await googleSA.fetchStudentsFromGoogleSheet(
+      dbApi.getGoogleServiceAccountSecret(),
+      { spreadsheetUrl: '1BxiMVs0XRA5nFMdKvBdBZjgmUUqptlbs74OgvE2upms', sheetTitle: 'Siswa' },
+      { fetchImpl: mockFetch }
+    );
+    assert.strictEqual(fetched.rowCount, 1);
+    assert.ok(fetched.csvText.includes('"Ahmad, S.Pd",001-01,0058291021,7801'));
+  });
+
+  console.log(`\nRingkasan Google API Suite (Fase 1, 2, & 3): ${passed} lulus, ${failed} gagal.\n`);
   try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
   process.exit(failed > 0 ? 1 : 0);
 })();

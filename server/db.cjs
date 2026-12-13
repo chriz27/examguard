@@ -427,6 +427,12 @@ try {
   rawDb.exec(`ALTER TABLE institution ADD COLUMN google_sa_verified_at TEXT DEFAULT '';`);
 } catch (_) {}
 try {
+  rawDb.exec(`ALTER TABLE institution ADD COLUMN google_oauth_verified_origin TEXT DEFAULT '';`);
+} catch (_) {}
+try {
+  rawDb.exec(`ALTER TABLE institution ADD COLUMN recaptcha_verified_origin TEXT DEFAULT '';`);
+} catch (_) {}
+try {
   rawDb.exec(`ALTER TABLE institution ADD COLUMN max_violations INTEGER NOT NULL DEFAULT 3;`);
 } catch (_) {}
 try {
@@ -451,6 +457,22 @@ try {
 } catch (_) {}
 try {
   rawDb.exec(`ALTER TABLE student_attempts ADD COLUMN last_completed_at TEXT;`);
+} catch (_) {}
+// Migration Fase 2 Google Forms API v1
+try {
+  rawDb.exec(`ALTER TABLE exam_sessions ADD COLUMN gform_api_id TEXT DEFAULT '';`);
+} catch (_) {}
+try {
+  rawDb.exec(`ALTER TABLE exam_sessions ADD COLUMN require_gform_submit_verify INTEGER NOT NULL DEFAULT 0;`);
+} catch (_) {}
+try {
+  rawDb.exec(`ALTER TABLE exam_sessions ADD COLUMN valid_question_count INTEGER NOT NULL DEFAULT 0;`);
+} catch (_) {}
+try {
+  rawDb.exec(`ALTER TABLE student_attempts ADD COLUMN gform_submitted INTEGER NOT NULL DEFAULT 0;`);
+} catch (_) {}
+try {
+  rawDb.exec(`ALTER TABLE student_attempts ADD COLUMN gform_submitted_at TEXT DEFAULT '';`);
 } catch (_) {}
 
 // Migration Stage 3: auto_show_start_token & override finish_token_lead_minutes per soal
@@ -597,6 +619,8 @@ function rowToInstitution(r) {
     google_oauth_verified: intToBool(r.google_oauth_verified),
     google_oauth_verified_email: r.google_oauth_verified_email || '',
     google_oauth_verified_at: r.google_oauth_verified_at || '',
+    google_oauth_verified_origin: r.google_oauth_verified_origin || '',
+    recaptcha_verified_origin: r.recaptcha_verified_origin || '',
     google_sheets_api_key: '',
     google_sa_project_id: r.google_sa_project_id || '',
     google_sa_client_email: r.google_sa_client_email || '',
@@ -655,6 +679,9 @@ function rowToExamSession(r) {
     is_archived: intToBool(r.is_archived),
     gform_base_url: r.gform_base_url,
     respon_base_url: r.respon_base_url,
+    gform_api_id: r.gform_api_id || '',
+    require_gform_submit_verify: intToBool(r.require_gform_submit_verify),
+    valid_question_count: Math.max(0, Number(r.valid_question_count) || 0),
     exam_token: r.exam_token,
     finish_token: r.finish_token,
     start_time: r.start_time,
@@ -718,6 +745,8 @@ function rowToAttempt(r) {
     attempt_revision: Number(r.attempt_revision) || 1,
     completion_count: Number(r.completion_count) || 0,
     last_completed_at: r.last_completed_at || null,
+    gform_submitted: intToBool(r.gform_submitted),
+    gform_submitted_at: r.gform_submitted_at || '',
   };
 }
 
@@ -1101,6 +1130,12 @@ const dbApi = {
     if (data.recaptcha_verify_content !== undefined) {
       const safeContent = String(data.recaptcha_verify_content || '').slice(0, 16384);
       db.prepare("UPDATE institution SET recaptcha_verify_content = ? WHERE id = 'singleton'").run(safeContent);
+    }
+    if (data.google_oauth_verified_origin !== undefined) {
+      db.prepare("UPDATE institution SET google_oauth_verified_origin = ? WHERE id = 'singleton'").run(String(data.google_oauth_verified_origin || '').trim());
+    }
+    if (data.recaptcha_verified_origin !== undefined) {
+      db.prepare("UPDATE institution SET recaptcha_verified_origin = ? WHERE id = 'singleton'").run(String(data.recaptcha_verified_origin || '').trim());
     }
     return this.getInstitution();
   },
@@ -1781,6 +1816,21 @@ const dbApi = {
       stmts.updateExamSession.run(payload);
     } else {
       stmts.insertExamSession.run(payload);
+    }
+    const nextApiId = data.gform_api_id !== undefined
+      ? safeStr(data.gform_api_id, '').trim()
+      : (existing?.gform_api_id || '');
+    const nextRequireVerify = data.require_gform_submit_verify !== undefined
+      ? boolToInt(data.require_gform_submit_verify)
+      : boolToInt(existing?.require_gform_submit_verify || false);
+    const nextValidQ = data.valid_question_count !== undefined
+      ? Math.max(0, parseInt(data.valid_question_count, 10) || 0)
+      : Math.max(0, Number(existing?.valid_question_count) || 0);
+    db.prepare('UPDATE exam_sessions SET gform_api_id = ?, require_gform_submit_verify = ?, valid_question_count = ? WHERE id = ?')
+      .run(nextApiId, nextRequireVerify, nextValidQ, id);
+    // Hitung ulang score_final seluruh skor sesi (jika masih draft) agar selalu sinkron dengan Skor Max & Bobot terbaru
+    if ((payload.score_status || 'draft') === 'draft') {
+      this.recalculateExamScores(id);
     }
     return this.getExamSessionById(id);
   },
@@ -2684,6 +2734,26 @@ const dbApi = {
     return rowToScore(saved);
   },
 
+  recalculateExamScores(examSessionId) {
+    const session = this.getExamSessionById(examSessionId);
+    if (!session) return 0;
+    const scoreMax = Math.max(1, Number(session.score_max) || 100);
+    const scoreWeight = Math.max(1, Math.min(100, Number(session.score_weight) || 100));
+    const formula = String(session.score_formula || 'linear').toLowerCase();
+    const rows = stmts.getScoresBySession.all(examSessionId);
+    const updStmt = db.prepare('UPDATE exam_scores SET score_max = ?, score_final = ?, updated_at = ? WHERE id = ?');
+    const now = new Date().toISOString();
+    let count = 0;
+    for (const r of rows) {
+      const rawScore = Number(r.score_raw || 0);
+      let finalScore = formula === 'raw' ? rawScore : (rawScore / scoreMax) * scoreWeight;
+      finalScore = Math.max(0, Math.min(100, Math.round(finalScore * 100) / 100));
+      updStmt.run(scoreMax, finalScore, now, r.id);
+      count++;
+    }
+    return count;
+  },
+
   updateSessionScoreStatus(examSessionId, status) {
     if (!['draft', 'locked_hidden', 'locked_published'].includes(status)) {
       throw new Error('Status nilai tidak valid.');
@@ -3096,6 +3166,171 @@ const dbApi = {
       WHERE id = 'singleton'
     `).run(now);
     return this.getInstitution();
+  },
+
+  // ── Google Forms API v1: Sinkronisasi Respon & Verifikasi Submit Nyata ────
+  hasStudentSubmittedGForm(studentId, examSessionId) {
+    const row = db.prepare('SELECT gform_submitted, gform_submitted_at FROM student_attempts WHERE student_id = ? AND exam_session_id = ?')
+      .get(studentId, examSessionId);
+    return Boolean(row && row.gform_submitted === 1);
+  },
+
+  applyGoogleFormResponses(examSessionId, responses = [], options = {}) {
+    const exam = this.getExamSessionById(examSessionId);
+    if (!exam) return { success: false, error: 'Sesi ujian tidak ditemukan.' };
+    const syncScores = options.syncScores !== false;
+    const canWriteScores = syncScores && (exam.score_status || 'draft') === 'draft';
+
+    const students = this.getUsers().filter((u) => u.role === 'student');
+    const byEmail = new Map();
+    const byIdentity = new Map();
+    for (const s of students) {
+      if (s.google_email) byEmail.set(String(s.google_email).trim().toLowerCase(), s);
+      if (s.email) byEmail.set(String(s.email).trim().toLowerCase(), s);
+      if (s.nisn && String(s.nisn).trim().length >= 4) byIdentity.set(String(s.nisn).trim().toLowerCase(), s);
+      if (s.nomor_ujian && String(s.nomor_ujian).trim().length >= 4) byIdentity.set(String(s.nomor_ujian).trim().toLowerCase(), s);
+    }
+
+    const markAttemptStmt = db.prepare(`
+      UPDATE student_attempts
+      SET gform_submitted = 1, gform_submitted_at = ?
+      WHERE student_id = ? AND exam_session_id = ?
+    `);
+
+    const submittedStudentIds = new Set();
+    let matchedStudents = 0;
+    let updatedScores = 0;
+
+    for (const resp of (Array.isArray(responses) ? responses : [])) {
+      const email = String(resp.respondentEmail || '').trim().toLowerCase();
+      let matchedUser = email ? byEmail.get(email) : null;
+
+      if (!matchedUser && Array.isArray(resp.textValues)) {
+        for (const tv of resp.textValues) {
+          const clean = String(tv || '').trim().toLowerCase();
+          if (clean.length >= 4 && byIdentity.has(clean)) {
+            matchedUser = byIdentity.get(clean);
+            break;
+          }
+        }
+      }
+
+      const subTime = String(resp.lastSubmittedTime || resp.createTime || new Date().toISOString());
+      if (matchedUser) {
+        if (!submittedStudentIds.has(matchedUser.id)) {
+          submittedStudentIds.add(matchedUser.id);
+          matchedStudents++;
+        }
+        markAttemptStmt.run(subTime, matchedUser.id, examSessionId);
+      }
+
+      if (canWriteScores && resp.totalScore !== null && resp.totalScore !== undefined && !Number.isNaN(Number(resp.totalScore))) {
+        const scoreEmail = email || matchedUser?.google_email || matchedUser?.email || matchedUser?.nisn || resp.responseId || '';
+        if (scoreEmail) {
+          this.saveScore({
+            exam_session_id: examSessionId,
+            student_id: matchedUser ? matchedUser.id : null,
+            student_email: scoreEmail,
+            score_raw: Number(resp.totalScore),
+            score_max: exam.score_max || 100,
+            submission_time: subTime,
+            source: 'gform',
+            status: exam.score_status || 'draft',
+          });
+          updatedScores++;
+        }
+      }
+    }
+
+    return {
+      success: true,
+      totalResponses: Array.isArray(responses) ? responses.length : 0,
+      matchedStudents,
+      updatedScores,
+      submittedStudentIds: [...submittedStudentIds],
+      scores: canWriteScores ? this.getScores(examSessionId) : undefined,
+    };
+  },
+
+  // ── Google Sheets API v4 (Fase 3): Susun Tabel Rekap Lengkap untuk Push ──
+  buildExamRecapSheetRows(examSessionId) {
+    const exam = this.getExamSessionById(examSessionId);
+    if (!exam) return { success: false, error: 'Sesi ujian tidak ditemukan.' };
+
+    const allStudents = this.getUsers()
+      .filter((u) => u.role === 'student')
+      .filter((u) => !exam.grade_level || Number(exam.grade_level) === 0 || Number(u.tingkat) === Number(exam.grade_level))
+      .sort((a, b) => String(a.kelas || '').localeCompare(String(b.kelas || '')) || String(a.nama || '').localeCompare(String(b.nama || '')));
+
+    const attempts = this.getAttempts().filter((a) => a.exam_session_id === examSessionId);
+    const attdList = this.getAttendance(examSessionId);
+    const scoreList = this.getScores(examSessionId);
+
+    const attemptByStudent = new Map(attempts.map((a) => [a.student_id, a]));
+    const attdByStudent = new Map(attdList.map((a) => [a.student_id, a]));
+    const scoreByStudent = new Map();
+    const scoreByEmail = new Map();
+    for (const sc of scoreList) {
+      if (sc.student_id) scoreByStudent.set(sc.student_id, sc);
+      if (sc.student_email) scoreByEmail.set(String(sc.student_email).trim().toLowerCase(), sc);
+    }
+
+    const header = [
+      'No',
+      'No. Ujian',
+      'NISN',
+      'Nama Peserta',
+      'Kelas',
+      'Ruang',
+      'Presensi',
+      'Status Ujian',
+      'Submit GForm',
+      'Waktu Mulai',
+      'Waktu Selesai',
+      'Durasi (Menit)',
+      'Pelanggaran',
+      'Skor Mentah',
+      'Nilai Akhir',
+    ];
+
+    const rows = [header];
+    allStudents.forEach((st, idx) => {
+      const att = attemptByStudent.get(st.id);
+      const attd = attdByStudent.get(st.id);
+      const sc = scoreByStudent.get(st.id)
+        || (st.google_email ? scoreByEmail.get(String(st.google_email).trim().toLowerCase()) : null)
+        || (st.email ? scoreByEmail.get(String(st.email).trim().toLowerCase()) : null);
+
+      const durMin = att && att.time_spent_seconds ? Math.round((Number(att.time_spent_seconds) / 60) * 10) / 10 : 0;
+      // Prefix apostrof untuk No. Ujian & NISN agar Google Sheets mempertahankan leading-zero (USER_ENTERED)
+      const safeNoUjian = st.nomor_ujian ? `'${st.nomor_ujian}` : '';
+      const safeNisn = st.nisn ? `'${st.nisn}` : '';
+
+      rows.push([
+        idx + 1,
+        safeNoUjian,
+        safeNisn,
+        st.nama || '',
+        st.kelas || '',
+        st.ruang || '',
+        attd?.status || (att?.status === 'COMPLETED' ? 'HADIR' : 'BELUM'),
+        att?.status || 'NOT_STARTED',
+        att?.gform_submitted ? 'YA' : '-',
+        att?.started_at || '',
+        att?.completed_at || '',
+        durMin,
+        att?.violation_count || 0,
+        sc !== undefined && sc !== null ? Number(sc.score_raw || 0) : '',
+        sc !== undefined && sc !== null ? Number(sc.score_final || 0) : '',
+      ]);
+    });
+
+    return {
+      success: true,
+      exam,
+      defaultSheetTitle: `Rekap_${(exam.subject || exam.title || 'Ujian').slice(0, 40)}`,
+      rows,
+    };
   },
 
   // ── Migrate dari .examguard-db.json (one-time) ────────────────────────────

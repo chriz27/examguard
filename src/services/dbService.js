@@ -943,6 +943,43 @@ export const dbService = {
     return _fetch('/google-sa', { method: 'DELETE' });
   },
 
+  // ── Google Forms API v1 (Fase 2) ──────────────────────────────────────────
+  async validateGoogleForm(formUrl) {
+    return _fetch('/google-forms/validate', {
+      method: 'POST',
+      body: JSON.stringify({ formUrl }),
+    });
+  },
+
+  async syncGoogleFormResponses(examSessionId, { forceRefresh = false, syncScores = true, formUrl = '' } = {}) {
+    return _fetch('/google-forms/sync-responses', {
+      method: 'POST',
+      body: JSON.stringify({ examSessionId, forceRefresh, syncScores, formUrl }),
+    });
+  },
+
+  // ── Google Sheets API v4 (Fase 3 — Private Read & Write) ──────────────────
+  async getGoogleSheetMetadata(spreadsheetUrl) {
+    return _fetch('/google-sheets/metadata', {
+      method: 'POST',
+      body: JSON.stringify({ spreadsheetUrl }),
+    });
+  },
+
+  async pushRecapToGoogleSheet({ examSessionId, spreadsheetUrl, sheetTitle = '' }) {
+    return _fetch('/google-sheets/push-recap', {
+      method: 'POST',
+      body: JSON.stringify({ examSessionId, spreadsheetUrl, sheetTitle }),
+    });
+  },
+
+  async fetchStudentsFromGoogleSheet({ spreadsheetUrl, sheetTitle = '' }) {
+    return _fetch('/google-sheets/fetch-students', {
+      method: 'POST',
+      body: JSON.stringify({ spreadsheetUrl, sheetTitle }),
+    });
+  },
+
   // ── Exam Scores (v1.4) ────────────────────────────────────────────────────
   async getScores(examSessionId = null) {
     return _fetch(`/scores${examSessionId ? `?exam_session_id=${encodeURIComponent(examSessionId)}` : ''}`);

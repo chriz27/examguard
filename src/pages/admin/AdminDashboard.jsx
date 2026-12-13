@@ -2,6 +2,7 @@ import React, { useState, useEffect, useRef } from 'react';
 import QRCode from 'qrcode';
 import { buildXlsxBlob, parseXlsxArrayBuffer } from '../../utils/xlsxTextCodec';
 import { startPresenceLoop, fetchPresenceSummary } from '../../utils/presenceClient';
+import { runOnceOriginHealthCheck, verifyFraudDefenseOnCurrentOrigin, getNormalizedCurrentOrigin } from '../../utils/originFeatureGuard';
 import {
   Shield,
   Building2,
@@ -537,6 +538,20 @@ export default function AdminDashboard({ currentUser, onLogout }) {
   const [uploadingGoogleSA, setUploadingGoogleSA] = useState(false);
   const [testingGoogleSA, setTestingGoogleSA] = useState(false);
   const [showGoogleSAGuideModal, setShowGoogleSAGuideModal] = useState(false);
+  // State Google Forms API v1 pada Modal Bank Soal (Fase 2)
+  const [examGformApiId, setExamGformApiId] = useState('');
+  const [examRequireGformSubmitVerify, setExamRequireGformSubmitVerify] = useState(false);
+  const [examValidQuestionCount, setExamValidQuestionCount] = useState(0);
+  const [validatingGformApi, setValidatingGformApi] = useState(false);
+  const [gformApiMeta, setGformApiMeta] = useState(null);
+  const gformBaseUrlInputRef = useRef(null);
+  const scoreMaxInputRef = useRef(null);
+  const [showScoreConversionInfo, setShowScoreConversionInfo] = useState(false);
+  // State Impor Peserta dari Google Sheet Private (Fase 3)
+  const [showImportGoogleSheetBox, setShowImportGoogleSheetBox] = useState(false);
+  const [importGoogleSheetUrl, setImportGoogleSheetUrl] = useState('');
+  const [importGoogleSheetTab, setImportGoogleSheetTab] = useState('');
+  const [fetchingStudentsFromSheet, setFetchingStudentsFromSheet] = useState(false);
   // Form Draft Lock: Mencegah snapshot polling background menimpa perubahan input instansi sebelum tombol Simpan ditekan
   const isInstitutionDirtyRef = useRef(false);
   const isUserInteractingRef = useRef(false);
@@ -553,6 +568,37 @@ export default function AdminDashboard({ currentUser, onLogout }) {
       showNotification('Akses Dibatasi: Menu tersebut hanya dapat diakses dan dikelola oleh Super Admin.', 'error');
     }
   }, [activeTab, isSuperAdmin]);
+
+  // Cek 1x validitas OAuth & Fraud Defense ketika URL HTTPS publik baru/berubah (skip localhost/IP lokal & skip jika sudah terverifikasi)
+  useEffect(() => {
+    if (!institution || (!institution.google_oauth_enabled && !institution.recaptcha_enabled)) return;
+    let cancelled = false;
+    runOnceOriginHealthCheck(institution, {
+      persistUpdate: async (nextInst) => {
+        storageService.updateInstitution(nextInst);
+        try {
+          return await dbService.updateInstitution(nextInst);
+        } catch {
+          return nextInst;
+        }
+      },
+    }).then((res) => {
+      if (cancelled || !res?.changed || !res.updatedInstitution) return;
+      setInstitution(res.updatedInstitution);
+      if (res.disabledFeatures?.length > 0) {
+        showNotification(
+          `URL HTTPS berubah (${res.currentOrigin}). ${res.disabledFeatures.join(' & ')} otomatis dinonaktifkan sementara hingga diverifikasi ulang di Pengaturan > Pengaturan Google.`,
+          'warning'
+        );
+      }
+    });
+    return () => { cancelled = true; };
+  }, [
+    institution?.google_oauth_enabled,
+    institution?.recaptcha_enabled,
+    institution?.google_oauth_verified_origin,
+    institution?.recaptcha_verified_origin,
+  ]);
 
   // Sidebar Collapse / Expand State
   const [sidebarCollapsed, setSidebarCollapsed] = useState(() => {
@@ -2517,6 +2563,7 @@ export default function AdminDashboard({ currentUser, onLogout }) {
                 google_oauth_enabled: true,
                 google_oauth_verified: true,
                 google_oauth_verified_email: verifiedEmail,
+                google_oauth_verified_origin: getNormalizedCurrentOrigin(),
                 auth_method: institution.auth_method === 'CREDENTIALS_ONLY' ? 'BOTH' : (institution.auth_method || 'BOTH'),
                 browser_permissions: {
                   ...(institution.browser_permissions || {}),
@@ -2895,33 +2942,9 @@ export default function AdminDashboard({ currentUser, onLogout }) {
     setTestingRecaptcha(true);
     const start = performance.now();
     try {
-      const reachable = await new Promise((resolve) => {
-        const scriptId = 'examguard-fraud-defense-loader';
-        let script = document.getElementById(scriptId);
-        if (script) {
-          if (window.grecaptcha?.enterprise?.ready) {
-            window.grecaptcha.enterprise.ready(() => resolve(true));
-            return;
-          }
-          script.remove();
-        }
-        script = document.createElement('script');
-        script.id = scriptId;
-        script.src = `https://www.google.com/recaptcha/enterprise.js?render=${encodeURIComponent(siteKey)}`;
-        script.async = true;
-        script.onload = () => {
-          if (window.grecaptcha?.enterprise?.ready) {
-            window.grecaptcha.enterprise.ready(() => resolve(true));
-          } else {
-            resolve(true);
-          }
-        };
-        script.onerror = () => resolve(false);
-        document.head.appendChild(script);
-      });
-
-      if (!reachable) {
-        throw new Error('Tidak dapat menghubungi server Google Cloud Fraud Defense (recaptcha/enterprise.js). Pastikan koneksi internet & HTTPS aktif.');
+      const checkRes = await verifyFraudDefenseOnCurrentOrigin(siteKey, 8000);
+      if (!checkRes.valid) {
+        throw new Error(checkRes.reason || 'Domain saat ini belum terdaftar atau skrip Google Cloud Fraud Defense gagal dimuat.');
       }
 
       const elapsed = Math.round(performance.now() - start);
@@ -2934,12 +2957,13 @@ export default function AdminDashboard({ currentUser, onLogout }) {
         recaptcha_verify_filename: verifyFile,
         recaptcha_verify_content: verifyContent,
         recaptcha_enabled: true,
+        recaptcha_verified_origin: getNormalizedCurrentOrigin(),
       };
       setInstitution(updated);
       storageService.updateInstitution(updated);
       dbService.updateInstitution(updated).catch(() => {});
       refreshData();
-      showNotification(`✓ Google Cloud Fraud Defense BERHASIL terhubung (${elapsed} ms)! Proteksi anti-bot otomatis AKTIF (ON).`, 'success');
+      showNotification(`✓ Google Cloud Fraud Defense BERHASIL terverifikasi pada domain ini (${elapsed} ms)! Proteksi anti-bot otomatis AKTIF (ON).`, 'success');
     } catch (err) {
       showNotification(`Uji koneksi Fraud Defense gagal: ${err.message || 'Periksa Project ID, Site Key, atau akses internet.'}`, 'error');
     } finally {
@@ -3324,6 +3348,10 @@ export default function AdminDashboard({ currentUser, onLogout }) {
     setFinishTokenValue('');
     setExamAutoShowStartToken(true);
     setExamFinishLeadOverride('');
+    setExamGformApiId('');
+    setExamRequireGformSubmitVerify(false);
+    setExamValidQuestionCount(0);
+    setGformApiMeta(null);
     setExamDuration(90);
     setExamStartTime(def.startTime);
     setExamEndTime(def.endTime);
@@ -3342,6 +3370,10 @@ export default function AdminDashboard({ currentUser, onLogout }) {
         ? String(exam.finish_token_lead_minutes)
         : ''
     );
+    setExamGformApiId(exam.gform_api_id || '');
+    setExamRequireGformSubmitVerify(Boolean(exam.require_gform_submit_verify));
+    setExamValidQuestionCount(Number(exam.valid_question_count) || 0);
+    setGformApiMeta(null);
     const dur = parseInt(exam.duration_minutes, 10) || 90;
     setExamDuration(dur);
     const def = getDefaultExamTimes(dur);
@@ -3351,6 +3383,73 @@ export default function AdminDashboard({ currentUser, onLogout }) {
     setExamEndTime(end);
     if (typeof window !== 'undefined') window.__examguard_is_editing = true;
     setShowExamModal(true);
+  };
+
+  // Validasi Google Form via Google Forms API v1 (Fase 2)
+  const handleValidateGoogleFormApi = async () => {
+    const target = (examGformApiId || '').trim();
+    if (!target) {
+      showNotification('Masukkan URL Editor Google Form (/forms/d/<ID>/edit) atau Form ID terlebih dahulu.', 'warning');
+      return;
+    }
+    setValidatingGformApi(true);
+    setGformApiMeta(null);
+    try {
+      const res = await dbService.validateGoogleForm(target);
+      if (res?.success) {
+        setGformApiMeta(res);
+        setExamValidQuestionCount(Number(res.validQuestionCount) || 0);
+        if (res.responderUri && gformBaseUrlInputRef.current && !gformBaseUrlInputRef.current.value.trim()) {
+          gformBaseUrlInputRef.current.value = convertGoogleFormUrl(res.responderUri);
+        }
+        if (Number(res.maxScore) > 0 && scoreMaxInputRef.current) {
+          scoreMaxInputRef.current.value = String(res.maxScore);
+        }
+        showNotification(
+          `✓ Form tervalidasi: "${res.title}" (${res.isQuiz ? 'Mode Quiz Aktif' : 'Non-Quiz'}, Soal Valid: ${res.validQuestionCount ?? 0}${Number(res.maxScore) > 0 ? `, Skor Max: ${res.maxScore}` : ''}).`,
+          'success'
+        );
+      } else {
+        showNotification(res?.error || 'Gagal memvalidasi Google Form.', 'error');
+      }
+    } catch (err) {
+      showNotification(err?.message || 'Gagal memvalidasi Google Form.', 'error');
+    } finally {
+      setValidatingGformApi(false);
+    }
+  };
+
+  // Tarik Master Peserta 1-Klik dari Google Sheet Private (Fase 3)
+  const handleFetchStudentsFromGoogleSheet = async () => {
+    const targetUrl = (importGoogleSheetUrl || '').trim();
+    if (!targetUrl) {
+      showNotification('Tempel URL atau ID Google Spreadsheet peserta terlebih dahulu.', 'warning');
+      return;
+    }
+    if (!institution?.google_sa_verified || !institution?.google_sa_enabled) {
+      showNotification('Aktifkan Google Service Account terlebih dahulu di Pengaturan > Pengaturan Google.', 'warning');
+      return;
+    }
+    setFetchingStudentsFromSheet(true);
+    try {
+      const res = await dbService.fetchStudentsFromGoogleSheet({
+        spreadsheetUrl: targetUrl,
+        sheetTitle: importGoogleSheetTab.trim(),
+      });
+      if (res?.success && res.csvText) {
+        setImportCsvText(res.csvText);
+        showNotification(
+          `Berhasil menarik ${res.rowCount || 0} baris peserta dari "${res.spreadsheetTitle}" (tab: ${res.sheetTitle}). Klik "Validasi & Proses Import Peserta" untuk melanjutkan.`,
+          'success'
+        );
+      } else {
+        showNotification(res?.error || 'Tidak ada data peserta yang terbaca dari Google Sheet.', 'error');
+      }
+    } catch (err) {
+      showNotification(err?.message || 'Gagal membaca Google Sheet peserta.', 'error');
+    } finally {
+      setFetchingStudentsFromSheet(false);
+    }
   };
 
   // Handler Simpan / Edit Ujian (Token wajib huruf besar A-Z maks 10 karakter; kompatibel token lama bila tidak diubah)
@@ -3392,6 +3491,9 @@ export default function AdminDashboard({ currentUser, onLogout }) {
       is_archived: isArchived,
       gform_base_url: convertGoogleFormUrl(form.gform_base_url.value.trim()),
       respon_base_url: form.respon_base_url?.value?.trim() || '',
+      gform_api_id: (examGformApiId || '').trim(),
+      require_gform_submit_verify: Boolean(examRequireGformSubmitVerify),
+      valid_question_count: Math.max(0, Number(examValidQuestionCount) || 0),
       exam_token: token,
       finish_token: finishToken,
       auto_show_start_token: examAutoShowStartToken,
@@ -12135,6 +12237,327 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                   )}
                 </div>
 
+                {/* FITUR 2b: PENGATURAN LOKASI SEKOLAH (GPS) */}
+                <div className={`bg-white border rounded-2xl p-6 shadow-2xs transition-all ${institution.gps_enabled ? 'border-emerald-200/90 ring-1 ring-emerald-100' : 'border-zinc-200/80'
+                  }`}>
+                  <div className={`flex flex-col sm:flex-row sm:items-center justify-between gap-4 transition-all ${isGpsCardOpen ? 'pb-4 border-b border-zinc-100' : ''}`}>
+                    <div
+                      onClick={() => setIsGpsCardOpen(prev => !prev)}
+                      className="flex items-center gap-3.5 cursor-pointer select-none group"
+                      title={isGpsCardOpen ? 'Klik untuk menciutkan setelan GPS' : 'Klik untuk membuka detail setelan GPS'}
+                    >
+                      <div
+                        className={`w-11 h-11 rounded-2xl flex items-center justify-center transition-all ${institution.gps_enabled
+                            ? 'bg-emerald-50/80 border border-emerald-200/90 shadow-2xs ring-4 ring-emerald-50/60 text-emerald-700'
+                            : 'bg-zinc-100 border border-zinc-200 text-zinc-500'
+                          }`}
+                      >
+                        <MapPin className="w-5 h-5" />
+                      </div>
+                      <div>
+                        <h3 className="text-sm font-bold text-zinc-900 group-hover:text-emerald-600 transition-colors">
+                          Lokasi Sekolah (GPS)
+                        </h3>
+                        <p className="text-xs text-zinc-500 mt-0.5">
+                          Atur apakah peserta wajib berada di area fisik sekolah saat mengikuti ujian.
+                        </p>
+                      </div>
+                    </div>
+
+                    {/* Sakelar ON / OFF Cek Lokasi & Tombol Accordion */}
+                    <div className="flex items-center gap-2.5">
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={institution.gps_enabled}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          const nextStatus = !institution.gps_enabled;
+                          const updated = {
+                            ...institution,
+                            gps_enabled: nextStatus,
+                            browser_permissions: {
+                              ...(institution.browser_permissions || {}),
+                              location_gps: nextStatus,
+                            },
+                          };
+                          setInstitution(updated);
+                          storageService.updateInstitution(updated);
+                          refreshData();
+                          showNotification(
+                            nextStatus
+                              ? 'Pemeriksaan lokasi GPS & Izin Browser GPS berhasil diaktifkan (ON).'
+                              : 'Pemeriksaan lokasi GPS & Izin Browser GPS dinonaktifkan (OFF).'
+                          );
+                        }}
+                        className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none ${institution.gps_enabled ? 'bg-emerald-600' : 'bg-zinc-300 hover:bg-zinc-400'
+                          }`}
+                        title={
+                          institution.gps_enabled
+                            ? `Cek Lokasi GPS: AKTIF (Radius ${institution.max_radius_meters || 100}m). Klik untuk mematikan validasi lokasi GPS.`
+                            : 'Cek Lokasi GPS: NON-AKTIF (Peserta dapat ujian dari mana saja). Klik untuk mengaktifkan validasi lokasi GPS.'
+                        }
+                      >
+                        <span
+                          className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow-md transition duration-200 ease-in-out ${institution.gps_enabled ? 'translate-x-5' : 'translate-x-0'
+                            }`}
+                        />
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => setIsGpsCardOpen(prev => !prev)}
+                        className="p-2 rounded-xl border border-zinc-200 bg-white hover:bg-zinc-100 active:bg-zinc-200 text-zinc-600 hover:text-zinc-900 shadow-2xs transition-all cursor-pointer flex items-center justify-center"
+                        title={isGpsCardOpen ? 'Tutup Detail Setelan GPS' : `Buka Detail Setelan GPS (${institution.gps_enabled ? 'Cek Lokasi Aktif: ' + (institution.max_radius_meters || 100) + 'm' : 'Non-aktif'})`}
+                        aria-label={isGpsCardOpen ? 'Tutup Detail Setelan GPS' : 'Buka Detail Setelan GPS'}
+                      >
+                        {isGpsCardOpen ? <ChevronUp className="w-4 h-4 text-zinc-600" /> : <ChevronDown className="w-4 h-4 text-zinc-600" />}
+                      </button>
+                    </div>
+                  </div>
+
+                  {isGpsCardOpen && (
+                    <div className="pt-2 space-y-4 animate-in fade-in slide-in-from-top-2 duration-200">
+                      {/* Banner Status GPS ON/OFF */}
+                      {!institution.gps_enabled ? (
+                        <div className="p-3.5 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-800 flex items-start gap-2.5">
+                          <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                          <div>
+                            <strong>Pemeriksaan Lokasi Dinonaktifkan:</strong> Peserta diizinkan login dan mengerjakan ujian dari mana saja tanpa validasi jarak radius GPS.
+                          </div>
+                        </div>
+                      ) : (
+                        <div className="p-3.5 rounded-xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-800 flex items-start gap-2.5">
+                          <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+                          <div>
+                            <strong>Pemeriksaan Lokasi Aktif:</strong> Peserta hanya dapat membuka beranda ujian jika berada di dalam radius toleransi dari koordinat sekolah.
+                          </div>
+                        </div>
+                      )}
+
+                      {/* Kotak Pencarian Lokasi via Tautan Google Maps */}
+                      <div className="p-4 rounded-xl bg-blue-50/70 border border-blue-200/80 space-y-3">
+                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                          <div className="flex items-center gap-2.5">
+                            <div className="w-8 h-8 rounded-lg bg-blue-600/10 text-blue-600 flex items-center justify-center shrink-0">
+                              <Search className="w-4 h-4" />
+                            </div>
+                            <div>
+                              <h4 className="text-xs font-semibold text-zinc-900">
+                                Pencarian Lokasi via Tautan Google Maps
+                              </h4>
+                              <p className="text-[11px] text-zinc-500">
+                                Tempelkan link Google Maps (URL browser, Place, atau koordinat) untuk otomatis menarik titik lokasi.
+                              </p>
+                            </div>
+                          </div>
+                          {institution.gmaps_url && (
+                            <a
+                              href={institution.gmaps_url}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex items-center gap-1.5 text-xs text-blue-600 hover:text-blue-700 font-medium shrink-0 self-start sm:self-auto bg-white px-2.5 py-1.5 rounded-lg border border-blue-200/80 shadow-2xs hover:bg-blue-50 transition-colors"
+                            >
+                              <span>Buka di Google Maps</span>
+                              <ExternalLink className="w-3.5 h-3.5" />
+                            </a>
+                          )}
+                        </div>
+
+                        <div className="flex flex-col sm:flex-row items-stretch gap-2">
+                          <div className="relative flex-1">
+                            <input
+                              type="text"
+                              value={gmapsInput}
+                              onChange={(e) => setGmapsInput(e.target.value)}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter') {
+                                  e.preventDefault();
+                                  handleApplyGmapsLink();
+                                }
+                              }}
+                              placeholder="Contoh: https://maps.google.com/?q=-6.2088,106.8456 atau salin dari address bar..."
+                              className="w-full pl-9 pr-8 py-2.5 bg-white border border-zinc-300 rounded-xl text-xs font-mono-num focus:ring-2 focus:ring-blue-500 focus:border-blue-500 focus:outline-none placeholder:text-zinc-400 placeholder:font-sans"
+                            />
+                            <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none text-zinc-400">
+                              <MapPin className="w-4 h-4" />
+                            </div>
+                            {gmapsInput && (
+                              <button
+                                type="button"
+                                onClick={() => setGmapsInput('')}
+                                className="absolute inset-y-0 right-0 pr-2.5 flex items-center text-zinc-400 hover:text-zinc-600"
+                                title="Bersihkan input"
+                              >
+                                <XCircle className="w-3.5 h-3.5" />
+                              </button>
+                            )}
+                          </div>
+
+                          <button
+                            type="button"
+                            onClick={handleApplyGmapsLink}
+                            className="inline-flex items-center justify-center gap-2 px-4 py-2.5 bg-blue-600 hover:bg-blue-700 active:bg-blue-800 text-white rounded-xl text-xs font-semibold shadow-xs transition-colors shrink-0"
+                          >
+                            <Search className="w-3.5 h-3.5" />
+                            <span>Terapkan Lokasi</span>
+                          </button>
+                        </div>
+
+                        <p className="text-[11px] text-zinc-500 leading-relaxed">
+                          <span className="font-semibold text-zinc-700">Tips:</span> Buka lokasi sekolah di Google Maps, klik kanan titik lokasi lalu pilih salin angka koordinat, atau salin tautan lengkap dari address bar browser. Tautan pendek (maps.app.goo.gl) disarankan dibuka terlebih dahulu di tab baru agar URL lengkap berkoordinat dapat disalin.
+                        </p>
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-5">
+                        <div>
+                          <label className="block text-xs font-medium text-zinc-700 mb-1.5">Center Latitude</label>
+                          <input
+                            type="number"
+                            step="any"
+                            required
+                            value={institution.center_lat}
+                            onChange={(e) => {
+                              const val = parseFloat(e.target.value) || 0;
+                              setInstitution((prev) => ({ ...prev, center_lat: val }));
+                            }}
+                            className="w-full px-3.5 py-2.5 border border-zinc-300 rounded-xl text-sm font-mono-num focus:ring-2 focus:ring-zinc-900 focus:outline-none"
+                          />
+                        </div>
+
+                        <div>
+                          <label className="block text-xs font-medium text-zinc-700 mb-1.5">Center Longitude</label>
+                          <input
+                            type="number"
+                            step="any"
+                            required
+                            value={institution.center_lng}
+                            onChange={(e) => {
+                              const val = parseFloat(e.target.value) || 0;
+                              setInstitution((prev) => ({ ...prev, center_lng: val }));
+                            }}
+                            className="w-full px-3.5 py-2.5 border border-zinc-300 rounded-xl text-sm font-mono-num focus:ring-2 focus:ring-zinc-900 focus:outline-none"
+                          />
+                        </div>
+
+                        <div>
+                          <div className="flex items-center justify-between mb-1.5">
+                            <label className="block text-xs font-medium text-zinc-700">
+                              Radius Toleransi Maksimal
+                            </label>
+                            <button
+                              type="button"
+                              onClick={handleDetectCurrentLocation}
+                              disabled={isDetectingLocation}
+                              className="text-[11px] text-blue-600 hover:underline flex items-center gap-1 font-medium disabled:opacity-50"
+                              title="Deteksi posisi GPS satelit atau jaringan live saat ini"
+                            >
+                              {isDetectingLocation ? (
+                                <Loader2 className="w-3 h-3 animate-spin text-blue-600" />
+                              ) : (
+                                <MapPin className="w-3 h-3" />
+                              )}
+                              <span>{isDetectingLocation ? 'Mendeteksi...' : 'Posisi Saya'}</span>
+                            </button>
+                          </div>
+                          <div className="relative">
+                            <input
+                              type="number"
+                              min="20"
+                              max="5000"
+                              required
+                              value={institution.max_radius_meters}
+                              onChange={(e) => {
+                                const val = parseInt(e.target.value, 10) || 100;
+                                setInstitution((prev) => {
+                                  const updated = {
+                                    ...prev,
+                                    max_radius_meters: val,
+                                  };
+                                  storageService.updateInstitution(updated);
+                                  return updated;
+                                });
+                              }}
+                              className="w-full px-3.5 py-2.5 border border-zinc-300 rounded-xl text-sm font-mono-num focus:ring-2 focus:ring-zinc-900 focus:outline-none pr-16"
+                            />
+                            <span className="absolute inset-y-0 right-0 pr-3.5 flex items-center text-xs text-zinc-400 pointer-events-none">
+                              meter
+                            </span>
+                          </div>
+                        </div>
+                      </div>
+
+                      {/* Banner Notifikasi jika Titik Masih Koordinat Default Bawaan Sistem */}
+                      {institution.center_lat === -6.2088 && institution.center_lng === 106.8456 && (
+                        <div className="p-3 bg-amber-50 border border-amber-200 rounded-xl text-xs text-amber-800 flex items-start sm:items-center justify-between gap-3">
+                          <div className="flex items-center gap-2">
+                            <AlertCircle className="w-4 h-4 text-amber-600 shrink-0" />
+                            <span>Titik sekolah saat ini masih menggunakan koordinat <em>default</em> bawaan sistem (Monas, Jakarta). Klik <strong>Ambil Posisi Live</strong> untuk menyelaraskan dengan lokasi sekolah tempat Anda berada.</span>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={handleDetectCurrentLocation}
+                            disabled={isDetectingLocation}
+                            className="px-3 py-1 bg-amber-600 hover:bg-amber-700 text-white font-medium rounded-lg text-[11px] shrink-0 transition-colors shadow-2xs"
+                          >
+                            {isDetectingLocation ? 'Mendeteksi...' : 'Ambil Posisi Live'}
+                          </button>
+                        </div>
+                      )}
+
+                      {/* Preview Peta Geofence Interaktif (OpenStreetMap & Leaflet) */}
+                      <div className="pt-2 border-t border-zinc-100">
+                        <GeofenceMapPreview
+                          lat={institution.center_lat}
+                          lng={institution.center_lng}
+                          radius={institution.max_radius_meters}
+                          institutionName={institution.name}
+                          logoUrl={institution.logo_url}
+                          onDetectLiveLocation={handleDetectCurrentLocation}
+                          isDetectingLocation={isDetectingLocation}
+                          onLocationChange={(newLat, newLng) => {
+                            const gmaps = `https://maps.google.com/?q=${newLat},${newLng}`;
+                            setInstitution((prev) => {
+                              const updated = {
+                                ...prev,
+                                center_lat: newLat,
+                                center_lng: newLng,
+                                gmaps_url: gmaps,
+                              };
+                              storageService.updateInstitution(updated);
+                              return updated;
+                            });
+                            setGmapsInput(gmaps);
+                            showNotification(`Koordinat GPS diperbarui: ${newLat}, ${newLng}`);
+                          }}
+                          onRadiusChange={(newRadius) => {
+                            setInstitution((prev) => {
+                              const updated = {
+                                ...prev,
+                                max_radius_meters: newRadius,
+                              };
+                              storageService.updateInstitution(updated);
+                              return updated;
+                            });
+                            showNotification(`Radius toleransi diubah ke ${newRadius} meter.`);
+                          }}
+                        />
+                      </div>
+
+                      {/* Tombol Simpan Pengaturan GPS */}
+                      <div className="flex justify-end pt-4 border-t border-zinc-100">
+                        <button
+                          type="submit"
+                          className="px-5 py-2.5 bg-zinc-900 hover:bg-zinc-800 text-white rounded-xl text-xs font-semibold shadow-2xs flex items-center gap-2 cursor-pointer transition-all active:scale-[0.98]"
+                        >
+                          <Save className="w-4 h-4 text-emerald-400" />
+                          <span>Simpan Pengaturan Lokasi & GPS</span>
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+
                 {/* FITUR 2c: MODE OFFLINE & ONLINE (AKSES SERVER & CLOUDFLARE TUNNEL) */}
                 {(() => {
                   const currentHostname = typeof window !== 'undefined' ? window.location.hostname : '';
@@ -12624,327 +13047,6 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                     </div>
                   );
                 })()}
-
-                {/* FITUR 3: PENGATURAN LOKASI SEKOLAH (GPS) — DIPINDAHKAN KE PENGATURAN */}
-                <div className={`bg-white border rounded-2xl p-6 shadow-2xs transition-all ${institution.gps_enabled ? 'border-emerald-200/90 ring-1 ring-emerald-100' : 'border-zinc-200/80'
-                  }`}>
-                  <div className={`flex flex-col sm:flex-row sm:items-center justify-between gap-4 transition-all ${isGpsCardOpen ? 'pb-4 border-b border-zinc-100' : ''}`}>
-                    <div
-                      onClick={() => setIsGpsCardOpen(prev => !prev)}
-                      className="flex items-center gap-3.5 cursor-pointer select-none group"
-                      title={isGpsCardOpen ? 'Klik untuk menciutkan setelan GPS' : 'Klik untuk membuka detail setelan GPS'}
-                    >
-                      <div
-                        className={`w-11 h-11 rounded-2xl flex items-center justify-center transition-all ${institution.gps_enabled
-                            ? 'bg-emerald-50/80 border border-emerald-200/90 shadow-2xs ring-4 ring-emerald-50/60 text-emerald-700'
-                            : 'bg-zinc-100 border border-zinc-200 text-zinc-500'
-                          }`}
-                      >
-                        <MapPin className="w-5 h-5" />
-                      </div>
-                      <div>
-                        <h3 className="text-sm font-bold text-zinc-900 group-hover:text-emerald-600 transition-colors">
-                          Lokasi Sekolah (GPS)
-                        </h3>
-                        <p className="text-xs text-zinc-500 mt-0.5">
-                          Atur apakah peserta wajib berada di area fisik sekolah saat mengikuti ujian.
-                        </p>
-                      </div>
-                    </div>
-
-                    {/* Sakelar ON / OFF Cek Lokasi & Tombol Accordion */}
-                    <div className="flex items-center gap-2.5">
-                      <button
-                        type="button"
-                        role="switch"
-                        aria-checked={institution.gps_enabled}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          const nextStatus = !institution.gps_enabled;
-                          const updated = {
-                            ...institution,
-                            gps_enabled: nextStatus,
-                            browser_permissions: {
-                              ...(institution.browser_permissions || {}),
-                              location_gps: nextStatus,
-                            },
-                          };
-                          setInstitution(updated);
-                          storageService.updateInstitution(updated);
-                          refreshData();
-                          showNotification(
-                            nextStatus
-                              ? 'Pemeriksaan lokasi GPS & Izin Browser GPS berhasil diaktifkan (ON).'
-                              : 'Pemeriksaan lokasi GPS & Izin Browser GPS dinonaktifkan (OFF).'
-                          );
-                        }}
-                        className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none ${institution.gps_enabled ? 'bg-emerald-600' : 'bg-zinc-300 hover:bg-zinc-400'
-                          }`}
-                        title={
-                          institution.gps_enabled
-                            ? `Cek Lokasi GPS: AKTIF (Radius ${institution.max_radius_meters || 100}m). Klik untuk mematikan validasi lokasi GPS.`
-                            : 'Cek Lokasi GPS: NON-AKTIF (Peserta dapat ujian dari mana saja). Klik untuk mengaktifkan validasi lokasi GPS.'
-                        }
-                      >
-                        <span
-                          className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow-md transition duration-200 ease-in-out ${institution.gps_enabled ? 'translate-x-5' : 'translate-x-0'
-                            }`}
-                        />
-                      </button>
-
-                      <button
-                        type="button"
-                        onClick={() => setIsGpsCardOpen(prev => !prev)}
-                        className="p-2 rounded-xl border border-zinc-200 bg-white hover:bg-zinc-100 active:bg-zinc-200 text-zinc-600 hover:text-zinc-900 shadow-2xs transition-all cursor-pointer flex items-center justify-center"
-                        title={isGpsCardOpen ? 'Tutup Detail Setelan GPS' : `Buka Detail Setelan GPS (${institution.gps_enabled ? 'Cek Lokasi Aktif: ' + (institution.max_radius_meters || 100) + 'm' : 'Non-aktif'})`}
-                        aria-label={isGpsCardOpen ? 'Tutup Detail Setelan GPS' : 'Buka Detail Setelan GPS'}
-                      >
-                        {isGpsCardOpen ? <ChevronUp className="w-4 h-4 text-zinc-600" /> : <ChevronDown className="w-4 h-4 text-zinc-600" />}
-                      </button>
-                    </div>
-                  </div>
-
-                  {isGpsCardOpen && (
-                    <div className="pt-2 space-y-4 animate-in fade-in slide-in-from-top-2 duration-200">
-                      {/* Banner Status GPS ON/OFF */}
-                      {!institution.gps_enabled ? (
-                        <div className="p-3.5 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-800 flex items-start gap-2.5">
-                          <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
-                          <div>
-                            <strong>Pemeriksaan Lokasi Dinonaktifkan:</strong> Peserta diizinkan login dan mengerjakan ujian dari mana saja tanpa validasi jarak radius GPS.
-                          </div>
-                        </div>
-                      ) : (
-                        <div className="p-3.5 rounded-xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-800 flex items-start gap-2.5">
-                          <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
-                          <div>
-                            <strong>Pemeriksaan Lokasi Aktif:</strong> Peserta hanya dapat membuka beranda ujian jika berada di dalam radius toleransi dari koordinat sekolah.
-                          </div>
-                        </div>
-                      )}
-
-                      {/* Kotak Pencarian Lokasi via Tautan Google Maps */}
-                      <div className="p-4 rounded-xl bg-blue-50/70 border border-blue-200/80 space-y-3">
-                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                          <div className="flex items-center gap-2.5">
-                            <div className="w-8 h-8 rounded-lg bg-blue-600/10 text-blue-600 flex items-center justify-center shrink-0">
-                              <Search className="w-4 h-4" />
-                            </div>
-                            <div>
-                              <h4 className="text-xs font-semibold text-zinc-900">
-                                Pencarian Lokasi via Tautan Google Maps
-                              </h4>
-                              <p className="text-[11px] text-zinc-500">
-                                Tempelkan link Google Maps (URL browser, Place, atau koordinat) untuk otomatis menarik titik lokasi.
-                              </p>
-                            </div>
-                          </div>
-                          {institution.gmaps_url && (
-                            <a
-                              href={institution.gmaps_url}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              className="inline-flex items-center gap-1.5 text-xs text-blue-600 hover:text-blue-700 font-medium shrink-0 self-start sm:self-auto bg-white px-2.5 py-1.5 rounded-lg border border-blue-200/80 shadow-2xs hover:bg-blue-50 transition-colors"
-                            >
-                              <span>Buka di Google Maps</span>
-                              <ExternalLink className="w-3.5 h-3.5" />
-                            </a>
-                          )}
-                        </div>
-
-                        <div className="flex flex-col sm:flex-row items-stretch gap-2">
-                          <div className="relative flex-1">
-                            <input
-                              type="text"
-                              value={gmapsInput}
-                              onChange={(e) => setGmapsInput(e.target.value)}
-                              onKeyDown={(e) => {
-                                if (e.key === 'Enter') {
-                                  e.preventDefault();
-                                  handleApplyGmapsLink();
-                                }
-                              }}
-                              placeholder="Contoh: https://maps.google.com/?q=-6.2088,106.8456 atau salin dari address bar..."
-                              className="w-full pl-9 pr-8 py-2.5 bg-white border border-zinc-300 rounded-xl text-xs font-mono-num focus:ring-2 focus:ring-blue-500 focus:border-blue-500 focus:outline-none placeholder:text-zinc-400 placeholder:font-sans"
-                            />
-                            <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none text-zinc-400">
-                              <MapPin className="w-4 h-4" />
-                            </div>
-                            {gmapsInput && (
-                              <button
-                                type="button"
-                                onClick={() => setGmapsInput('')}
-                                className="absolute inset-y-0 right-0 pr-2.5 flex items-center text-zinc-400 hover:text-zinc-600"
-                                title="Bersihkan input"
-                              >
-                                <XCircle className="w-3.5 h-3.5" />
-                              </button>
-                            )}
-                          </div>
-
-                          <button
-                            type="button"
-                            onClick={handleApplyGmapsLink}
-                            className="inline-flex items-center justify-center gap-2 px-4 py-2.5 bg-blue-600 hover:bg-blue-700 active:bg-blue-800 text-white rounded-xl text-xs font-semibold shadow-xs transition-colors shrink-0"
-                          >
-                            <Search className="w-3.5 h-3.5" />
-                            <span>Terapkan Lokasi</span>
-                          </button>
-                        </div>
-
-                        <p className="text-[11px] text-zinc-500 leading-relaxed">
-                          <span className="font-semibold text-zinc-700">Tips:</span> Buka lokasi sekolah di Google Maps, klik kanan titik lokasi lalu pilih salin angka koordinat, atau salin tautan lengkap dari address bar browser. Tautan pendek (maps.app.goo.gl) disarankan dibuka terlebih dahulu di tab baru agar URL lengkap berkoordinat dapat disalin.
-                        </p>
-                      </div>
-
-                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-5">
-                        <div>
-                          <label className="block text-xs font-medium text-zinc-700 mb-1.5">Center Latitude</label>
-                          <input
-                            type="number"
-                            step="any"
-                            required
-                            value={institution.center_lat}
-                            onChange={(e) => {
-                              const val = parseFloat(e.target.value) || 0;
-                              setInstitution((prev) => ({ ...prev, center_lat: val }));
-                            }}
-                            className="w-full px-3.5 py-2.5 border border-zinc-300 rounded-xl text-sm font-mono-num focus:ring-2 focus:ring-zinc-900 focus:outline-none"
-                          />
-                        </div>
-
-                        <div>
-                          <label className="block text-xs font-medium text-zinc-700 mb-1.5">Center Longitude</label>
-                          <input
-                            type="number"
-                            step="any"
-                            required
-                            value={institution.center_lng}
-                            onChange={(e) => {
-                              const val = parseFloat(e.target.value) || 0;
-                              setInstitution((prev) => ({ ...prev, center_lng: val }));
-                            }}
-                            className="w-full px-3.5 py-2.5 border border-zinc-300 rounded-xl text-sm font-mono-num focus:ring-2 focus:ring-zinc-900 focus:outline-none"
-                          />
-                        </div>
-
-                        <div>
-                          <div className="flex items-center justify-between mb-1.5">
-                            <label className="block text-xs font-medium text-zinc-700">
-                              Radius Toleransi Maksimal
-                            </label>
-                            <button
-                              type="button"
-                              onClick={handleDetectCurrentLocation}
-                              disabled={isDetectingLocation}
-                              className="text-[11px] text-blue-600 hover:underline flex items-center gap-1 font-medium disabled:opacity-50"
-                              title="Deteksi posisi GPS satelit atau jaringan live saat ini"
-                            >
-                              {isDetectingLocation ? (
-                                <Loader2 className="w-3 h-3 animate-spin text-blue-600" />
-                              ) : (
-                                <MapPin className="w-3 h-3" />
-                              )}
-                              <span>{isDetectingLocation ? 'Mendeteksi...' : 'Posisi Saya'}</span>
-                            </button>
-                          </div>
-                          <div className="relative">
-                            <input
-                              type="number"
-                              min="20"
-                              max="5000"
-                              required
-                              value={institution.max_radius_meters}
-                              onChange={(e) => {
-                                const val = parseInt(e.target.value, 10) || 100;
-                                setInstitution((prev) => {
-                                  const updated = {
-                                    ...prev,
-                                    max_radius_meters: val,
-                                  };
-                                  storageService.updateInstitution(updated);
-                                  return updated;
-                                });
-                              }}
-                              className="w-full px-3.5 py-2.5 border border-zinc-300 rounded-xl text-sm font-mono-num focus:ring-2 focus:ring-zinc-900 focus:outline-none pr-16"
-                            />
-                            <span className="absolute inset-y-0 right-0 pr-3.5 flex items-center text-xs text-zinc-400 pointer-events-none">
-                              meter
-                            </span>
-                          </div>
-                        </div>
-                      </div>
-
-                      {/* Banner Notifikasi jika Titik Masih Koordinat Default Bawaan Sistem */}
-                      {institution.center_lat === -6.2088 && institution.center_lng === 106.8456 && (
-                        <div className="p-3 bg-amber-50 border border-amber-200 rounded-xl text-xs text-amber-800 flex items-start sm:items-center justify-between gap-3">
-                          <div className="flex items-center gap-2">
-                            <AlertCircle className="w-4 h-4 text-amber-600 shrink-0" />
-                            <span>Titik sekolah saat ini masih menggunakan koordinat <em>default</em> bawaan sistem (Monas, Jakarta). Klik <strong>Ambil Posisi Live</strong> untuk menyelaraskan dengan lokasi sekolah tempat Anda berada.</span>
-                          </div>
-                          <button
-                            type="button"
-                            onClick={handleDetectCurrentLocation}
-                            disabled={isDetectingLocation}
-                            className="px-3 py-1 bg-amber-600 hover:bg-amber-700 text-white font-medium rounded-lg text-[11px] shrink-0 transition-colors shadow-2xs"
-                          >
-                            {isDetectingLocation ? 'Mendeteksi...' : 'Ambil Posisi Live'}
-                          </button>
-                        </div>
-                      )}
-
-                      {/* Preview Peta Geofence Interaktif (OpenStreetMap & Leaflet) */}
-                      <div className="pt-2 border-t border-zinc-100">
-                        <GeofenceMapPreview
-                          lat={institution.center_lat}
-                          lng={institution.center_lng}
-                          radius={institution.max_radius_meters}
-                          institutionName={institution.name}
-                          logoUrl={institution.logo_url}
-                          onDetectLiveLocation={handleDetectCurrentLocation}
-                          isDetectingLocation={isDetectingLocation}
-                          onLocationChange={(newLat, newLng) => {
-                            const gmaps = `https://maps.google.com/?q=${newLat},${newLng}`;
-                            setInstitution((prev) => {
-                              const updated = {
-                                ...prev,
-                                center_lat: newLat,
-                                center_lng: newLng,
-                                gmaps_url: gmaps,
-                              };
-                              storageService.updateInstitution(updated);
-                              return updated;
-                            });
-                            setGmapsInput(gmaps);
-                            showNotification(`Koordinat GPS diperbarui: ${newLat}, ${newLng}`);
-                          }}
-                          onRadiusChange={(newRadius) => {
-                            setInstitution((prev) => {
-                              const updated = {
-                                ...prev,
-                                max_radius_meters: newRadius,
-                              };
-                              storageService.updateInstitution(updated);
-                              return updated;
-                            });
-                            showNotification(`Radius toleransi diubah ke ${newRadius} meter.`);
-                          }}
-                        />
-                      </div>
-
-                      {/* Tombol Simpan Pengaturan GPS */}
-                      <div className="flex justify-end pt-4 border-t border-zinc-100">
-                        <button
-                          type="submit"
-                          className="px-5 py-2.5 bg-zinc-900 hover:bg-zinc-800 text-white rounded-xl text-xs font-semibold shadow-2xs flex items-center gap-2 cursor-pointer transition-all active:scale-[0.98]"
-                        >
-                          <Save className="w-4 h-4 text-emerald-400" />
-                          <span>Simpan Pengaturan Lokasi & GPS</span>
-                        </button>
-                      </div>
-                    </div>
-                  )}
-                </div>
 
                 {/* FITUR 4: PENGATURAN GOOGLE (ACCORDION UTAMA & SUBACCORDION) */}
                 <div
@@ -14562,14 +14664,21 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                           </ol>
                         </div>
 
-                        <div className="p-3.5 rounded-xl bg-orange-50/60 border border-orange-200 space-y-1.5">
-                          <h4 className="font-bold text-orange-950">Mode 1: Quick Tunnel (Tanpa Akun Cloudflare)</h4>
+                        <div className="p-3.5 rounded-xl bg-orange-50/60 border border-orange-200 space-y-2">
+                          <h4 className="font-bold text-orange-950">Mode 1: Quick Tunnel (Tanpa Akun Cloudflare — Cocok untuk Uji Coba)</h4>
                           <ol className="list-decimal pl-5 space-y-1 text-orange-950/90">
-                            <li>Buka PowerShell / CMD baru, jalankan: <code className="font-mono bg-white px-1.5 py-0.5 rounded border border-orange-200">cloudflared tunnel --url http://localhost:5173</code></li>
-                            <li>Tunggu beberapa detik hingga muncul tautan HTTPS acak seperti <code className="font-mono bg-white px-1 rounded">https://nama-acak.trycloudflare.com</code>.</li>
-                            <li>Salin tautan tersebut (<strong>tanpa `/` di akhir</strong>), tempel di kolom <strong>Tautkan URL Aktif Cloudflared</strong> lalu klik <strong>Terapkan URL</strong>.</li>
-                            <li><em>Catatan:</em> URL berubah tiap kali terminal ditutup; untuk Google OAuth 2.0, daftarkan URL baru ke Authorized JavaScript origins.</li>
+                            <li>Buka terminal baru, jalankan perintah tahan-timeout berikut: <code className="font-mono bg-white px-1.5 py-0.5 rounded border border-orange-200">cloudflared tunnel --protocol http2 --edge-ip-version 4 --url http://localhost:5173</code></li>
+                            <li>Jika muncul <em>context deadline exceeded</em> pada <code className="font-mono">api.trycloudflare.com</code>, ganti DNS ke <code className="font-mono">1.1.1.1</code> atau gunakan jaringan hotspot HP.</li>
+                            <li>Salin URL HTTPS acak yang muncul (mis. <code className="font-mono bg-white px-1 rounded">https://nama-acak.trycloudflare.com</code>, <strong>tanpa `/` di akhir</strong>), tempel di ExamGuard lalu klik <strong>Terapkan URL</strong>.</li>
                           </ol>
+                          <div className="p-2.5 rounded-lg bg-white border border-orange-200/90 text-[11px] text-orange-950 space-y-1">
+                            <div className="font-bold">Checklist Penggunaan Berulang (Setiap URL Berubah):</div>
+                            <ul className="list-disc pl-4 space-y-0.5 text-zinc-700">
+                              <li>Perbarui URL baru (tanpa <code className="font-mono">/</code>) di <strong>Google Cloud Console &gt; OAuth 2.0 &gt; Authorized JavaScript origins</strong>.</li>
+                              <li>Perbarui domain baru (tanpa <code className="font-mono">https://</code>) di <strong>Google Cloud Console &gt; Fraud Defense &gt; Edit Key &gt; Domains</strong> (atau nonaktifkan Fraud Defense sementara agar memakai <em>Captcha Mandiri</em> saat uji coba).</li>
+                              <li><strong>Batas Resmi Quick Tunnel:</strong> Maks. <strong>200 permintaan bersamaan</strong> (<em>concurrent requests</em>) &amp; tanpa jaminan SLA — <strong>tidak disarankan untuk ujian massal</strong>.</li>
+                            </ul>
+                          </div>
                         </div>
 
                         <div className="p-3.5 rounded-xl bg-blue-50/60 border border-blue-200 space-y-1.5">
@@ -14579,8 +14688,17 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                             <li>Buka menu <strong>Networks &gt; Tunnels &gt; Create a tunnel &gt; Cloudflared</strong>, beri nama (mis. <code className="font-mono">ExamGuard</code>).</li>
                             <li>Salin <strong>Tunnel Token</strong> (string panjang berawalan <code className="font-mono">eyJ...</code>), tempel ke form <strong>Mode 2 (Named Tunnel)</strong> di ExamGuard.</li>
                             <li>Di tab <strong>Public Hostname</strong> Cloudflare, tambahkan subdomain (mis. <code className="font-mono">ujian.sekolah.sch.id</code>) diarahkan ke Service Type <strong>HTTP</strong> URL <code className="font-mono">localhost:5173</code>.</li>
-                            <li>Jalankan perintah <code className="font-mono bg-white px-1.5 py-0.5 rounded border border-blue-200">cloudflared tunnel run --token &lt;TOKEN&gt;</code> di server. URL HTTPS akan permanen selamanya.</li>
+                            <li>Jalankan perintah <code className="font-mono bg-white px-1.5 py-0.5 rounded border border-blue-200">cloudflared tunnel run --protocol http2 --edge-ip-version 4 --token &lt;TOKEN&gt;</code>. URL HTTPS permanen (tidak perlu ubah OAuth/Fraud Defense berulang kali) dan tanpa batas 200 req/s Quick Tunnel.</li>
                           </ol>
+                        </div>
+
+                        <div className="p-3.5 rounded-xl bg-zinc-50 border border-zinc-200 space-y-1.5">
+                          <h4 className="font-bold text-zinc-900">Ringkasan Rekomendasi Skala Peserta</h4>
+                          <ul className="list-disc pl-4 space-y-1 text-[11px] text-zinc-600">
+                            <li><strong>Quick Tunnel:</strong> Hanya untuk simulasi/uji coba (aman &lt; 100 peserta, batas keras 200 concurrent requests).</li>
+                            <li><strong>Zero Trust Named Tunnel (PC Lokal):</strong> Cocok untuk <strong>100–500 peserta</strong> (tergantung kecepatan <em>upload</em> internet &amp; listrik/UPS server sekolah).</li>
+                            <li><strong>Subdomain Hosting (VPS Node.js):</strong> Paling stabil untuk <strong>500–1.000+ peserta serentak</strong> (uptime 99,9%, bandwidth datacenter besar, URL permanen).</li>
+                          </ul>
                         </div>
                       </div>
 
@@ -16096,86 +16214,276 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                 </div>
               </div>
 
-              <div>
-                <label className="block font-medium text-zinc-700 mb-1">
-                  URL Pengisian Google Form <span className="text-rose-500">*</span>
-                </label>
-                <div className="space-y-1">
-                  <input
-                    type="url"
-                    name="gform_base_url"
-                    required
-                    defaultValue={editingExam?.gform_base_url || ''}
-                    onBlur={(e) => {
-                      const converted = convertGoogleFormUrl(e.target.value);
-                      if (converted !== e.target.value) {
-                        e.target.value = converted;
-                        showNotification('Link Google Form otomatis dikonversi ke format embed standar!', 'info');
-                      }
-                    }}
-                    placeholder="https://docs.google.com/forms/d/e/.../viewform"
-                    className="w-full px-3 py-2 border border-zinc-300 rounded-lg font-mono text-[11px] focus:ring-2 focus:ring-zinc-900 focus:outline-none"
-                  />
-                  <p className="text-[10px] text-zinc-500">
-                    Tempel link Google Forms di sini (sistem otomatis mengonversi ke format embed standar ujian).
-                  </p>
-                </div>
-              </div>
+              {institution.google_sa_verified && institution.google_sa_enabled && institution.google_sa_client_email ? (
+                /* MODE API SERVICE ACCOUNT AKTIF: Kartu Terpadu (Email Bot + Link Editor/Validasi + Link Siswa + Spreadsheet) */
+                <div className="p-3.5 bg-purple-50/40 border border-purple-200/90 rounded-xl space-y-3">
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <div className="flex items-center gap-1.5">
+                      <GoogleFormsBrandIcon className="w-4 h-4" active={true} />
+                      <span className="text-xs font-bold text-purple-950">Tautan Google Form &amp; Spreadsheet (API)</span>
+                    </div>
+                    <span className="px-2 py-0.5 rounded-full text-[9px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">
+                      Service Account Aktif
+                    </span>
+                  </div>
 
-              <div>
-                <label className="block font-medium text-zinc-700 mb-1">
-                  URL Spreadsheet Respon Jawaban (Google Sheets)
-                </label>
-                <input
-                  type="url"
-                  name="respon_base_url"
-                  defaultValue={editingExam?.respon_base_url || ''}
-                  placeholder="https://docs.google.com/spreadsheets/d/.../edit"
-                  className="w-full px-3 py-2 border border-zinc-300 rounded-lg font-mono text-[11px] focus:ring-2 focus:ring-zinc-900 focus:outline-none"
-                />
-              </div>
+                  {/* Email Bot Service Account untuk Share Form & Sheet */}
+                  <div className="p-2.5 rounded-lg bg-white border border-purple-200/80 flex items-center justify-between gap-2 flex-wrap">
+                    <div className="min-w-0">
+                      <span className="block text-[10px] font-semibold text-purple-900">
+                        Bagikan (Share) Google Form &amp; Spreadsheet ke Email Bot:
+                      </span>
+                      <code className="block font-mono text-[11px] text-purple-800 font-bold truncate select-all">
+                        {institution.google_sa_client_email}
+                      </code>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (typeof navigator !== 'undefined' && navigator.clipboard) {
+                          navigator.clipboard.writeText(institution.google_sa_client_email);
+                          showNotification('Email bot Service Account berhasil disalin!', 'success');
+                        }
+                      }}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 bg-purple-50 hover:bg-purple-100 text-purple-800 border border-purple-200 rounded-lg text-[10.5px] font-semibold cursor-pointer shrink-0"
+                    >
+                      <Copy className="w-3 h-3" />
+                      <span>Salin Email</span>
+                    </button>
+                  </div>
+
+                  {/* 1. Link Editor Google Form + Validasi Form */}
+                  <div>
+                    <label className="block text-[11px] font-semibold text-zinc-700 mb-1">
+                      Link Editor Google Form / Form ID <span className="text-zinc-400 font-normal">(untuk Validasi &amp; Cek Submit API)</span>
+                    </label>
+                    <div className="flex flex-col sm:flex-row gap-2">
+                      <input
+                        type="text"
+                        value={examGformApiId}
+                        onChange={(e) => setExamGformApiId(e.target.value)}
+                        placeholder="https://docs.google.com/forms/d/<FORM_ID>/edit"
+                        className="flex-1 px-3 py-2 bg-white border border-purple-200 rounded-lg font-mono text-[11px] focus:ring-2 focus:ring-purple-600 focus:outline-none"
+                      />
+                      <button
+                        type="button"
+                        onClick={handleValidateGoogleFormApi}
+                        disabled={validatingGformApi || !examGformApiId.trim()}
+                        className="inline-flex items-center justify-center gap-1.5 px-3 py-2 bg-purple-600 hover:bg-purple-700 disabled:opacity-50 text-white rounded-lg text-[11px] font-semibold cursor-pointer shrink-0 transition-colors"
+                      >
+                        <RefreshCw className={`w-3.5 h-3.5 ${validatingGformApi ? 'animate-spin' : ''}`} />
+                        <span>{validatingGformApi ? 'Memeriksa...' : 'Validasi Form'}</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  {gformApiMeta && (
+                    <div className="p-2.5 rounded-lg bg-emerald-50 border border-emerald-200 text-[11px] text-emerald-900 space-y-1">
+                      <div className="font-semibold flex items-center gap-1.5">
+                        <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                        <span>{gformApiMeta.title}</span>
+                      </div>
+                      <div className="flex flex-wrap gap-2 text-[10px] text-emerald-800">
+                        <span>Mode Quiz: <strong>{gformApiMeta.isQuiz ? 'Aktif' : 'Nonaktif'}</strong></span>
+                        <span>•</span>
+                        <span>Soal Valid: <strong>{gformApiMeta.validQuestionCount ?? 0}</strong></span>
+                        {Number(gformApiMeta.maxScore) > 0 && (
+                          <>
+                            <span>•</span>
+                            <span>Skor Max: <strong>{gformApiMeta.maxScore}</strong></span>
+                          </>
+                        )}
+                        {gformApiMeta.responderUri && (
+                          <>
+                            <span>•</span>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (gformBaseUrlInputRef.current) {
+                                  gformBaseUrlInputRef.current.value = convertGoogleFormUrl(gformApiMeta.responderUri);
+                                  showNotification('URL Pengisian Google Form diisi otomatis dari Forms API.', 'success');
+                                }
+                              }}
+                              className="underline font-semibold hover:text-emerald-950 cursor-pointer"
+                            >
+                              Isi Link Siswa Otomatis
+                            </button>
+                          </>
+                        )}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* 2. URL Pengisian Google Form (Link Siswa) */}
+                  <div>
+                    <label className="block text-[11px] font-semibold text-zinc-700 mb-1">
+                      URL Pengisian Google Form (Siswa) <span className="text-rose-500">*</span>
+                    </label>
+                    <input
+                      ref={gformBaseUrlInputRef}
+                      type="url"
+                      name="gform_base_url"
+                      required
+                      defaultValue={editingExam?.gform_base_url || ''}
+                      onBlur={(e) => {
+                        const converted = convertGoogleFormUrl(e.target.value);
+                        if (converted !== e.target.value) {
+                          e.target.value = converted;
+                          showNotification('Link Google Form otomatis dikonversi ke format embed standar!', 'info');
+                        }
+                      }}
+                      placeholder="https://docs.google.com/forms/d/e/.../viewform (otomatis terisi saat Validasi Form)"
+                      className="w-full px-3 py-2 bg-white border border-zinc-300 rounded-lg font-mono text-[11px] focus:ring-2 focus:ring-zinc-900 focus:outline-none"
+                    />
+                  </div>
+
+                  {/* 3. URL Spreadsheet Respon Jawaban */}
+                  <div>
+                    <label className="block text-[11px] font-semibold text-zinc-700 mb-1">
+                      URL Spreadsheet Respon Jawaban <span className="text-zinc-400 font-normal">(Opsional — Google Sheets)</span>
+                    </label>
+                    <input
+                      type="url"
+                      name="respon_base_url"
+                      defaultValue={editingExam?.respon_base_url || ''}
+                      placeholder="https://docs.google.com/spreadsheets/d/.../edit"
+                      className="w-full px-3 py-2 bg-white border border-zinc-300 rounded-lg font-mono text-[11px] focus:ring-2 focus:ring-zinc-900 focus:outline-none"
+                    />
+                  </div>
+
+                  {/* 4. Kebijakan Verifikasi Submit Nyata */}
+                  <label className="flex items-start gap-2 cursor-pointer select-none pt-1 border-t border-purple-100">
+                    <input
+                      type="checkbox"
+                      checked={examRequireGformSubmitVerify}
+                      onChange={(e) => setExamRequireGformSubmitVerify(e.target.checked)}
+                      disabled={!examGformApiId.trim()}
+                      className="mt-0.5 rounded border-purple-300 text-purple-600 focus:ring-purple-500"
+                    />
+                    <span className="text-[11px] text-zinc-700 leading-snug">
+                      <strong>Wajib Verifikasi Submit Google Form</strong> — Peserta tidak dapat menekan <em>Selesai Ujian</em> sebelum jawaban terdeteksi terkirim di Google Form.
+                    </span>
+                  </label>
+                </div>
+              ) : (
+                /* MODE API SERVICE ACCOUNT OFF: Hanya Input Link Standar (Tanpa Validasi Form) */
+                <div className="space-y-3">
+                  <div>
+                    <label className="block font-medium text-zinc-700 mb-1">
+                      URL Pengisian Google Form <span className="text-rose-500">*</span>
+                    </label>
+                    <div className="space-y-1">
+                      <input
+                        ref={gformBaseUrlInputRef}
+                        type="url"
+                        name="gform_base_url"
+                        required
+                        defaultValue={editingExam?.gform_base_url || ''}
+                        onBlur={(e) => {
+                          const converted = convertGoogleFormUrl(e.target.value);
+                          if (converted !== e.target.value) {
+                            e.target.value = converted;
+                            showNotification('Link Google Form otomatis dikonversi ke format embed standar!', 'info');
+                          }
+                        }}
+                        placeholder="https://docs.google.com/forms/d/e/.../viewform"
+                        className="w-full px-3 py-2 border border-zinc-300 rounded-lg font-mono text-[11px] focus:ring-2 focus:ring-zinc-900 focus:outline-none"
+                      />
+                      <p className="text-[10px] text-zinc-500">
+                        Tempel link Google Forms di sini (sistem otomatis mengonversi ke format embed standar ujian).
+                      </p>
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="block font-medium text-zinc-700 mb-1">
+                      URL Spreadsheet Respon Jawaban (Google Sheets)
+                    </label>
+                    <input
+                      type="url"
+                      name="respon_base_url"
+                      defaultValue={editingExam?.respon_base_url || ''}
+                      placeholder="https://docs.google.com/spreadsheets/d/.../edit"
+                      className="w-full px-3 py-2 border border-zinc-300 rounded-lg font-mono text-[11px] focus:ring-2 focus:ring-zinc-900 focus:outline-none"
+                    />
+                  </div>
+                </div>
+              )}
 
               {/* Blok Pengaturan Bobot & Formula Nilai (F4) */}
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 p-3.5 bg-emerald-50/50 border border-emerald-200/80 rounded-xl">
-                <div>
-                  <label className="block text-[11px] font-bold text-zinc-800 mb-1">
-                    Nilai Maksimal Soal (Skor Max)
-                  </label>
-                  <input
-                    type="number"
-                    name="score_max"
-                    min="1"
-                    step="0.01"
-                    defaultValue={editingExam?.score_max ?? 100}
-                    className="w-full px-3 py-2 bg-white border border-zinc-300 rounded-lg font-mono text-xs focus:ring-2 focus:ring-emerald-600 focus:outline-none"
-                  />
+              <div className="p-3.5 bg-emerald-50/50 border border-emerald-200/80 rounded-xl space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5">
+                    <span className="text-[11px] font-bold text-emerald-950">Konversi Nilai Google Form</span>
+                    <button
+                      type="button"
+                      onClick={() => setShowScoreConversionInfo((prev) => !prev)}
+                      className="inline-flex items-center justify-center w-4 h-4 rounded-full bg-emerald-100 hover:bg-emerald-200 text-emerald-800 transition-colors cursor-pointer"
+                      title="Penjelasan rumus konversi skor Google Form ke skala 100"
+                      aria-label="Penjelasan konversi nilai"
+                    >
+                      <Info className="w-3 h-3" />
+                    </button>
+                  </div>
+                  <span className="text-[10px] text-emerald-700 font-medium">Benar seluruhnya = 100</span>
                 </div>
-                <div>
-                  <label className="block text-[11px] font-bold text-zinc-800 mb-1">
-                    Bobot Skala Akhir (Max 100)
-                  </label>
-                  <input
-                    type="number"
-                    name="score_weight"
-                    min="1"
-                    max="100"
-                    step="0.01"
-                    defaultValue={editingExam?.score_weight ?? 100}
-                    className="w-full px-3 py-2 bg-white border border-zinc-300 rounded-lg font-mono text-xs focus:ring-2 focus:ring-emerald-600 focus:outline-none"
-                  />
-                </div>
-                <div>
-                  <label className="block text-[11px] font-bold text-zinc-800 mb-1">
-                    Formula Konversi Nilai
-                  </label>
-                  <select
-                    name="score_formula"
-                    defaultValue={(editingExam?.score_formula || 'linear').toLowerCase()}
-                    className="w-full px-3 py-2 bg-white border border-zinc-300 rounded-lg text-xs focus:ring-2 focus:ring-emerald-600 focus:outline-none"
-                  >
-                    <option value="linear">Linear: (Skor / Max) × Bobot</option>
-                    <option value="raw">Nilai Mentah Langsung (Max 100)</option>
-                  </select>
+
+                {showScoreConversionInfo && (
+                  <div className="p-2.5 rounded-lg bg-white border border-emerald-200 text-[11px] text-zinc-700 space-y-1 leading-relaxed">
+                    <div className="font-bold text-emerald-900">Cara Kerja Konversi Nilai ke Skala 100:</div>
+                    <p>
+                      Rumus <strong>Linear</strong>: <code className="font-mono bg-emerald-50 px-1.5 py-0.5 rounded text-emerald-900">(Skor Diperoleh ÷ Skor Maksimal) × Bobot Nilai</code>
+                    </p>
+                    <ul className="list-disc pl-4 space-y-0.5 text-[10.5px] text-zinc-600">
+                      <li><strong>Contoh (Skor Max = 25, Bobot = 100):</strong> Siswa benar semua (25/25) &rarr; <code className="font-mono">(25 ÷ 25) × 100 = <strong>100</strong></code>.</li>
+                      <li>Siswa mendapat skor 20 dari 25 &rarr; <code className="font-mono">(20 ÷ 25) × 100 = <strong>80</strong></code>.</li>
+                      <li><strong>Nilai Mentah Langsung:</strong> Tidak dikonversi, memakai angka skor mentah apa adanya (maks 100).</li>
+                    </ul>
+                  </div>
+                )}
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 items-end">
+                  <div>
+                    <label className="block text-[11px] font-bold text-zinc-800 mb-1">
+                      Skor Maksimal
+                    </label>
+                    <input
+                      ref={scoreMaxInputRef}
+                      type="number"
+                      name="score_max"
+                      min="1"
+                      step="0.01"
+                      defaultValue={editingExam?.score_max ?? 100}
+                      className="w-full px-3 py-2 bg-white border border-zinc-300 rounded-lg font-mono text-xs focus:ring-2 focus:ring-emerald-600 focus:outline-none"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-bold text-zinc-800 mb-1">
+                      Bobot Nilai (Max 100)
+                    </label>
+                    <input
+                      type="number"
+                      name="score_weight"
+                      min="1"
+                      max="100"
+                      step="0.01"
+                      defaultValue={editingExam?.score_weight ?? 100}
+                      className="w-full px-3 py-2 bg-white border border-zinc-300 rounded-lg font-mono text-xs focus:ring-2 focus:ring-emerald-600 focus:outline-none"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-bold text-zinc-800 mb-1">
+                      Formula Konversi
+                    </label>
+                    <select
+                      name="score_formula"
+                      defaultValue={(editingExam?.score_formula || 'linear').toLowerCase()}
+                      className="w-full px-3 py-2 bg-white border border-zinc-300 rounded-lg text-xs focus:ring-2 focus:ring-emerald-600 focus:outline-none"
+                    >
+                      <option value="linear">Linear: (Skor / Max) × Bobot</option>
+                      <option value="raw">Nilai Mentah Langsung (Max 100)</option>
+                    </select>
+                  </div>
                 </div>
               </div>
 
@@ -16773,6 +17081,20 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                       <Download className="w-3.5 h-3.5 text-zinc-600" />
                       <span>Template CSV</span>
                     </button>
+
+                    <button
+                      type="button"
+                      onClick={() => setShowImportGoogleSheetBox((prev) => !prev)}
+                      className={`cursor-pointer text-[11px] px-2.5 py-1.5 rounded-lg border flex items-center gap-1.5 font-semibold transition-colors ${
+                        showImportGoogleSheetBox
+                          ? 'bg-emerald-600 text-white border-emerald-600'
+                          : 'bg-emerald-50/80 hover:bg-emerald-100 text-emerald-800 border-emerald-300'
+                      }`}
+                      title="Tarik langsung daftar peserta dari Google Sheet Private menggunakan Service Account"
+                    >
+                      <GoogleSheetsBrandIcon className="w-3.5 h-3.5" active={true} />
+                      <span>Dari Google Sheet</span>
+                    </button>
                   </div>
 
                   <button
@@ -16784,6 +17106,41 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                     <span>{copiedText ? 'Format Tersalin!' : 'Salin Contoh Format'}</span>
                   </button>
                 </div>
+
+                {showImportGoogleSheetBox && (
+                  <div className="mb-3 p-3 bg-emerald-50/60 border border-emerald-200 rounded-xl space-y-2 text-xs">
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                      <span className="font-semibold text-emerald-950 text-[11px]">
+                        Tarik Data Peserta dari Google Sheet Private (Share ke: <code className="font-mono">{institution.google_sa_client_email || 'Service Account belum aktif'}</code>)
+                      </span>
+                    </div>
+                    <div className="flex flex-col sm:flex-row gap-2">
+                      <input
+                        type="text"
+                        value={importGoogleSheetUrl}
+                        onChange={(e) => setImportGoogleSheetUrl(e.target.value)}
+                        placeholder="Tempel URL Google Spreadsheet peserta (https://docs.google.com/spreadsheets/d/.../edit)"
+                        className="flex-1 px-3 py-1.5 bg-white border border-emerald-200 rounded-lg text-[11px] font-mono focus:ring-2 focus:ring-emerald-500 focus:outline-none"
+                      />
+                      <input
+                        type="text"
+                        value={importGoogleSheetTab}
+                        onChange={(e) => setImportGoogleSheetTab(e.target.value)}
+                        placeholder="Nama Tab (opsional)"
+                        className="sm:w-36 px-3 py-1.5 bg-white border border-emerald-200 rounded-lg text-[11px] focus:ring-2 focus:ring-emerald-500 focus:outline-none"
+                      />
+                      <button
+                        type="button"
+                        onClick={handleFetchStudentsFromGoogleSheet}
+                        disabled={fetchingStudentsFromSheet || !importGoogleSheetUrl.trim()}
+                        className="inline-flex items-center justify-center gap-1.5 px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white rounded-lg text-[11px] font-semibold cursor-pointer shrink-0"
+                      >
+                        <RefreshCw className={`w-3.5 h-3.5 ${fetchingStudentsFromSheet ? 'animate-spin' : ''}`} />
+                        <span>{fetchingStudentsFromSheet ? 'Menarik...' : 'Tarik Sheet'}</span>
+                      </button>
+                    </div>
+                  </div>
+                )}
 
                 <form onSubmit={handleImportSubmit} className="space-y-3.5">
                   <textarea

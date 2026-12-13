@@ -327,6 +327,8 @@ function initDatabaseSchema(PDO $pdo) {
     try { $pdo->exec("ALTER TABLE institution ADD COLUMN google_sa_enabled INTEGER NOT NULL DEFAULT 0"); } catch (Exception $e) {}
     try { $pdo->exec("ALTER TABLE institution ADD COLUMN google_sa_verified INTEGER NOT NULL DEFAULT 0"); } catch (Exception $e) {}
     try { $pdo->exec("ALTER TABLE institution ADD COLUMN google_sa_verified_at TEXT DEFAULT ''"); } catch (Exception $e) {}
+    try { $pdo->exec("ALTER TABLE institution ADD COLUMN google_oauth_verified_origin TEXT DEFAULT ''"); } catch (Exception $e) {}
+    try { $pdo->exec("ALTER TABLE institution ADD COLUMN recaptcha_verified_origin TEXT DEFAULT ''"); } catch (Exception $e) {}
     try {
         $pdo->exec("ALTER TABLE institution ADD COLUMN max_violations INTEGER NOT NULL DEFAULT 3");
     } catch (Exception $e) {}
@@ -353,6 +355,12 @@ function initDatabaseSchema(PDO $pdo) {
     try {
         $pdo->exec("ALTER TABLE student_attempts ADD COLUMN last_completed_at TEXT");
     } catch (Exception $e) {}
+    // Migration Fase 2 Google Forms API v1
+    try { $pdo->exec("ALTER TABLE exam_sessions ADD COLUMN gform_api_id TEXT DEFAULT ''"); } catch (Exception $e) {}
+    try { $pdo->exec("ALTER TABLE exam_sessions ADD COLUMN require_gform_submit_verify INTEGER NOT NULL DEFAULT 0"); } catch (Exception $e) {}
+    try { $pdo->exec("ALTER TABLE exam_sessions ADD COLUMN valid_question_count INTEGER NOT NULL DEFAULT 0"); } catch (Exception $e) {}
+    try { $pdo->exec("ALTER TABLE student_attempts ADD COLUMN gform_submitted INTEGER NOT NULL DEFAULT 0"); } catch (Exception $e) {}
+    try { $pdo->exec("ALTER TABLE student_attempts ADD COLUMN gform_submitted_at TEXT DEFAULT ''"); } catch (Exception $e) {}
 
     // Migration Stage 3: auto_show_start_token & override finish_token_lead_minutes per soal
     try {
@@ -450,6 +458,8 @@ function rowToInstitution($r) {
         'google_oauth_verified' => intToBool($r['google_oauth_verified'] ?? 0),
         'google_oauth_verified_email' => $r['google_oauth_verified_email'] ?? '',
         'google_oauth_verified_at' => $r['google_oauth_verified_at'] ?? '',
+        'google_oauth_verified_origin' => $r['google_oauth_verified_origin'] ?? '',
+        'recaptcha_verified_origin' => $r['recaptcha_verified_origin'] ?? '',
         'lock_device_enabled' => intToBool($r['lock_device_enabled'] ?? 1),
         'ngrok_authtoken' => (($GLOBALS['callerRole'] ?? null) === 'admin') ? ($r['ngrok_authtoken'] ?? '') : '',
         'google_sheets_api_key' => '',
@@ -510,6 +520,9 @@ function rowToExamSession($r) {
         'is_archived' => intToBool($r['is_archived']),
         'gform_base_url' => $r['gform_base_url'] ?? '',
         'respon_base_url' => $r['respon_base_url'] ?? '',
+        'gform_api_id' => $r['gform_api_id'] ?? '',
+        'require_gform_submit_verify' => intToBool($r['require_gform_submit_verify'] ?? 0),
+        'valid_question_count' => max(0, (int)($r['valid_question_count'] ?? 0)),
         'exam_token' => $r['exam_token'] ?? '',
         'finish_token' => $r['finish_token'] ?? '',
         'start_time' => $r['start_time'] ?? '',
@@ -572,7 +585,9 @@ function rowToAttempt($r) {
         'is_reset_violations' => intToBool($r['is_reset_violations'] ?? 0),
         'attempt_revision' => (int)($r['attempt_revision'] ?? 1),
         'completion_count' => (int)($r['completion_count'] ?? 0),
-        'last_completed_at' => $r['last_completed_at'] ?? null
+        'last_completed_at' => $r['last_completed_at'] ?? null,
+        'gform_submitted' => intToBool($r['gform_submitted'] ?? 0),
+        'gform_submitted_at' => $r['gform_submitted_at'] ?? ''
     ];
 }
 
@@ -1346,6 +1361,12 @@ try {
                 $safeContent = substr((string)$body['recaptcha_verify_content'], 0, 16384);
                 $pdo->prepare("UPDATE institution SET recaptcha_verify_content = ? WHERE id = 'singleton'")->execute([$safeContent]);
             }
+            if (array_key_exists('google_oauth_verified_origin', $body)) {
+                $pdo->prepare("UPDATE institution SET google_oauth_verified_origin = ? WHERE id = 'singleton'")->execute([trim((string)$body['google_oauth_verified_origin'])]);
+            }
+            if (array_key_exists('recaptcha_verified_origin', $body)) {
+                $pdo->prepare("UPDATE institution SET recaptcha_verified_origin = ? WHERE id = 'singleton'")->execute([trim((string)$body['recaptcha_verified_origin'])]);
+            }
             // Sinkronkan file verifikasi domain Fraud Defense ke root web directory jika writable
             if (array_key_exists('recaptcha_verify_filename', $body) || array_key_exists('recaptcha_verify_content', $body)) {
                 $curFd = $pdo->query("SELECT recaptcha_verify_filename, recaptcha_verify_content FROM institution WHERE id = 'singleton'")->fetch();
@@ -1882,6 +1903,11 @@ try {
             ':score_status' => $body['score_status'] ?? ($existing['score_status'] ?? 'draft')
         ]);
 
+        $nextApiId = array_key_exists('gform_api_id', $body) ? trim((string)$body['gform_api_id']) : ($existing['gform_api_id'] ?? '');
+        $nextReqVerify = array_key_exists('require_gform_submit_verify', $body) ? ($body['require_gform_submit_verify'] ? 1 : 0) : (int)($existing['require_gform_submit_verify'] ?? 0);
+        $nextValidQ = array_key_exists('valid_question_count', $body) ? max(0, (int)$body['valid_question_count']) : max(0, (int)($existing['valid_question_count'] ?? 0));
+        $pdo->prepare("UPDATE exam_sessions SET gform_api_id = ?, require_gform_submit_verify = ?, valid_question_count = ? WHERE id = ?")->execute([$nextApiId, $nextReqVerify, $nextValidQ, $id]);
+
         $saved = $pdo->query("SELECT * FROM exam_sessions WHERE id = " . $pdo->quote($id))->fetch();
         sendJson(['success' => true, 'exam' => rowToExamSession($saved)]);
     }
@@ -2023,6 +2049,10 @@ try {
                     ':auto_show_start_token' => $autoShowStart,
                     ':finish_token_lead_minutes' => $leadOverride,
                 ]);
+                $nextApiId = array_key_exists('gform_api_id', $body) ? trim((string)$body['gform_api_id']) : ($cur['gform_api_id'] ?? '');
+                $nextReqVerify = array_key_exists('require_gform_submit_verify', $body) ? ($body['require_gform_submit_verify'] ? 1 : 0) : (int)($cur['require_gform_submit_verify'] ?? 0);
+                $nextValidQ = array_key_exists('valid_question_count', $body) ? max(0, (int)$body['valid_question_count']) : max(0, (int)($cur['valid_question_count'] ?? 0));
+                $pdo->prepare("UPDATE exam_sessions SET gform_api_id = ?, require_gform_submit_verify = ?, valid_question_count = ? WHERE id = ?")->execute([$nextApiId, $nextReqVerify, $nextValidQ, $examId]);
 
                 $ex = $pdo->query("SELECT * FROM exam_sessions WHERE id = " . $pdo->quote($examId))->fetch();
                 sendJson(['success' => true, 'exam' => rowToExamSession($ex)]);
@@ -3129,6 +3159,513 @@ try {
             sendJson(['success' => true, 'institution' => rowToInstitution($updated)]);
         }
 
+        // Helper Ekstraksi Form ID & Fetch Google Forms API v1 (Fase 2)
+        $egExtractFormId = function($raw) {
+            $input = trim((string)$raw);
+            if ($input === '') return ['ok' => false, 'error' => 'URL Editor Google Form atau Form ID belum diisi.'];
+            if (preg_match('/\/forms\/d\/e\//i', $input) || preg_match('/^1FAIpQL/i', $input)) {
+                return ['ok' => false, 'error' => 'Link yang ditempel adalah link publik siswa (/forms/d/e/...). Google Forms API membutuhkan link editor (/forms/d/<FORM_ID>/edit) yang sudah dibagikan ke email bot Service Account.'];
+            }
+            if (preg_match('/\/forms\/d\/([a-zA-Z0-9_-]{15,})/', $input, $m)) {
+                return ['ok' => true, 'formId' => $m[1]];
+            }
+            if (preg_match('/^[a-zA-Z0-9_-]{15,120}$/', $input)) {
+                return ['ok' => true, 'formId' => $input];
+            }
+            return ['ok' => false, 'error' => 'Format Google Form ID / URL Editor tidak dikenali. Gunakan link editor https://docs.google.com/forms/d/<FORM_ID>/edit.'];
+        };
+
+        $egHttpGetBearer = function($url, $token) {
+            if (function_exists('curl_init')) {
+                $ch = curl_init($url);
+                curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
+                curl_setopt($ch, CURLOPT_TIMEOUT, 15);
+                curl_setopt($ch, CURLOPT_HTTPHEADER, ['Authorization: Bearer ' . $token]);
+                $raw = curl_exec($ch);
+                $code = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
+                curl_close($ch);
+                return ['raw' => $raw, 'code' => $code];
+            }
+            $ctx = stream_context_create(['http' => ['timeout' => 15, 'ignore_errors' => true, 'header' => "Authorization: Bearer {$token}\r\n"]]);
+            $raw = @file_get_contents($url, false, $ctx);
+            $code = 200;
+            $respH = function_exists('http_get_last_response_headers') ? http_get_last_response_headers() : [];
+            if (!empty($respH[0]) && preg_match('/\s(\d{3})\s/', $respH[0], $m)) $code = (int)$m[1];
+            return ['raw' => $raw, 'code' => $code];
+        };
+
+        // POST /google-forms/validate (Validasi Form via Forms API v1)
+        if ($endpoint === 'google-forms/validate' && $method === 'POST') {
+            if (($GLOBALS['callerRole'] ?? null) === 'proctor' || (($GLOBALS['callerRole'] ?? null) !== null && ($GLOBALS['callerRole'] ?? null) !== 'admin')) {
+                sendJson(['error' => 'Akses Ditolak: Hanya Super Admin yang dapat memvalidasi Google Form.'], 403);
+            }
+            $ex = $egExtractFormId($body['formUrl'] ?? ($body['formId'] ?? ($body['gform_api_id'] ?? '')));
+            if (!$ex['ok']) sendJson(['success' => false, 'error' => $ex['error']], 400);
+            $instRow = $pdo->query("SELECT * FROM institution WHERE id = 'singleton'")->fetch();
+            $tok = $egGetGoogleSAToken($instRow, ['https://www.googleapis.com/auth/forms.body.readonly']);
+            if (!$tok['ok']) sendJson(['success' => false, 'error' => $tok['error']], 400);
+
+            $formId = $ex['formId'];
+            $res = $egHttpGetBearer('https://forms.googleapis.com/v1/forms/' . rawurlencode($formId), $tok['access_token']);
+            if ($res['raw'] === false) sendJson(['success' => false, 'error' => 'Gagal menghubungi Google Forms API.'], 502);
+            $data = json_decode($res['raw'], true) ?: [];
+            if ($res['code'] >= 400 || !empty($data['error'])) {
+                $code = (int)($data['error']['code'] ?? $res['code'] ?? 400);
+                if ($code === 403 || $code === 404) {
+                    sendJson(['success' => false, 'error' => 'Akses Google Form ditolak (HTTP ' . $code . '). Pastikan Google Form sudah dibagikan (Kolaborator/Editor) ke email bot: ' . ($instRow['google_sa_client_email'] ?? '')], 400);
+                }
+                sendJson(['success' => false, 'error' => 'Google Forms API: ' . ($data['error']['message'] ?? ('HTTP ' . $code))], 400);
+            }
+            $items = is_array($data['items'] ?? null) ? $data['items'] : [];
+            $qCount = 0;
+            $validQCount = 0;
+            $maxScore = 0;
+            $checkQ = function($q) use (&$qCount, &$validQCount, &$maxScore) {
+                if (!is_array($q)) return;
+                $qCount++;
+                $pts = (float)($q['grading']['pointValue'] ?? 0);
+                $ans = $q['grading']['correctAnswers']['answers'] ?? null;
+                $hasKey = is_array($ans) && count($ans) > 0;
+                if ($pts > 0) {
+                    $maxScore += $pts;
+                    if ($hasKey) $validQCount++;
+                }
+            };
+            foreach ($items as $it) {
+                if (!is_array($it)) continue;
+                if (isset($it['questionItem']['question'])) {
+                    $checkQ($it['questionItem']['question']);
+                } elseif (is_array($it['questionGroupItem']['questions'] ?? null)) {
+                    foreach ($it['questionGroupItem']['questions'] as $q) {
+                        $checkQ($q);
+                    }
+                }
+            }
+            sendJson([
+                'success' => true,
+                'formId' => $formId,
+                'title' => trim((string)($data['info']['title'] ?? ($data['info']['documentTitle'] ?? 'Tanpa Judul'))),
+                'questionCount' => $qCount,
+                'validQuestionCount' => $validQCount,
+                'totalItems' => count($items),
+                'isQuiz' => !empty($data['settings']['quizSettings']['isQuiz']),
+                'maxScore' => $maxScore,
+                'responderUri' => trim((string)($data['responderUri'] ?? '')),
+            ]);
+        }
+
+        // POST /google-forms/sync-responses (Tarik Respon & Skor via Forms API v1 + Cache 20s)
+        if ($endpoint === 'google-forms/sync-responses' && $method === 'POST') {
+            $examSessionId = trim((string)($body['examSessionId'] ?? ($body['exam_session_id'] ?? '')));
+            $stEx = $pdo->prepare("SELECT * FROM exam_sessions WHERE id = ?");
+            $stEx->execute([$examSessionId]);
+            $exam = $stEx->fetch();
+            if (!$exam) sendJson(['error' => 'Sesi ujian tidak ditemukan.'], 404);
+
+            $targetForm = trim((string)($body['formUrl'] ?? ($body['formId'] ?? ($exam['gform_api_id'] ?? ''))));
+            $ex = $egExtractFormId($targetForm);
+            if (!$ex['ok']) sendJson(['success' => false, 'error' => $ex['error']], 400);
+            $formId = $ex['formId'];
+
+            $instRow = $pdo->query("SELECT * FROM institution WHERE id = 'singleton'")->fetch();
+            $forceRefresh = !empty($body['forceRefresh']);
+            $cacheFile = rtrim(sys_get_temp_dir(), '/\\') . DIRECTORY_SEPARATOR . 'eg_gform_cache_' . md5($formId) . '.json';
+            $responses = null;
+            $fromCache = false;
+            $fetchedAt = date('c');
+
+            if (!$forceRefresh && file_exists($cacheFile) && (time() - filemtime($cacheFile) < 20)) {
+                $cached = json_decode((string)@file_get_contents($cacheFile), true);
+                if (is_array($cached) && is_array($cached['responses'] ?? null)) {
+                    $responses = $cached['responses'];
+                    $fetchedAt = $cached['fetchedAt'] ?? $fetchedAt;
+                    $fromCache = true;
+                }
+            }
+
+            if ($responses === null) {
+                $tok = $egGetGoogleSAToken($instRow, ['https://www.googleapis.com/auth/forms.responses.readonly']);
+                if (!$tok['ok']) sendJson(['success' => false, 'error' => $tok['error']], 400);
+                $responses = [];
+                $pageToken = '';
+                $guard = 0;
+                while ($guard < 15) {
+                    $guard++;
+                    $qs = $pageToken !== '' ? ('?pageSize=500&pageToken=' . rawurlencode($pageToken)) : '?pageSize=500';
+                    $res = $egHttpGetBearer('https://forms.googleapis.com/v1/forms/' . rawurlencode($formId) . '/responses' . $qs, $tok['access_token']);
+                    if ($res['raw'] === false) sendJson(['success' => false, 'error' => 'Gagal menghubungi Google Forms API.'], 502);
+                    $data = json_decode($res['raw'], true) ?: [];
+                    if ($res['code'] >= 400 || !empty($data['error'])) {
+                        $code = (int)($data['error']['code'] ?? $res['code'] ?? 400);
+                        if ($code === 403 || $code === 404) {
+                            sendJson(['success' => false, 'error' => 'Akses respon Google Form ditolak. Pastikan Google Form dibagikan ke email bot: ' . ($instRow['google_sa_client_email'] ?? '')], 400);
+                        }
+                        sendJson(['success' => false, 'error' => 'Google Forms API: ' . ($data['error']['message'] ?? ('HTTP ' . $code))], 400);
+                    }
+                    foreach (($data['responses'] ?? []) as $r) {
+                        $textVals = [];
+                        if (is_array($r['answers'] ?? null)) {
+                            foreach ($r['answers'] as $ans) {
+                                foreach (($ans['textAnswers']['answers'] ?? []) as $tv) {
+                                    $sv = trim((string)($tv['value'] ?? ''));
+                                    if ($sv !== '') $textVals[] = $sv;
+                                }
+                            }
+                        }
+                        $responses[] = [
+                            'responseId' => (string)($r['responseId'] ?? ''),
+                            'respondentEmail' => strtolower(trim((string)($r['respondentEmail'] ?? ''))),
+                            'lastSubmittedTime' => (string)($r['lastSubmittedTime'] ?? ($r['createTime'] ?? '')),
+                            'totalScore' => isset($r['totalScore']) ? (float)$r['totalScore'] : null,
+                            'textValues' => $textVals,
+                        ];
+                    }
+                    if (!empty($data['nextPageToken'])) {
+                        $pageToken = (string)$data['nextPageToken'];
+                    } else {
+                        break;
+                    }
+                }
+                @file_put_contents($cacheFile, json_encode(['fetchedAt' => $fetchedAt, 'responses' => $responses]));
+            }
+
+            $syncScores = !array_key_exists('syncScores', $body) || !empty($body['syncScores']);
+            $canWriteScores = $syncScores && (($exam['score_status'] ?? 'draft') === 'draft');
+
+            $students = $pdo->query("SELECT * FROM users WHERE role = 'student'")->fetchAll();
+            $byEmail = [];
+            $byIdentity = [];
+            foreach ($students as $st) {
+                if (!empty($st['google_email'])) $byEmail[strtolower(trim($st['google_email']))] = $st;
+                if (!empty($st['email'])) $byEmail[strtolower(trim($st['email']))] = $st;
+                if (!empty($st['nisn']) && strlen(trim($st['nisn'])) >= 4) $byIdentity[strtolower(trim($st['nisn']))] = $st;
+                if (!empty($st['nomor_ujian']) && strlen(trim($st['nomor_ujian'])) >= 4) $byIdentity[strtolower(trim($st['nomor_ujian']))] = $st;
+            }
+
+            $markStmt = $pdo->prepare("UPDATE student_attempts SET gform_submitted = 1, gform_submitted_at = ? WHERE student_id = ? AND exam_session_id = ?");
+            $matchedIds = [];
+            $updatedScores = 0;
+            $scoreMax = (float)($exam['score_max'] ?? 100);
+            $scoreWeight = (float)($exam['score_weight'] ?? 100);
+            if ($scoreMax <= 0) $scoreMax = 100;
+
+            foreach ($responses as $resp) {
+                $email = $resp['respondentEmail'];
+                $matched = ($email !== '' && isset($byEmail[$email])) ? $byEmail[$email] : null;
+                if (!$matched) {
+                    foreach ($resp['textValues'] as $tv) {
+                        $clean = strtolower(trim($tv));
+                        if (strlen($clean) >= 4 && isset($byIdentity[$clean])) {
+                            $matched = $byIdentity[$clean];
+                            break;
+                        }
+                    }
+                }
+                $subTime = $resp['lastSubmittedTime'] ?: date('c');
+                if ($matched) {
+                    $matchedIds[$matched['id']] = true;
+                    $markStmt->execute([$subTime, $matched['id'], $examSessionId]);
+                }
+                if ($canWriteScores && $resp['totalScore'] !== null) {
+                    $scoreEmail = $email ?: ($matched['google_email'] ?? ($matched['email'] ?? ($matched['nisn'] ?? $resp['responseId'])));
+                    if ($scoreEmail !== '') {
+                        $rawScore = (float)$resp['totalScore'];
+                        $finalScore = round(($rawScore / $scoreMax) * $scoreWeight, 2);
+                        $scoreId = 'scr-' . bin2hex(random_bytes(6));
+                        $pdo->prepare("INSERT INTO exam_scores (id, exam_session_id, student_id, student_email, score_raw, score_max, score_final, submission_time, source, status, pulled_at, updated_at)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'gform', ?, datetime('now'), datetime('now'))
+                            ON CONFLICT(exam_session_id, student_email) DO UPDATE SET
+                                student_id = COALESCE(excluded.student_id, exam_scores.student_id),
+                                score_raw = excluded.score_raw,
+                                score_max = excluded.score_max,
+                                score_final = excluded.score_final,
+                                submission_time = excluded.submission_time,
+                                source = 'gform',
+                                pulled_at = datetime('now'),
+                                updated_at = datetime('now')")
+                            ->execute([$scoreId, $examSessionId, $matched ? $matched['id'] : null, $scoreEmail, $rawScore, $scoreMax, $finalScore, $subTime, $exam['score_status'] ?? 'draft']);
+                        $updatedScores++;
+                    }
+                }
+            }
+
+            $allScores = [];
+            if ($canWriteScores) {
+                $stSc = $pdo->prepare("SELECT * FROM exam_scores WHERE exam_session_id = ? ORDER BY updated_at DESC");
+                $stSc->execute([$examSessionId]);
+                $allScores = array_map('rowToScore', $stSc->fetchAll());
+            }
+
+            sendJson([
+                'success' => true,
+                'formId' => $formId,
+                'fromCache' => $fromCache,
+                'fetchedAt' => $fetchedAt,
+                'totalResponses' => count($responses),
+                'matchedStudents' => count($matchedIds),
+                'updatedScores' => $updatedScores,
+                'submittedStudentIds' => array_keys($matchedIds),
+                'scores' => $canWriteScores ? $allScores : null,
+            ]);
+        }
+
+        // Helper Google Sheets API v4 (Fase 3)
+        $egExtractSheetId = function($raw) {
+            $input = trim((string)$raw);
+            if ($input === '') return ['ok' => false, 'error' => 'URL atau ID Google Spreadsheet belum diisi.'];
+            if (preg_match('/\/spreadsheets\/d\/([a-zA-Z0-9_-]{15,})/', $input, $m)) return ['ok' => true, 'spreadsheetId' => $m[1]];
+            if (preg_match('/^[a-zA-Z0-9_-]{20,120}$/', $input)) return ['ok' => true, 'spreadsheetId' => $input];
+            return ['ok' => false, 'error' => 'Format URL / ID Google Spreadsheet tidak valid.'];
+        };
+
+        $egHttpJsonBearer = function($method, $url, $token, $payload = null) {
+            $jsonBody = $payload !== null ? json_encode($payload) : null;
+            if (function_exists('curl_init')) {
+                $ch = curl_init($url);
+                curl_setopt($ch, CURLOPT_CUSTOMREQUEST, $method);
+                curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
+                curl_setopt($ch, CURLOPT_TIMEOUT, 20);
+                $hdrs = ['Authorization: Bearer ' . $token];
+                if ($jsonBody !== null) {
+                    $hdrs[] = 'Content-Type: application/json';
+                    curl_setopt($ch, CURLOPT_POSTFIELDS, $jsonBody);
+                }
+                curl_setopt($ch, CURLOPT_HTTPHEADER, $hdrs);
+                $raw = curl_exec($ch);
+                $code = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
+                curl_close($ch);
+                return ['raw' => $raw, 'code' => $code];
+            }
+            $hdrStr = "Authorization: Bearer {$token}\r\n";
+            $httpOpts = ['method' => $method, 'timeout' => 20, 'ignore_errors' => true];
+            if ($jsonBody !== null) {
+                $hdrStr .= "Content-Type: application/json\r\n";
+                $httpOpts['content'] = $jsonBody;
+            }
+            $httpOpts['header'] = $hdrStr;
+            $raw = @file_get_contents($url, false, stream_context_create(['http' => $httpOpts]));
+            $code = 200;
+            $respH = function_exists('http_get_last_response_headers') ? http_get_last_response_headers() : [];
+            if (!empty($respH[0]) && preg_match('/\s(\d{3})\s/', $respH[0], $m)) $code = (int)$m[1];
+            return ['raw' => $raw, 'code' => $code];
+        };
+
+        $egFetchSheetMeta = function($instRow, $rawUrl) use ($egExtractSheetId, $egGetGoogleSAToken, $egHttpGetBearer) {
+            $ex = $egExtractSheetId($rawUrl);
+            if (!$ex['ok']) return ['ok' => false, 'error' => $ex['error']];
+            $tok = $egGetGoogleSAToken($instRow, ['https://www.googleapis.com/auth/spreadsheets']);
+            if (!$tok['ok']) return ['ok' => false, 'error' => $tok['error']];
+            $sid = $ex['spreadsheetId'];
+            $res = $egHttpGetBearer('https://sheets.googleapis.com/v4/spreadsheets/' . rawurlencode($sid) . '?fields=properties.title,sheets.properties(sheetId,title,gridProperties)', $tok['access_token']);
+            if ($res['raw'] === false) return ['ok' => false, 'error' => 'Gagal menghubungi Google Sheets API.'];
+            $data = json_decode($res['raw'], true) ?: [];
+            if ($res['code'] >= 400 || !empty($data['error'])) {
+                $code = (int)($data['error']['code'] ?? $res['code'] ?? 400);
+                if ($code === 403 || $code === 404) {
+                    return ['ok' => false, 'error' => 'Akses Spreadsheet ditolak (HTTP ' . $code . '). Pastikan file Spreadsheet sudah dibagikan (Share) ke email bot: ' . ($instRow['google_sa_client_email'] ?? '')];
+                }
+                return ['ok' => false, 'error' => 'Google Sheets API: ' . ($data['error']['message'] ?? ('HTTP ' . $code))];
+            }
+            $sheets = [];
+            foreach (($data['sheets'] ?? []) as $s) {
+                $sheets[] = [
+                    'sheetId' => $s['properties']['sheetId'] ?? 0,
+                    'title' => (string)($s['properties']['title'] ?? 'Sheet1'),
+                    'rowCount' => $s['properties']['gridProperties']['rowCount'] ?? 0,
+                ];
+            }
+            return [
+                'ok' => true,
+                'access_token' => $tok['access_token'],
+                'spreadsheetId' => $sid,
+                'title' => (string)($data['properties']['title'] ?? 'Tanpa Judul'),
+                'sheets' => $sheets,
+            ];
+        };
+
+        // POST /google-sheets/metadata (Daftar Tab Spreadsheet Private)
+        if ($endpoint === 'google-sheets/metadata' && $method === 'POST') {
+            $instRow = $pdo->query("SELECT * FROM institution WHERE id = 'singleton'")->fetch();
+            $meta = $egFetchSheetMeta($instRow, $body['spreadsheetUrl'] ?? ($body['url'] ?? ''));
+            if (!$meta['ok']) sendJson(['success' => false, 'error' => $meta['error']], 400);
+            sendJson(['success' => true, 'spreadsheetId' => $meta['spreadsheetId'], 'title' => $meta['title'], 'sheets' => $meta['sheets']]);
+        }
+
+        // POST /google-sheets/push-recap (Kirim Rekap Nilai, Presensi, Durasi & Pelanggaran ke Spreadsheet)
+        if ($endpoint === 'google-sheets/push-recap' && $method === 'POST') {
+            $examSessionId = trim((string)($body['examSessionId'] ?? ($body['exam_session_id'] ?? '')));
+            $stEx = $pdo->prepare("SELECT * FROM exam_sessions WHERE id = ?");
+            $stEx->execute([$examSessionId]);
+            $exam = $stEx->fetch();
+            if (!$exam) sendJson(['success' => false, 'error' => 'Sesi ujian tidak ditemukan.'], 404);
+
+            $instRow = $pdo->query("SELECT * FROM institution WHERE id = 'singleton'")->fetch();
+            $targetUrl = trim((string)($body['spreadsheetUrl'] ?? ($body['url'] ?? ($exam['respon_base_url'] ?? ''))));
+            $meta = $egFetchSheetMeta($instRow, $targetUrl);
+            if (!$meta['ok']) sendJson(['success' => false, 'error' => $meta['error']], 400);
+
+            $rawTitle = trim((string)($body['sheetTitle'] ?? ('Rekap_' . substr($exam['subject'] ?: ($exam['title'] ?: 'Ujian'), 0, 40))));
+            $cleanTitle = trim(preg_replace('/\s+/', ' ', preg_replace('/[\\\\\/?*\[\]:]/', ' ', $rawTitle)));
+            if ($cleanTitle === '') $cleanTitle = 'Rekap_ExamGuard';
+            $cleanTitle = substr($cleanTitle, 0, 80);
+
+            $existingTab = null;
+            foreach ($meta['sheets'] as $sh) {
+                if (strtolower($sh['title']) === strtolower($cleanTitle)) {
+                    $existingTab = $sh['title'];
+                    break;
+                }
+            }
+            $finalTitle = $existingTab ?: $cleanTitle;
+            $createdTab = false;
+
+            if (!$existingTab) {
+                $addRes = $egHttpJsonBearer('POST', 'https://sheets.googleapis.com/v4/spreadsheets/' . rawurlencode($meta['spreadsheetId']) . ':batchUpdate', $meta['access_token'], [
+                    'requests' => [['addSheet' => ['properties' => ['title' => $finalTitle]]]],
+                ]);
+                $addData = json_decode((string)$addRes['raw'], true) ?: [];
+                if ($addRes['code'] >= 400 || !empty($addData['error'])) {
+                    sendJson(['success' => false, 'error' => 'Gagal membuat tab "' . $finalTitle . '". Pastikan email bot (' . ($instRow['google_sa_client_email'] ?? '') . ') diberi izin Editor.'], 400);
+                }
+                $createdTab = true;
+            } else {
+                $clearRange = rawurlencode("'" . str_replace("'", "''", $finalTitle) . "'!A:Z");
+                $egHttpJsonBearer('POST', 'https://sheets.googleapis.com/v4/spreadsheets/' . rawurlencode($meta['spreadsheetId']) . '/values/' . $clearRange . ':clear', $meta['access_token'], new stdClass());
+            }
+
+            $gradeLevel = (int)($exam['grade_level'] ?? 0);
+            if ($gradeLevel > 0) {
+                $stStu = $pdo->prepare("SELECT * FROM users WHERE role = 'student' AND tingkat = ? ORDER BY kelas ASC, nama ASC");
+                $stStu->execute([$gradeLevel]);
+                $students = $stStu->fetchAll();
+            } else {
+                $students = $pdo->query("SELECT * FROM users WHERE role = 'student' ORDER BY kelas ASC, nama ASC")->fetchAll();
+            }
+
+            $stAtt = $pdo->prepare("SELECT * FROM student_attempts WHERE exam_session_id = ?");
+            $stAtt->execute([$examSessionId]);
+            $attByStu = [];
+            foreach ($stAtt->fetchAll() as $a) $attByStu[$a['student_id']] = $a;
+
+            $stAttd = $pdo->prepare("SELECT * FROM exam_attendance WHERE exam_session_id = ?");
+            $stAttd->execute([$examSessionId]);
+            $attdByStu = [];
+            foreach ($stAttd->fetchAll() as $a) $attdByStu[$a['student_id']] = $a;
+
+            $stSc = $pdo->prepare("SELECT * FROM exam_scores WHERE exam_session_id = ?");
+            $stSc->execute([$examSessionId]);
+            $scByStu = [];
+            $scByEmail = [];
+            foreach ($stSc->fetchAll() as $sc) {
+                if (!empty($sc['student_id'])) $scByStu[$sc['student_id']] = $sc;
+                if (!empty($sc['student_email'])) $scByEmail[strtolower(trim($sc['student_email']))] = $sc;
+            }
+
+            $rows = [[
+                'No', 'No. Ujian', 'NISN', 'Nama Peserta', 'Kelas', 'Ruang',
+                'Presensi', 'Status Ujian', 'Submit GForm', 'Waktu Mulai', 'Waktu Selesai',
+                'Durasi (Menit)', 'Pelanggaran', 'Skor Mentah', 'Nilai Akhir',
+            ]];
+            foreach ($students as $idx => $st) {
+                $att = $attByStu[$st['id']] ?? null;
+                $attd = $attdByStu[$st['id']] ?? null;
+                $sc = $scByStu[$st['id']] ?? null;
+                if (!$sc && !empty($st['google_email'])) $sc = $scByEmail[strtolower(trim($st['google_email']))] ?? null;
+                if (!$sc && !empty($st['email'])) $sc = $scByEmail[strtolower(trim($st['email']))] ?? null;
+
+                $durMin = ($att && !empty($att['time_spent_seconds'])) ? round(((float)$att['time_spent_seconds']) / 60, 1) : 0;
+                $rows[] = [
+                    $idx + 1,
+                    !empty($st['nomor_ujian']) ? ("'" . $st['nomor_ujian']) : '',
+                    !empty($st['nisn']) ? ("'" . $st['nisn']) : '',
+                    $st['nama'] ?? '',
+                    $st['kelas'] ?? '',
+                    $st['ruang'] ?? '',
+                    $attd['status'] ?? (($att && ($att['status'] ?? '') === 'COMPLETED') ? 'HADIR' : 'BELUM'),
+                    $att['status'] ?? 'NOT_STARTED',
+                    ($att && !empty($att['gform_submitted'])) ? 'YA' : '-',
+                    $att['started_at'] ?? '',
+                    $att['completed_at'] ?? '',
+                    $durMin,
+                    $att ? (int)($att['violation_count'] ?? 0) : 0,
+                    $sc ? (float)($sc['score_raw'] ?? 0) : '',
+                    $sc ? (float)($sc['score_final'] ?? 0) : '',
+                ];
+            }
+
+            $writeRange = rawurlencode("'" . str_replace("'", "''", $finalTitle) . "'!A1");
+            $writeRes = $egHttpJsonBearer('PUT', 'https://sheets.googleapis.com/v4/spreadsheets/' . rawurlencode($meta['spreadsheetId']) . '/values/' . $writeRange . '?valueInputOption=USER_ENTERED', $meta['access_token'], [
+                'majorDimension' => 'ROWS',
+                'values' => $rows,
+            ]);
+            $writeData = json_decode((string)$writeRes['raw'], true) ?: [];
+            if ($writeRes['code'] >= 400 || !empty($writeData['error'])) {
+                sendJson(['success' => false, 'error' => 'Gagal menulis rekap: ' . ($writeData['error']['message'] ?? 'Pastikan email bot memiliki izin Editor.')], 400);
+            }
+
+            sendJson([
+                'success' => true,
+                'spreadsheetId' => $meta['spreadsheetId'],
+                'spreadsheetTitle' => $meta['title'],
+                'sheetTitle' => $finalTitle,
+                'createdTab' => $createdTab,
+                'updatedRows' => $writeData['updatedRows'] ?? count($rows),
+                'totalStudents' => max(0, count($rows) - 1),
+            ]);
+        }
+
+        // POST /google-sheets/fetch-students (Tarik Master Peserta dari Google Sheet Private)
+        if ($endpoint === 'google-sheets/fetch-students' && $method === 'POST') {
+            if (($GLOBALS['callerRole'] ?? null) === 'proctor' || (($GLOBALS['callerRole'] ?? null) !== null && ($GLOBALS['callerRole'] ?? null) !== 'admin')) {
+                sendJson(['error' => 'Akses Ditolak: Hanya Super Admin yang dapat mengimpor peserta dari Google Sheet.'], 403);
+            }
+            $instRow = $pdo->query("SELECT * FROM institution WHERE id = 'singleton'")->fetch();
+            $meta = $egFetchSheetMeta($instRow, $body['spreadsheetUrl'] ?? ($body['url'] ?? ''));
+            if (!$meta['ok']) sendJson(['success' => false, 'error' => $meta['error']], 400);
+
+            $reqTab = trim((string)($body['sheetTitle'] ?? ''));
+            $chosenTab = $meta['sheets'][0]['title'] ?? 'Sheet1';
+            foreach ($meta['sheets'] as $sh) {
+                if ($reqTab !== '' && $sh['title'] === $reqTab) {
+                    $chosenTab = $sh['title'];
+                    break;
+                }
+            }
+            $range = rawurlencode("'" . str_replace("'", "''", $chosenTab) . "'!A1:Z2500");
+            $res = $egHttpGetBearer('https://sheets.googleapis.com/v4/spreadsheets/' . rawurlencode($meta['spreadsheetId']) . '/values/' . $range . '?valueRenderOption=FORMATTED_VALUE', $meta['access_token']);
+            if ($res['raw'] === false) sendJson(['success' => false, 'error' => 'Gagal membaca data Google Sheet.'], 502);
+            $data = json_decode($res['raw'], true) ?: [];
+            if ($res['code'] >= 400 || !empty($data['error'])) {
+                sendJson(['success' => false, 'error' => 'Google Sheets API: ' . ($data['error']['message'] ?? ('HTTP ' . $res['code']))], 400);
+            }
+
+            $csvLines = [];
+            foreach (($data['values'] ?? []) as $row) {
+                if (!is_array($row)) continue;
+                $hasContent = false;
+                $escaped = [];
+                foreach ($row as $cell) {
+                    $s = trim((string)$cell);
+                    if ($s !== '') $hasContent = true;
+                    if (strpos($s, ',') !== false || strpos($s, '"') !== false || strpos($s, "\n") !== false) {
+                        $s = '"' . str_replace('"', '""', $s) . '"';
+                    }
+                    $escaped[] = $s;
+                }
+                if ($hasContent) $csvLines[] = implode(',', $escaped);
+            }
+
+            sendJson([
+                'success' => true,
+                'spreadsheetId' => $meta['spreadsheetId'],
+                'spreadsheetTitle' => $meta['title'],
+                'sheetTitle' => $chosenTab,
+                'sheets' => $meta['sheets'],
+                'rowCount' => max(0, count($csvLines) - 1),
+                'csvText' => implode("\n", $csvLines),
+            ]);
+        }
+
         // POST /scores/pull (Tarik data Google Sheets API v4 via Service Account Private)
         if ($endpoint === 'scores/pull' && $method === 'POST') {
             $examSessionId = $body['examSessionId'] ?? '';
@@ -3278,14 +3815,19 @@ try {
                 }
 
                 $rawScore = 0;
+                $detectedMax = $scoreMax;
                 if ($scoreColIdx !== -1 && isset($row[$scoreColIdx])) {
-                    $scoreStr = str_replace(',', '.', (string)$row[$scoreColIdx]);
-                    if (preg_match('/[0-9.]+/', $scoreStr, $pm)) {
+                    $scoreStr = trim(str_replace(',', '.', (string)$row[$scoreColIdx]));
+                    if (preg_match('/([0-9.]+)\s*\/\s*([0-9.]+)/', $scoreStr, $sm)) {
+                        $rawScore = (float)$sm[1];
+                        $sheetMax = (float)$sm[2];
+                        if ($sheetMax > 0) $detectedMax = $sheetMax;
+                    } elseif (preg_match('/[0-9.]+/', $scoreStr, $pm)) {
                         $rawScore = (float)$pm[0];
                     }
                 }
 
-                $finalScore = ($scoreFormula === 'raw') ? $rawScore : (($rawScore / $scoreMax) * $scoreWeight);
+                $finalScore = ($scoreFormula === 'raw') ? $rawScore : (($rawScore / max(1, $detectedMax)) * $scoreWeight);
                 $finalScore = max(0, min(100, round($finalScore, 2)));
 
                 $subTime = ($timestampColIdx !== -1 && isset($row[$timestampColIdx])) ? (string)$row[$timestampColIdx] : date('Y-m-d H:i:s');
@@ -3297,7 +3839,7 @@ try {
                     ':student_id' => $matchedUser ? $matchedUser['id'] : null,
                     ':student_email' => $email,
                     ':score_raw' => $rawScore,
-                    ':score_max' => $scoreMax,
+                    ':score_max' => $detectedMax,
                     ':score_final' => $finalScore,
                     ':submission_time' => $subTime,
                     ':source' => 'gform',
