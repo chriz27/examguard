@@ -3483,6 +3483,66 @@ try {
             ];
         };
 
+        // POST /google-sheets/validate (Validasi Koneksi & Header Kolom Spreadsheet — Ambil Kolom Pertama)
+        if ($endpoint === 'google-sheets/validate' && $method === 'POST') {
+            $instRow = $pdo->query("SELECT * FROM institution WHERE id = 'singleton'")->fetch();
+            $meta = $egFetchSheetMeta($instRow, $body['spreadsheetUrl'] ?? ($body['url'] ?? ''));
+            if (!$meta['ok']) sendJson(['success' => false, 'error' => $meta['error']], 400);
+
+            $preferredTab = $meta['sheets'][0]['title'] ?? 'Sheet1';
+            foreach ($meta['sheets'] as $sh) {
+                if (preg_match('/form\s*responses|jawaban\s*formulir/i', $sh['title'])) {
+                    $preferredTab = $sh['title'];
+                    break;
+                }
+            }
+            $range = rawurlencode("'" . str_replace("'", "''", $preferredTab) . "'!A1:Z2");
+            $res = $egHttpGetBearer('https://sheets.googleapis.com/v4/spreadsheets/' . rawurlencode($meta['spreadsheetId']) . '/values/' . $range . '?valueRenderOption=FORMATTED_VALUE', $meta['access_token']);
+            if ($res['raw'] === false) sendJson(['success' => false, 'error' => 'Gagal membaca baris header Spreadsheet.'], 502);
+            $data = json_decode($res['raw'], true) ?: [];
+            if ($res['code'] >= 400 || !empty($data['error'])) {
+                sendJson(['success' => false, 'error' => 'Google Sheets API: ' . ($data['error']['message'] ?? ('HTTP ' . $res['code']))], 400);
+            }
+            $rawHeaders = array_map(function($h) { return trim((string)$h); }, $data['values'][0] ?? []);
+            $colLetter = function($idx) {
+                $n = (int)$idx;
+                $let = '';
+                while ($n >= 0) {
+                    $let = chr(($n % 26) + 65) . $let;
+                    $n = intdiv($n, 26) - 1;
+                }
+                return $let;
+            };
+            $emailIdx = -1; $tsIdx = -1; $scoreIdx = -1;
+            foreach ($rawHeaders as $idx => $rh) {
+                $lh = strtolower($rh);
+                if ($emailIdx === -1 && (strpos($lh, 'email') !== false || strpos($lh, 'surel') !== false || strpos($lh, 'username') !== false)) $emailIdx = $idx;
+                if ($tsIdx === -1 && (strpos($lh, 'timestamp') !== false || strpos($lh, 'waktu') !== false || strpos($lh, 'tanggal') !== false)) $tsIdx = $idx;
+                if ($scoreIdx === -1 && (strpos($lh, 'score') !== false || strpos($lh, 'skor') !== false || strpos($lh, 'total point') !== false || strpos($lh, 'nilai') !== false || strpos($lh, 'poin') !== false)) $scoreIdx = $idx;
+            }
+            $detected = [
+                'email' => $emailIdx >= 0 ? ['index' => $emailIdx, 'col' => $colLetter($emailIdx), 'header' => $rawHeaders[$emailIdx]] : null,
+                'timestamp' => $tsIdx >= 0 ? ['index' => $tsIdx, 'col' => $colLetter($tsIdx), 'header' => $rawHeaders[$tsIdx]] : null,
+                'score' => $scoreIdx >= 0 ? ['index' => $scoreIdx, 'col' => $colLetter($scoreIdx), 'header' => $rawHeaders[$scoreIdx]] : null,
+            ];
+            $missing = [];
+            if (!$detected['email']) $missing[] = 'Email Address';
+            if (!$detected['timestamp']) $missing[] = 'Timestamp';
+            if (!$detected['score']) $missing[] = 'Score / Skor';
+
+            sendJson([
+                'success' => true,
+                'spreadsheetId' => $meta['spreadsheetId'],
+                'title' => $meta['title'],
+                'sheetTitle' => $preferredTab,
+                'sheetCount' => count($meta['sheets']),
+                'headersCount' => count($rawHeaders),
+                'detectedColumns' => $detected,
+                'missingColumns' => $missing,
+                'isHeaderValid' => ($detected['email'] !== null && $detected['score'] !== null),
+            ]);
+        }
+
         // POST /google-sheets/metadata (Daftar Tab Spreadsheet Private)
         if ($endpoint === 'google-sheets/metadata' && $method === 'POST') {
             $instRow = $pdo->query("SELECT * FROM institution WHERE id = 'singleton'")->fetch();
@@ -3741,7 +3801,7 @@ try {
                 if ($emailColIdx === -1 && (strpos($h, 'email') !== false || strpos($h, 'surel') !== false || strpos($h, 'username') !== false)) {
                     $emailColIdx = $idx;
                 }
-                if ($scoreColIdx === -1 && (strpos($h, 'score') !== false || strpos($h, 'skor') !== false || strpos($h, 'total point') !== false || strpos($h, 'nilai') !== false)) {
+                if ($scoreColIdx === -1 && (strpos($h, 'score') !== false || strpos($h, 'skor') !== false || strpos($h, 'total point') !== false || strpos($h, 'nilai') !== false || strpos($h, 'poin') !== false)) {
                     $scoreColIdx = $idx;
                 }
                 if ($timestampColIdx === -1 && (strpos($h, 'timestamp') !== false || strpos($h, 'waktu') !== false || strpos($h, 'tanggal') !== false)) {
@@ -3793,16 +3853,17 @@ try {
                 $email = strtolower(trim((string)($row[$emailColIdx] ?? '')));
                 if (empty($email)) continue;
 
+                // Prioritas 1: Email SSO Google tertaut; Alternatif: Email data peserta walau SSO belum aktif
                 $matchedUser = null;
                 foreach ($allUsers as $u) {
-                    $isLinked = !empty($u['google_linked']);
-                    if ($isLinked && !empty($u['google_email'])) {
-                        if (strtolower(trim($u['google_email'])) === $email) {
-                            $matchedUser = $u;
-                            break;
-                        }
-                    } elseif (!$hasOAuth && !empty($u['email'])) {
-                        if (strtolower(trim($u['email'])) === $email) {
+                    if (!empty($u['google_email']) && strtolower(trim($u['google_email'])) === $email) {
+                        $matchedUser = $u;
+                        break;
+                    }
+                }
+                if (!$matchedUser) {
+                    foreach ($allUsers as $u) {
+                        if (!empty($u['email']) && strtolower(trim($u['email'])) === $email) {
                             $matchedUser = $u;
                             break;
                         }

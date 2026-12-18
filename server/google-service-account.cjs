@@ -604,6 +604,77 @@ async function fetchStudentsFromGoogleSheet(saConfig, { spreadsheetUrl, sheetTit
   };
 }
 
+function indexToColLetter(idx) {
+  let n = Number(idx);
+  if (Number.isNaN(n) || n < 0) return '';
+  let letter = '';
+  while (n >= 0) {
+    letter = String.fromCharCode((n % 26) + 65) + letter;
+    n = Math.floor(n / 26) - 1;
+  }
+  return letter;
+}
+
+/**
+ * Validasi koneksi Google Spreadsheet & deteksi kolom header (Email, Timestamp, Skor).
+ * Jika ada nama kolom ganda, selalu memilih kolom PERTAMA dari kiri.
+ */
+async function validateGoogleSpreadsheet(saConfig, spreadsheetUrlOrId, options = {}) {
+  const fetchImpl = options.fetchImpl || global.fetch;
+  const meta = await getSpreadsheetMetadata(saConfig, spreadsheetUrlOrId, { fetchImpl });
+  const preferredTab =
+    meta.sheets.find((s) => /form\s*responses|jawaban\s*formulir/i.test(s.title))?.title ||
+    meta.sheets[0]?.title ||
+    'Sheet1';
+
+  const accessToken = await getServiceAccountAccessToken(saConfig, {
+    fetchImpl,
+    scopes: ['https://www.googleapis.com/auth/spreadsheets'],
+  });
+
+  const range = encodeURIComponent(`'${preferredTab.replace(/'/g, "''")}'!A1:Z2`);
+  const url = `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(meta.spreadsheetId)}/values/${range}?valueRenderOption=FORMATTED_VALUE`;
+  const resp = await fetchImpl(url, {
+    method: 'GET',
+    headers: { Authorization: `Bearer ${accessToken}` },
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok || data.error) {
+    throw new Error(`Google Sheets API: ${data?.error?.message || `HTTP ${resp.status}`}`);
+  }
+
+  const rows = Array.isArray(data.values) ? data.values : [];
+  const rawHeaders = Array.isArray(rows[0]) ? rows[0].map((h) => String(h || '').trim()) : [];
+  const lowerHeaders = rawHeaders.map((h) => h.toLowerCase());
+
+  // Selalu ambil indeks PERTAMA yang cocok (findIndex)
+  const emailIdx = lowerHeaders.findIndex((h) => h.includes('email') || h.includes('surel') || h.includes('username'));
+  const timestampIdx = lowerHeaders.findIndex((h) => h.includes('timestamp') || h.includes('waktu') || h.includes('tanggal'));
+  const scoreIdx = lowerHeaders.findIndex((h) => h.includes('score') || h.includes('skor') || h.includes('total point') || h.includes('nilai') || h.includes('poin'));
+
+  const detectedColumns = {
+    email: emailIdx >= 0 ? { index: emailIdx, col: indexToColLetter(emailIdx), header: rawHeaders[emailIdx] } : null,
+    timestamp: timestampIdx >= 0 ? { index: timestampIdx, col: indexToColLetter(timestampIdx), header: rawHeaders[timestampIdx] } : null,
+    score: scoreIdx >= 0 ? { index: scoreIdx, col: indexToColLetter(scoreIdx), header: rawHeaders[scoreIdx] } : null,
+  };
+
+  const missingColumns = [];
+  if (!detectedColumns.email) missingColumns.push('Email Address');
+  if (!detectedColumns.timestamp) missingColumns.push('Timestamp');
+  if (!detectedColumns.score) missingColumns.push('Score / Skor');
+
+  return {
+    spreadsheetId: meta.spreadsheetId,
+    title: meta.title,
+    sheetTitle: preferredTab,
+    sheetCount: meta.sheets.length,
+    headersCount: rawHeaders.length,
+    detectedColumns,
+    missingColumns,
+    isHeaderValid: Boolean(detectedColumns.email && detectedColumns.score),
+  };
+}
+
 module.exports = {
   GOOGLE_OAUTH_TOKEN_URL,
   DEFAULT_GOOGLE_SA_SCOPES,
@@ -620,4 +691,5 @@ module.exports = {
   getSpreadsheetMetadata,
   pushRecapToGoogleSheet,
   fetchStudentsFromGoogleSheet,
+  validateGoogleSpreadsheet,
 };

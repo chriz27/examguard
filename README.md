@@ -1,299 +1,223 @@
-# 🛡️ ExamGuard v1.3.0 - Enterprise Exam Browser & Proctoring System
+# 🛡️ ExamGuard
 
-<div align="center">
+**Pendamping ujian Google Forms untuk sekolah — dari pengaturan sesi hingga pemantauan peserta dan rekap nilai.**
 
-[![Versi](https://img.shields.io/badge/Versi-1.3.0_Production_Ready-emerald?style=for-the-badge&logo=shield)](https://github.com/chriz27/examguard/releases)
-[![Unduh Paket cPanel](https://img.shields.io/badge/📥_Download-cPanel_ZIP_(v1.3.0)-blue?style=for-the-badge&logo=archive)](https://github.com/chriz27/examguard/releases/download/v1.3.0/examguard-v1.3.0-cpanel.zip)
-[![React](https://img.shields.io/badge/React-19.0-61DAFB?style=for-the-badge&logo=react)](https://react.dev)
-[![Vite](https://img.shields.io/badge/Vite-6.0-646CFF?style=for-the-badge&logo=vite)](https://vitejs.dev)
-[![TailwindCSS](https://img.shields.io/badge/Tailwind-v4_HEX_Safe-38B2AC?style=for-the-badge&logo=tailwind-css)](https://tailwindcss.com)
-[![PHP](https://img.shields.io/badge/PHP-8.0+_PDO_SQLite-777BB4?style=for-the-badge&logo=php)](https://php.net)
-[![Database](https://img.shields.io/badge/SQLite-Zero_Config_WAL-003B57?style=for-the-badge&logo=sqlite)](https://sqlite.org)
-[![License](https://img.shields.io/badge/License-MIT-purple?style=for-the-badge)](LICENSE)
+**Versi kode: v1.4.0** · React 19 · Vite 6 · Tailwind CSS 4 · SQLite
 
-**Sistem Pengawasan & Pengamanan Asesmen Digital Modern Terstandar untuk Google Forms.**
+[Mulai di sini](#mulai-di-sini) · [Pasang di cPanel](#pasang-di-cpanel) · [Jalankan lokal](#jalankan-lokal-untuk-pengembang) · [Rilis & unduhan](https://github.com/chriz27/examguard/releases)
 
-*Tanpa perlu unduh instal aplikasi dari Play Store atau App Store — langsung berjalan aman, responsif, dan terkunci di seluruh peramban.*  
-*(✅ Chrome Android, ✅ Chrome / Edge Desktop, ⚠ Safari iOS)*
-
----
-
-### 👨‍💻 Tim Pengembang
-Dikembangkan dengan penuh dedikasi oleh **Fandi dari Jawa tech**  
-Untuk kemajuan ekosistem asesmen digital sekolah, madrasah, dan instansi pendidikan di seluruh Indonesia.
-
-<div align="center" style="margin-top: 10px;">
-
-[![Dukung Developer via Saweria](https://img.shields.io/badge/☕_Dukung_Developer-Saweria-FFA500?style=for-the-badge&logo=kofi&logoColor=white)](https://saweria.co/chriz27)
-
-</div>
-
-</div>
-
----
-
-## 📥 Berkas Unduhan Rilis Siap Pakai (cPanel Package)
-
-Bagi pengguna hosting **cPanel**, gunakan berkas paket kompilasi mandiri di bawah ini yang telah memuat seluruh folder `dist/`, berkas meta `manifest.json`, konfigurasi `.htaccess`, dan skrip backend `api/`:
-
-| Versi Rilis | Berkas Paket ZIP cPanel | Tautan Unduh Langsung | Status |
-| :--- | :--- | :--- | :--- |
-| **v1.3.0 (Terbaru)** | `examguard-v1.3.0-cpanel.zip` | [**Unduh examguard-v1.3.0-cpanel.zip**](https://github.com/chriz27/examguard/releases/download/v1.3.0/examguard-v1.3.0-cpanel.zip) | 🟢 **Sangat Disarankan (Production)** |
-| **v1.2.2** | `examguard-v1.2.2-cpanel.zip` | [**Unduh examguard-v1.2.2-cpanel.zip**](https://github.com/chriz27/examguard/releases/download/v1.2.2/examguard-v1.2.2-cpanel.zip) | ⚪ Arsip Rilis Stabil |
-
-> [!WARNING]
-> **PENTING UNTUK PENGGUNA CPANEL:** Jangan mengunggah berkas ZIP *Source Code* mentah bawaan GitHub Releases (`Source code.zip`) karena berkas tersebut belum dikompilasi oleh Vite/Node.js dan tidak memuat folder aset produksi. **Wajib gunakan berkas rilis kompilasi: `examguard-v1.3.0-cpanel.zip`**.
-
----
-
-## 💡 Apa Itu ExamGuard & Tujuan Aplikasi
-
-**ExamGuard for Google Forms** adalah platform *Exam Browser* berbasis web modern yang dirancang untuk mengamankan jalannya asesmen atau ujian daring dengan Google Formulir. Siswa mengerjakan soal di dalam lingkungan peramban terkunci (*Kiosk Mode*) yang steril dari berbagai potensi kecurangan.
-
-### 🎯 Tujuan & Latar Belakang Aplikasi
-Banyak sekolah dan lembaga pendidikan di Indonesia menyelenggarakan asesmen digital (Ulangan Harian, Asesmen Sumatif/Formatif, Penilaian Akhir Semester, hingga Ujian Sekolah) menggunakan **Google Formulir (Google Forms)** karena kemudahan pembuatan soal dan pengoreksian otomatis. Namun, pelaksanaan ujian melalui Google Form standar memiliki celah kecurangan yang sangat tinggi:
-* Peserta dapat dengan mudah membuka tab baru, mencari kunci jawaban di Google atau ChatGPT.
-* Soal dan jawaban dapat disalin (*copy-paste*) ke grup perpesanan (WhatsApp/Telegram).
-* Terjadi praktik joki ujian di mana akun siswa dikerjakan oleh orang lain dari luar sekolah atau rumah.
-* Aplikasi *Exam Browser* berbasis Play Store/App Store sering membebani siswa (memori HP penuh, kendala tipe Android lawas, perizinan rumit, atau butuh biaya lisensi server tinggi).
-
-### 🚀 Visi & Solusi ExamGuard
-ExamGuard hadir untuk **mendekatkan teknologi asesmen aman kepada seluruh sekolah tanpa biaya lisensi mahal dan tanpa konfigurasi server yang rumit**. ExamGuard membungkus lembar soal Google Form di dalam lingkungan **Kiosk Sandbox Terkunci** berbasis peramban web modern yang menjamin integritas ujian:
-
-1. **Fullscreen Lock:** Penguncian layar penuh seketika saat ujian dimulai; mendeteksi pergantian tab, split screen, dan shortcut terlarang.
-2. **GPS Geofencing Presisi Tinggi:** Validasi radius koordinat berbasis sensor perangkat (hanya bisa login & mengerjakan di area sekolah tertentu).
-3. **One-Device Lock:** Kunci satu akun hanya untuk satu perangkat fisik untuk mencegah perjokian atau login ganda.
-4. **Penjadwalan Soal & Rilis Token:** Buka dan tutup akses ujian secara otomatis sesuai jadwal waktu mulai dan selesai, disertai rilis token masuk dan token selesai yang terstandar.
-5. **Alarm Peringatan Pelanggaran:** Sirine otomatis berbunyi saat terjadi kecurangan ringan, serta layar merah penuh (*Red Screen*) saat akun dikunci.
-6. **Google SSO & One Tap:** Otentikasi praktis akun Google Workspace sekolah yang aktif sejak halaman login hingga verifikasi kelayakan sistem.
-7. **Google reCAPTCHA & Captcha Mandiri:** Perlindungan gerbang login dari serangan bot otomatis dan percobaan tebak password (*brute force*).
-8. **Login Scan Kartu:** Kemudahan login peserta dengan memindai kode QR pada kartu ujian cetak mandiri atau massal.
-9. **Multi-Device:** Berjalan mulus di berbagai perangkat siswa (Android, Laptop/PC Desktop, dan iOS Safari) tanpa perlu instal aplikasi tambahan.
-10. **Pusat Pembaruan Otomatis (OTA Updater):** Pembaruan sistem 1-Klik langsung dari GitHub dengan garansi perlindungan database 100%.
-
-> [!TIP]
-> **Hosting Hemat & Bebas Rumit:** Aplikasi ini dapat dihosting dengan sangat hemat dan mudah di cPanel Shared Hosting biasa tanpa perlu konfigurasi database MySQL terpisah karena ditenagai oleh mesin SQLite bawaan (Zero-Config).
-
----
-
-## 🏛️ Arsitektur Sistem & Filosofi Desain
-
-ExamGuard dirancang dengan prinsip **Client-First Resilient Architecture** yang mengutamakan kelancaran pengerjaan siswa di lapangan meskipun koneksi jaringan sekolah mengalami fluktuasi (*jitter*):
-
-```
-┌─────────────────────────────────────────────────────────────────────────────────┐
-│                           ARSITEKTUR HYBRID EXAMGUARD                           │
-├─────────────────────────────────────────────────────────────────────────────────┤
-│  [SISWA / CLIENT BROWSER]                                                       │
-│  React 19 + PWA Engine (Local State, Offline Safeguard, Hardware Sensors)       │
-│      │                                                                          │
-│      ├──► Fullscreen & Visibility Guard (Deteksi Tab & Layar Penuh)             │
-│      ├──► Physical GPS Geofencing (Haversine Formula Radius Meter)              │
-│      ├──► Device Fingerprint Engine (Penguncian 1 Akun = 1 HP)                  │
-│      └──► Web Audio Alarm Context (Sirine Pelanggaran & Alarm Darurat)          │
-│                                                                                 │
-│  [BACKEND & STORAGE ENGINE]                                                     │
-│  • cPanel Mode: PHP 8.0+ Single Entry API (api/index.php) + SQLite PDO (WAL)    │
-│  • Local/VPS Mode: Node.js 18+ Express API + SQLite3 + WebSocket Push           │
-│  • Database: examguard.db (Zero-Config, Atomic Transactions, Self-Contained)    │
-│                                                                                 │
-│  [PROCTOR & ADMIN DASHBOARD]                                                    │
-│  • Real-time Live Monitoring Hub (Heartbeat, Baterai, Ping Latensi ms)          │
-│  • Remote Proctor Controls (Buka Kunci, Reset Pekerjaan, Reset Perangkat)       │
-│  • Broadcast Engine (Pita Berjalan Marquee Running Text Real-time 3x)           │
-│  • Auto-OTA Updater (Pembaruan 1-Klik GitHub & Unggah ZIP Verifikasi Meta)      │
-└─────────────────────────────────────────────────────────────────────────────────┘
-```
-
-### 1. Zero-Config Database (SQLite PDO & WAL Mode)
-Tidak memerlukan pembuatan database MySQL terpisah, tanpa repot konfigurasi `DB_HOST`, `DB_USER`, atau `DB_PASSWORD`. Berkas database SQLite (`examguard.db`) terisolasi aman dengan proteksi file-level dan transaksi atomik, siap menampung ribuan data siswa dan rekaman log pelanggaran.
-
-### 2. Dual-Engine Backend (cPanel PHP & Node.js WebSocket)
-* **cPanel Shared Hosting:** Berjalan mulus di hosting hemat dengan PHP 8.0+ via `api/index.php` REST endpoint.
-* **VPS / Local Server:** Mendukung engine Node.js + WebSocket untuk sinkronisasi sub-detik yang sangat responsif.
-
-### 3. Anti-Terkunci Permanen & Toleransi Aman
-Sistem proctoring ExamGuard membedakan antara pelanggaran sementara (*warning banner/popup*) dan pelanggaran kumulatif berat (*lockout*). Siswa tidak akan kehilangan data formulir yang telah diisi saat layar terkunci karena Google Form berjalan di dalam iframe terisolasi yang terlindungi.
-
----
-
-## ⚙️ Spesifikasi Teknologi & Status Server
-
-| Komponen / Lapisan | Spesifikasi Teknologi | Keterangan & Peran |
-| :--- | :--- | :--- |
-| **Versi Rilis** | **ExamGuard v1.3.0 Stable** | Rilis produksi mutakhir dengan Mode Offline/Online Ngrok, hardening keamanan, &amp; perbaikan portal proktor |
-| **Frontend Engine** | **React 19 & Vite 6** | Framework Single Page Application (SPA) modern, rendering reaktif, dan HMR ultra-cepat |
-| **Styling Framework** | **Tailwind CSS v4.0 (HEX-Safe)** | Desain modern dengan palet standar sRGB HEX untuk kompatibilitas 100% pada Chrome & OS lawas |
-| **Backend Runtime** | **cPanel Host (PHP 8.0+ PDO) & Node.js 18+** | Endpoint REST `api/index.php` atau runtime Express + WebSocket untuk LAN/VPS |
-| **Database Engine** | **SQLite 3 (WAL Mode & ACID)** | Database berkas mandiri (0ms latensi lokal, zero-setup, atomic commit, dan konkurensi tinggi) |
-| **Peta & Geofencing** | **Leaflet & OpenStreetMap** | Validasi radius jarak koordinat presisi tinggi menggunakan rumus Haversine |
-| **Dukungan Web Server** | **Apache / LiteSpeed / Nginx / Node.js** | Kompatibel dengan berbagai lingkungan server hosting maupun server mandiri |
-| **Protokol Jaringan** | **HTTPS (SSL/TLS Mandatory)** | Mewajibkan enkripsi HTTPS untuk akses sensor GPS, Kamera QR, dan Fullscreen API |
-| **Autentikasi & Bot Guard** | **Google GIS (SSO) & reCAPTCHA v2/v3** | Login resmi Google Workspace, One Tap, reCAPTCHA, disertai **Captcha Mandiri Offline** |
-| **Sensor Perangkat** | **HTML5 Web APIs** | Geolocation API (GPS), Fullscreen API, Page Visibility API, Battery Status, dan Web Audio API |
-| **Sinkronisasi Data** | **Real-time Snapshot &bull; Mode WAL** | Penulisan data simultan dan sinkronisasi berkala tanpa konflik read-write |
-| **Status Lisensi** | **The MIT License (Open Community)** | Bebas digunakan, dimodifikasi, dan didistribusikan untuk institusi pendidikan secara permanen |
-
----
-
-## 🚀 Riwayat Rilis & Pembaruan (Changelog)
-
-### Versi 1.3.0 (Rilis Terbaru - 27 November 2026)
-* 🌐 **Mode Offline & Online (Akses Server & Cloud Tunnel):** Kartu kontrol cerdas di Pengaturan Instansi dengan deteksi otomatis 3 mode lingkungan (cPanel Hosting Publik, Cloud Ngrok HTTPS, dan Wi-Fi Lokal).
-* 🔒 **Integrasi Cloud Tunneling Ngrok:** Kemudahan online-kan server lokal sekolah dengan enkripsi HTTPS gratis agar izin Kamera, Mikrofon, dan GPS HP siswa aktif 100% tanpa kendala sertifikat SSL.
-* 🛡️ **Hardening Keamanan Rahasia (Secrets Masking):** Standar enterprise ISO/IEC 27001 & OWASP ASVS; kredensial rahasia (Google Client Secret, reCAPTCHA Secret Key, dan Ngrok Authtoken) di-masking sehingga tidak pernah bocor ke browser peserta.
-* 👨‍🏫 **Perbaikan Autentikasi Proktor:** Validasi password terenkripsi & sinkronisasi multi-role proktor berjalan stabil.
-* 🔄 **Reset Password Peserta:** Sinkronisasi instan ke database dan cache penyimpanan lokal.
-* 🚪 **Akses Form Admin Tersembunyi:** 7x ketuk logo sekolah untuk membuka formulir login admin; ketukan ke-8 mengunci kembali ke portal siswa.
-* 📁 **Accordion Terpadu Pengaturan Google:** Menyatukan 4 sub-bagian (Google OAuth, reCAPTCHA, Google Drive Coming Soon, dan Sheets Coming Soon).
-* 📊 **Menu Rekap Nilai:** Penyiapan fondasi menu dan antarmuka untuk fitur auto-sync nilai Google Forms yang direncanakan di v2.0.0.
-* 📱 **Modal QR Code Portal Siswa Fleksibel:** Menghasilkan kode QR instan yang membaca tautan publik aktif secara dinamis.
-* 💾 **Hardening Database Concurrency:** Konfigurasi `PRAGMA busy_timeout = 5000`, WAL mode, dan penanganan atomic commit tanpa database locking.
-
-### Versi 1.2.2 (23 November 2026)
-* 🛠️ **Perbaikan Total Update Sesi Ujian Google Form:** Menerapkan sistem **UPSERT** cerdas pada backend SQLite (`POST /exam-sessions` dan `PUT /exam-sessions/{id}`). Pembaruan URL Google Form, Token Mulai, Token Selesai, Waktu Mulai/Selesai, dan Durasi tersimpan secara persisten tanpa terhambat error *unique constraint*.
-* ⚡ **Penguatan Pembaruan 1-Klik Otomatis dari GitHub:** Penanganan otomatis redirect cURL AWS S3 (`objects.githubusercontent.com`) dan verifikasi SSL bundle yang kompatibel dengan server cPanel berstatus `open_basedir`.
-* 🛡️ **Proteksi Database 100% Anti-Tertimpa:** Sistem pembaruan (baik 1-Klik maupun manual ZIP) secara ketat memblokir dan membatalkan otomatis jika terdapat berkas `.db` di dalam paket, menjamin data siswa dan nilai ujian tetap aman.
-* 🔒 **Fitur Form & Modal Lock:** Mencegah background snapshot polling menimpa data yang sedang aktif diketik pada formulir admin (Pengaturan Instansi, Bank Sesi Ujian, Kontrol Pengawas, dan Manajemen Peserta).
-* 📅 **Normalisasi Datetime Form:** Menormalkan format tanggal string ISO ke format standar `<input type="datetime-local">` (`YYYY-MM-DDTHH:mm`) sehingga jam ujian lama tidak hilang saat diedit.
-
-### Versi 1.2.1
-* ⚡ **Pusat Pembaruan Sistem (OTA Update Hub):** Penambahan antarmuka pembaruan sistem mandiri dengan opsi 1-Klik dari GitHub dan formulir unggah paket rilis ZIP offline.
-* 📢 **Fitur Siaran Pengawas (Live Broadcast):** Penambahan pita pengumuman running text real-time 3x putaran.
-* ⏱️ **Badge Status Jadwal Soal:** Penandaan otomatis *Berlangsung*, *Akan Datang*, dan *Berakhir* serta auto-sort soal aktif di kontrol pengawas.
-* 🧹 **Penyegaran Tampilan Login:** Tata letak login peserta yang bersih dengan dukungan Scan QR Kartu Ujian dan Google SSO.
-
----
-
-## 🔄 Panduan Pembaruan Aplikasi di cPanel
-
-### 💡 Metode 1: Pembaruan 1-Klik Otomatis dari GitHub (Direkomendasikan)
-1. Masuk ke **Panel Admin ExamGuard** Anda menggunakan akun Super Admin (`admin`).
-2. Buka menu **"Pusat Pembaruan Sistem"** (atau kartu Tentang Aplikasi).
-3. Klik tombol **"Periksa Pembaruan Sekarang"**.
-4. Jika versi baru terdeteksi, klik tombol hijau **"⚡ Pasang Pembaruan 1-Klik Otomatis"**.
-5. Sistem akan mengunduh paket kompilasi resmi dari GitHub, memverifikasi integritas `manifest.json`, mengekstrak berkas, dan menjalankan migrasi database otomatis.
-6. Klik **"Muat Ulang Halaman"**. Selesai! *(Database `examguard.db` dijamin aman 100%)*.
-
----
-
-### 🛠️ Metode 2: Unggah Berkas ZIP via Panel Admin ExamGuard
-1. Unduh berkas paket rilis kompilasi: [**examguard-v1.3.0-cpanel.zip**](https://github.com/chriz27/examguard/releases/download/v1.3.0/examguard-v1.3.0-cpanel.zip).
-2. Masuk ke **Panel Admin** &rarr; Buka **Pusat Pembaruan Sistem**.
-3. Pada bagian **Offline: Unggah Paket Pembaruan Manual (.ZIP)**, klik **"Pilih Berkas ZIP..."** dan pilih berkas `examguard-v1.3.0-cpanel.zip`.
-4. Klik tombol **"🚀 Verifikasi & Pasang Pembaruan"**.
-5. Tunggu proses verifikasi manifest dan ekstraksi selesai. Klik Muat Ulang Halaman.
-
----
-
-### 📂 Metode 3: Unggah Manual via File Manager cPanel
-Jika server hosting Anda berada di balik firewall tertutup (*intranet/offline*):
-1. Unduh berkas [**examguard-v1.3.0-cpanel.zip**](https://github.com/chriz27/examguard/releases/download/v1.3.0/examguard-v1.3.0-cpanel.zip).
-2. Masuk ke **cPanel** &rarr; Buka **File Manager** &rarr; Masuk ke folder web root subdomain Anda (misal `public_html/ujian`).
-3. *(Langkah Pencegahan)*: Unduh berkas database `examguard.db` (atau `api/examguard.db`) ke laptop Anda sebagai cadangan.
-4. Klik tombol **Upload**, unggah berkas `examguard-v1.3.0-cpanel.zip`.
-5. Klik kanan pada berkas zip &rarr; Pilih **Extract**. Berkas kode frontend (`index.html`, `assets/`, `manifest.json`) dan `api/index.php` akan terperbarui tanpa menimpa database.
-6. Hapus berkas zip dari server dan lakukan hard-refresh di peramban (**Ctrl + F5**).
-
----
-
-## 🌐 Panduan Pasang Baru di cPanel (Zero-Config SQLite)
-
-ExamGuard tidak memerlukan pembuatan database MySQL. Ikuti 3 langkah praktis berikut:
-
-### Langkah 1: Siapkan Subdomain di cPanel
-1. Masuk ke cPanel hosting sekolah Anda &rarr; Buka menu **Domains** atau **Subdomains**.
-2. Buat subdomain baru (contoh: `ujian.sekolah.sch.id`).
-3. Catat folder tujuannya (*Document Root*), biasanya otomatis di `public_html/ujian`.
-
-### Langkah 2: Unggah & Ekstrak Berkas Rilis
-1. Masuk ke **File Manager** cPanel &rarr; Buka folder `public_html/ujian`.
-2. Klik tombol **Upload**, unggah berkas [**examguard-v1.3.0-cpanel.zip**](https://github.com/chriz27/examguard/releases/download/v1.3.0/examguard-v1.3.0-cpanel.zip).
-3. Ekstrak berkas tersebut langsung di dalam folder subdomain.
-
-### Langkah 3: Aktifkan Sertifikat SSL (HTTPS)
-1. Buka menu **SSL/TLS Status** di cPanel.
-2. Centang subdomain ujian Anda, lalu klik **Run AutoSSL**.
-3. Selesai! Buka subdomain Anda di peramban: `https://ujian.sekolah.sch.id`.
+ExamGuard membantu admin menyiapkan ujian dan pengawas memantau aktivitas peserta. Peserta membuka portal melalui peramban, tanpa memasang aplikasi dari Play Store atau App Store. Soal tetap dikerjakan melalui Google Forms, sehingga akses internet ke Google diperlukan.
 
 > [!IMPORTANT]
-> **Wajib Protokol HTTPS:** Sensor GPS dan izin Kiosk Layar Penuh modern memerlukan protokol aman HTTPS. Pastikan SSL AutoSSL cPanel sudah berstatus hijau aktif.
+> ExamGuard **bukan pengunci perangkat setingkat sistem operasi** dan tidak menjamin ujian bebas kecurangan. Deteksi perpindahan tab, layar penuh, lokasi, dan kemampuan lain bergantung pada peramban, perangkat, serta izin pengguna. Tetap lakukan pengawasan dan uji coba sebelum ujian sebenarnya.
 
----
+## Daftar isi
 
-## 🔑 Kredensial Akun Default
+- [Mulai di sini](#mulai-di-sini)
+- [Fungsi utama](#fungsi-utama)
+- [Pasang di cPanel](#pasang-di-cpanel)
+- [Jalankan lokal untuk pengembang](#jalankan-lokal-untuk-pengembang)
+- [Siapkan integrasi Google](#siapkan-integrasi-google)
+- [Perbarui aplikasi dengan aman](#perbarui-aplikasi-dengan-aman)
+- [Tanya jawab & pemecahan masalah](#tanya-jawab--pemecahan-masalah)
+- [Dokumentasi lanjutan](#dokumentasi-lanjutan)
+- [Kredit & lisensi](#kredit--lisensi)
 
-Setelah instalasi selesai, sistem telah terisi akun bawaan:
+## Mulai di sini
 
-| Peran Akun | Username | Password Default | Hak Akses |
-| :--- | :--- | :--- | :--- |
-| **Super Admin** | `admin` | `admin123` | Akses penuh: Pengaturan Instansi, Bank Soal, Akun, Import Siswa, Backup & Restore, OTA Updater |
-| **Proktor Ujian** | `proktor` | `proktor` *(atau `proktor123`)* | Khusus pengawasan: Pantau peserta, rilis token, reset pekerjaan, reset perangkat, dan cetak berita acara |
-| **Contoh Siswa** | `0068291033` | `23101` *(Nomor NIS)* | Portal peserta untuk mengerjakan ujian |
+Pilih jalur sesuai kebutuhan Anda. **Pengguna cPanel tidak perlu memasang Node.js** jika menggunakan paket rilis yang sudah dikompilasi.
+
+| Kebutuhan Anda | Jalur yang dipilih | Yang perlu disiapkan |
+| --- | --- | --- |
+| Memasang aplikasi pada hosting sekolah | [Pasang di cPanel](#pasang-di-cpanel) | Hosting PHP + SQLite, subdomain, HTTPS, paket rilis cPanel |
+| Mencoba aplikasi atau mengembangkan kode | [Jalankan lokal](#jalankan-lokal-untuk-pengembang) | Git, Node.js, npm, koneksi internet |
+| Menghubungkan Form dan Spreadsheet | [Integrasi Google](#siapkan-integrasi-google) | Akses pengaturan admin dan Google Cloud |
+| Memperbarui instalasi yang sudah ada | [Panduan pembaruan](#perbarui-aplikasi-dengan-aman) | Cadangan data dan paket rilis yang sesuai |
+
+**Perangkat peserta:** gunakan Chrome Android atau Chrome/Edge desktop versi terbaru sebagai titik awal pengujian. Untuk Safari iOS, uji alur ujian secara khusus karena perilaku layar penuh, izin sensor, dan audio dapat berbeda.
+
+## Fungsi utama
+
+| Untuk siapa? | Yang dapat dilakukan |
+| --- | --- |
+| **Admin** | Mengelola peserta, sesi ujian, jadwal, token, pengaturan instansi, serta integrasi Google |
+| **Pengawas/proktor** | Memantau status peserta dan pelanggaran, membuka kunci, serta mengirim pengumuman |
+| **Peserta** | Masuk ke portal, mengikuti ujian Google Forms, dan melihat nilai yang sudah diterbitkan |
+
+Fitur pendukung mencakup pemeriksaan lokasi sesuai pengaturan, deteksi keluar layar penuh/perpindahan tab, pembatasan perangkat, login QR, serta rekap nilai dari Google Forms atau Google Sheets.
+
+**Teknologi singkat:** antarmuka menggunakan React, Vite, dan Tailwind CSS. Jalur cPanel memakai API PHP; pengembangan lokal dan server Node.js memakai backend Node.js dengan WebSocket. Data aplikasi disimpan di SQLite, tanpa perlu membuat database MySQL terpisah.
+
+## Pasang di cPanel
+
+### 1. Periksa kebutuhan hosting
+
+Siapkan:
+
+- Subdomain khusus, misalnya `ujian.example.sch.id`, dengan folder web tersendiri.
+- PHP **8.0 atau lebih baru**, sesuai metadata paket, dan ekstensi **PDO SQLite**.
+- Server yang menjalankan aturan `.htaccess`, termasuk penulisan ulang URL (*rewrite*).
+- Sertifikat HTTPS yang valid.
+- Izin tulis untuk lokasi database SQLite. Untuk integrasi Google, server juga membutuhkan OpenSSL dan akses HTTPS keluar ke Google.
+
+Jika ragu, minta penyedia hosting memeriksa persyaratan tersebut. Label “cPanel” saja belum memastikan semua ekstensi dan izin tersedia.
+
+### 2. Unduh paket siap pakai
+
+Buka **[halaman GitHub Releases](https://github.com/chriz27/examguard/releases)**, lalu pilih aset paket cPanel yang tercantum pada rilis tujuan.
+
+> [!WARNING]
+> Jangan gunakan arsip otomatis **Source code (zip)** untuk langsung dipasang di hosting. Gunakan paket cPanel yang sudah berisi hasil build, seperti `index.html`, `assets/`, `api/index.php`, `manifest.json`, dan `.htaccess`.
+
+**Catatan versi:** kode proyek dan manifest saat ini menyatakan **v1.4.0**, tetapi skrip pembuat ZIP lokal masih menamai keluarannya `examguard-v1.3.0-cpanel.zip`. Ketersediaan aset rilis v1.4.0 belum diverifikasi di panduan ini. Cocokkan versi pada catatan rilis dan manifest paket; jangan menentukan versi hanya dari nama ZIP.
+
+### 3. Unggah ke folder subdomain
+
+1. Buat subdomain melalui menu **Domains/Subdomains** di cPanel dan catat **Document Root**-nya, yaitu folder tujuan situs.
+2. Buka folder tersebut di **File Manager**, lalu unggah dan ekstrak paket cPanel.
+3. Pastikan `index.html` berada langsung di folder tujuan, bukan di dalam folder tambahan hasil ekstraksi.
+4. Aktifkan tampilan berkas tersembunyi di File Manager dan pastikan `.htaccess` ikut terunggah.
+5. Hapus ZIP dari folder web setelah selesai.
+
+Panduan ini memakai subdomain khusus. Pemasangan pada subfolder situs yang sudah ada dapat memerlukan penyesuaian routing dan bukan jalur awal yang disarankan.
+
+### 4. Aktifkan HTTPS dan buka aplikasi
+
+1. Buka **SSL/TLS Status** di cPanel, lalu jalankan **AutoSSL** jika tersedia.
+2. Pastikan sertifikat subdomain sudah aktif, kemudian buka `https://ujian.example.sch.id`.
+3. Izinkan akses lokasi atau kamera hanya saat fitur tersebut digunakan.
+
+HTTPS diperlukan untuk akses sensor seperti lokasi dan kamera pada penggunaan melalui domain publik. HTTPS tidak otomatis mengaktifkan izin atau menjamin semua fitur tersedia di setiap perangkat.
+
+### 5. Amankan akses pertama
+
+1. Pada portal login, ketuk/klik logo sekolah **7 kali berurutan dengan cepat** untuk menampilkan formulir admin.
+2. Gunakan akun awal sesuai backend pada instalasi Anda. Inisialisasi PHP dan Node.js saat ini memakai kata sandi admin awal yang berbeda; lihat sumber [inisialisasi PHP](api/index.php) atau [inisialisasi Node.js](server/db.cjs), atau konfirmasikan kepada pengelola instalasi. Data lama tidak otomatis memakai kredensial instalasi baru.
+3. Segera ganti kata sandi akun bawaan melalui pengelolaan akun administrator. Jangan membuka portal kepada peserta sebelum langkah ini selesai.
+4. Atur identitas instansi, lokasi, akun pengawas, dan data peserta.
+5. Buat satu sesi percobaan dan uji bersama pengawas serta beberapa perangkat peserta sebelum ujian sebenarnya.
 
 > [!TIP]
-> Demi keamanan, segera perbarui kata sandi Super Admin melalui menu **Akun Administrator** setelah instalasi pertama kali.
+> Uji alur lengkap: masuk sebagai peserta → buka sesi → isi dan kirim Google Form → selesaikan ujian → periksa status dan nilai di panel admin. Gunakan data uji, bukan data peserta nyata.
 
----
+## Jalankan lokal untuk pengembang
 
-## 🔐 Integrasi Google OAuth 2.0 (SSO) & reCAPTCHA
+### Prasyarat
 
-Pengaturan integrasi Google dapat dikelola langsung melalui menu **Pengaturan Instansi** (Khusus Super Admin):
+- **Git** untuk mengambil kode sumber.
+- **Node.js 22.13+ pada seri 22 LTS** dan npm sebagai dasar lingkungan lokal. Backend menggunakan modul bawaan `node:sqlite`; skrip npm sudah menyertakan flag `--experimental-sqlite`.
+- Koneksi internet untuk memasang dependensi dan mengakses Google Forms.
 
-### 1. 🔑 Google OAuth 2.0 Client ID (Login Akun Google Siswa)
-* Memungkinkan instansi mewajibkan siswa masuk menggunakan akun resmi Google Workspace sekolah (misal `@sekolah.sch.id` atau `@belajar.id`).
-* Dapatkan **Client ID** tipe *Web application* melalui [Google Cloud Console](https://console.cloud.google.com/).
-* Masukkan URL domain Anda (misal `https://ujian.sekolah.sch.id`) pada kolom **Authorized JavaScript origins**.
-* Tempelkan Client ID pada menu Pengaturan Instansi ExamGuard dan aktifkan ceklis izin Google SSO.
+Jangan mengikuti persyaratan Node.js 18 dari dokumentasi lama. Fallback `better-sqlite3` ada di kode, tetapi paket tersebut tidak tercantum sebagai dependensi proyek.
 
-### 2. 🛡️ Google reCAPTCHA & Captcha Mandiri Offline
-* Dukungan **reCAPTCHA v2 (Checkbox)** dan **reCAPTCHA v3 (Background Score)** untuk mencegah serangan bot.
-* **Captcha Mandiri Bawaan:** Jika sekolah tidak ingin menggunakan Google reCAPTCHA atau mengadakan ujian di jaringan intranet/LAN offline, cukup kosongkan kolom Site Key. ExamGuard akan mengaktifkan Captcha 5-karakter lokal secara otomatis tanpa butuh akses internet ke Google.
-
----
-
-## 💻 Panduan Menjalankan di Komputer Lokal (Pengembang)
+### Ambil kode dan jalankan
 
 ```bash
-# 1. Kloning repositori & masuk ke direktori proyek
 git clone https://github.com/chriz27/examguard.git
 cd examguard
-
-# 2. Pasang dependensi Node.js
 npm install
-
-# 3. Jalankan server pengembangan Vite
 npm run dev
-# Buka di peramban: http://localhost:5173
-
-# 4. Jalankan kompilasi siap rilis (Production Build)
-npm run build
-
-# 5. Buat paket ZIP cPanel siap pakai
-powershell -ExecutionPolicy Bypass -File scripts/make_cpanel_zip.ps1
 ```
 
----
+Buka **http://localhost:5173**. Jika port tersebut terpakai, ikuti alamat yang ditampilkan terminal. WebSocket pengembangan memakai port **5174**, jadi pastikan port itu juga tersedia. Untuk menghentikan server, tekan **Ctrl+C** di terminal.
 
-## 🛠️ Tanya Jawab & Pemecahan Masalah (FAQ)
+Pada Windows, jika PowerShell menolak menjalankan `npm.ps1`, gunakan `npm.cmd install` dan `npm.cmd run dev`.
 
-### Q: Mengapa saat mengedit soal GForm perubahan tidak tersimpan?
-> **Solusi:** Di versi v1.3.0 (dan v1.2.2+), masalah ini telah **diperbaiki secara menyeluruh**. Pastikan Anda telah memperbarui sistem ke v1.3.0 yang menggunakan mekanisme UPSERT SQLite pada endpoint `api/index.php`.
+### Build dan server produksi Node.js
 
-### Q: Mengapa siswa mendapat pesan "Geolocation Denied" saat login?
-> **Solusi:** Sensor GPS pada peramban Chrome dan Safari **hanya diizinkan aktif jika website menggunakan protokol aman HTTPS**. Pada v1.3.0, Anda dapat menggunakan fitur **Mode Offline & Online (Ngrok Cloud Tunnel)** untuk mendapatkan koneksi HTTPS instan bagi server lokal/Wi-Fi sekolah.
+Jalankan dari folder proyek:
 
-### Q: Mengapa muncul halaman 404 Not Found saat menekan tombol refresh di browser?
-> **Solusi:** Pastikan berkas **`.htaccess`** yang disertakan pada paket rilis sudah terunggah di folder root subdomain cPanel Anda untuk merutekan Single Page Application ke `index.html`.
+```bash
+npm run build
+npm start
+```
 
-### Q: Apakah data siswa dan nilai ujian akan hilang saat sistem diperbarui ke versi baru?
-> **Solusi:** **Sama sekali tidak hilang.** Database disimpan secara mandiri di berkas `examguard.db`. Sistem pembaruan ExamGuard v1.3.0 dilengkapi proteksi isolasi data sehingga proses pembaruan hanya memperbarui berkas frontend dan script API tanpa pernah menimpa database yang sudah ada.
+- `npm run build` menghasilkan berkas frontend di folder `dist/`.
+- `npm start` menjalankan backend Node.js dan menyajikan hasil build; port default adalah **5173**, dapat diatur melalui variabel lingkungan `PORT`.
+- Saat dipublikasikan, server Node.js tetap membutuhkan konfigurasi HTTPS, misalnya melalui reverse proxy. Server pengembangan bukan pengganti konfigurasi hosting produksi.
 
----
+SQLite Node.js secara default disimpan sebagai `examguard.db` di root proyek. Variabel lingkungan `EXAMGUARD_DB_PATH` dapat menentukan lokasi lain, terutama untuk pengujian terisolasi. Jangan menjalankan `npm run db:reset` pada data operasional: perintah itu menghapus berkas database lokal.
 
-<div align="center">
+**Membuat paket cPanel sendiri:** setelah build, skrip [make_cpanel_zip.ps1](scripts/make_cpanel_zip.ps1) dapat mengemas isi `dist/` melalui PowerShell. Periksa nama keluaran dan versi manifest terlebih dahulu karena penamaan skrip masih memakai v1.3.0. Jangan menyertakan database atau kredensial dalam paket distribusi.
 
-Dibuat dengan ❤️ oleh **Fandi dari Jawa tech**  
-*Mendukung asesmen digital sekolah yang jujur, aman, dan berintegritas tinggi.*
+## Siapkan integrasi Google
 
-</div>
+Integrasi berikut memiliki tujuan berbeda. Anda tidak perlu mengaktifkan semuanya hanya untuk mencoba portal.
+
+| Integrasi | Digunakan untuk |
+| --- | --- |
+| **Google Service Account** | Mengakses Forms/Sheets dari server, memvalidasi Form, mengambil respons/nilai, dan bertukar data dengan Spreadsheet |
+| **Google OAuth Client ID** | Mengaktifkan login menggunakan akun Google (SSO) |
+| **Google reCAPTCHA** | Menambahkan pemeriksaan bot pada login |
+
+### Forms dan Sheets: satu Service Account
+
+1. Di **Google Cloud Console**, siapkan proyek dan aktifkan **Google Forms API** serta **Google Sheets API**.
+2. Buat **Service Account**, lalu unduh kuncinya dalam format JSON.
+3. Di panel admin, buka **Pengaturan Instansi → Pengaturan Google**, lalu unggah JSON pada bagian Service Account untuk Form dan Spreadsheet.
+4. Salin **Email Bot Service Account**, kemudian bagikan Form/Spreadsheet yang diperlukan kepada email tersebut. Sesuaikan izin dengan tindakan: membaca data atau menulis rekap.
+5. Klik **Test Koneksi & Aktifkan**. Setelah berhasil, lanjutkan validasi Form atau pengaturan Spreadsheet yang akan digunakan. Uji token yang berhasil belum memastikan bot dapat mengakses setiap dokumen.
+6. Untuk **Validasi Form**, gunakan **Form ID atau tautan editor**, bukan tautan publik `/forms/d/e/.../viewform`. Tautan pengerjaan peserta berbeda dari ID yang dipakai API.
+
+Form dan Spreadsheet tidak perlu dijadikan publik untuk akses bot. Kebijakan Google Workspace sekolah dapat membatasi pembagian akses; konfirmasikan kepada admin Workspace jika ditolak.
+
+> [!CAUTION]
+> JSON Service Account berisi **private key**. Jangan memasukkannya ke Git, membagikannya kepada peserta, atau menyimpannya di folder web yang dapat diunduh. Lindungi pula database dan cadangannya karena menyimpan kredensial server. Jika kunci terpapar, cabut/ganti melalui Google Cloud.
+
+### Login Google dan reCAPTCHA
+
+- **Login Google:** buat OAuth Client ID bertipe **Web application**, daftarkan origin domain pada **Authorized JavaScript origins**, lalu isi pengaturan SSO di aplikasi. File OAuth Client bukan pengganti JSON Service Account.
+- **reCAPTCHA:** gunakan pasangan Site Key dan Secret Key yang sesuai domain serta mode yang dipilih. Perlakukan Secret Key sebagai rahasia server, bukan contoh yang dibagikan di dokumentasi.
+- Login Google atau reCAPTCHA tidak membuat Google Forms dapat digunakan tanpa internet.
+
+## Perbarui aplikasi dengan aman
+
+1. Jadwalkan pembaruan **di luar waktu ujian**.
+2. Buat cadangan database yang konsisten dan berkas konfigurasi penting; simpan di luar folder web publik. Jika menyalin SQLite secara manual, hentikan proses yang mengaksesnya terlebih dahulu dan perhatikan berkas pendamping `-wal`/`-shm` bila ada.
+3. Buka **Pusat Pembaruan Sistem** di panel admin. Periksa pembaruan daring atau unggah paket cPanel sesuai rilis yang dituju.
+4. Jika harus memakai File Manager, periksa isi ZIP sebelum ekstraksi dan jangan menimpa database atau konfigurasi privat.
+5. Muat ulang aplikasi, periksa versi, lalu uji login, sesi, dan rekap nilai.
+
+Database PHP dapat berada di lokasi berbeda tergantung struktur instalasi. Pastikan lokasi yang benar sebelum mencadangkan atau memperbarui. **Proteksi pembaruan bukan pengganti cadangan**, dan README ini tidak menjamin pembaruan bebas kehilangan data.
+
+## Tanya jawab & pemecahan masalah
+
+### Apakah perlu membuat database MySQL?
+
+Tidak. Backend menggunakan SQLite dan melakukan inisialisasi skemanya. Hosting tetap harus menyediakan PDO SQLite dan izin tulis yang sesuai.
+
+### Mengapa GPS atau kamera tidak dapat digunakan?
+
+Periksa HTTPS, izin situs di peramban, izin lokasi/kamera pada perangkat, dan ketersediaan sensornya. Akses dari ponsel melalui alamat HTTP LAN tidak sama dengan akses `localhost` di komputer pengembang. Uji menggunakan domain HTTPS dan perangkat yang akan dipakai saat ujian.
+
+### Mengapa refresh halaman menghasilkan 404?
+
+Pada cPanel, pastikan `.htaccess` ada di folder web yang benar dan aturan rewrite dijalankan oleh server. Pada server Node.js, gunakan server produksi proyek setelah build, bukan sekadar membuka `dist/index.html` sebagai berkas lokal.
+
+### Mengapa API gagal atau database tidak dapat dibuka?
+
+Untuk cPanel, periksa versi PHP, PDO SQLite, izin direktori database, serta log error hosting. Untuk lokal, periksa versi Node.js dan jalankan melalui skrip npm. Jangan mengatasi masalah izin dengan membuka akses unduh publik ke database.
+
+### Mengapa Form/Spreadsheet ditolak meski test koneksi berhasil?
+
+Pastikan API sudah aktif, dokumen sudah dibagikan ke email bot yang benar, izin sesuai tindakan, dan ID dokumen benar. Untuk Form, jangan menukar ID editor dengan ID tautan publik. Periksa juga kebijakan Google Workspace.
+
+### Apakah ujian dapat berjalan sepenuhnya tanpa internet?
+
+Tidak untuk pengerjaan Google Forms dan sinkronisasi dengan layanan Google. Menjalankan server ExamGuard di jaringan lokal tidak membuat layanan Google tersedia secara offline.
+
+## Dokumentasi lanjutan
+
+- [Catatan dan roadmap integrasi Forms & Sheets](.agent/point-google-api.md) — rincian teknis serta status pengembangan, bukan hasil pengujian terbaru.
+- [Panduan audit dan pengujian](.agent/panduan-audit-dan-uji.md) — gunakan database terisolasi, bukan database operasional.
+- [Panduan penulisan dokumentasi](.agent/dokumentasi.md).
+- [Manifest versi dan catatan perubahan](public/manifest.json) — metadata dalam repositori.
+- [GitHub Releases](https://github.com/chriz27/examguard/releases) — catatan rilis dan aset unduhan yang tersedia.
+
+## Kredit & lisensi
+
+Dikembangkan oleh **Fandi dari Jawa tech** untuk mendukung pengelolaan asesmen digital sekolah.
+
+[Dukung pengembang melalui Saweria](https://saweria.co/chriz27).
+
+README sebelumnya menyebut lisensi MIT, tetapi berkas `LICENSE` proyek belum tersedia di root repositori saat dokumentasi ini diperbarui. Konfirmasikan ketentuan lisensi kepada pengelola sebelum mendistribusikan ulang.

@@ -958,7 +958,14 @@ export const dbService = {
     });
   },
 
-  // ── Google Sheets API v4 (Fase 3 — Private Read & Write) ──────────────────
+  // ── Google Sheets API v4 (Fase 3 — Validate, Private Read & Write) ────────
+  async validateGoogleSpreadsheet(spreadsheetUrl) {
+    return _fetch('/google-sheets/validate', {
+      method: 'POST',
+      body: JSON.stringify({ spreadsheetUrl }),
+    });
+  },
+
   async getGoogleSheetMetadata(spreadsheetUrl) {
     return _fetch('/google-sheets/metadata', {
       method: 'POST',

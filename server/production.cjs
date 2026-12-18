@@ -734,7 +734,18 @@ const server = http.createServer(async (req, res) => {
         }
       }
 
-      // Google Sheets API v4 (Fase 3 — Metadata, Push Rekap, Fetch Peserta)
+      // Google Sheets API v4 (Fase 3 — Validate, Metadata, Push Rekap, Fetch Peserta)
+      if (pathname === '/api/db/google-sheets/validate' && method === 'POST') {
+        const spreadsheetUrl = body?.spreadsheetUrl || body?.url || '';
+        const saSecret = dbApi.getGoogleServiceAccountSecret();
+        try {
+          const info = await googleSA.validateGoogleSpreadsheet(saSecret, spreadsheetUrl);
+          return sendJson(res, 200, { success: true, ...info });
+        } catch (err) {
+          return sendJson(res, 400, { success: false, error: err?.message || 'Gagal memvalidasi koneksi Google Spreadsheet.' });
+        }
+      }
+
       if (pathname === '/api/db/google-sheets/metadata' && method === 'POST') {
         const spreadsheetUrl = body?.spreadsheetUrl || body?.url || '';
         const saSecret = dbApi.getGoogleServiceAccountSecret();
@@ -845,15 +856,15 @@ const server = http.createServer(async (req, res) => {
             }
 
             const headers = rows[0].map(h => String(h || '').trim().toLowerCase());
+            // Selalu gunakan kolom PERTAMA yang cocok bila ada nama kolom duplikat
             const emailColIdx = headers.findIndex(h => h.includes('email') || h.includes('surel') || h.includes('username'));
-            const scoreColIdx = headers.findIndex(h => h.includes('score') || h.includes('skor') || h.includes('total point') || h.includes('nilai'));
+            const scoreColIdx = headers.findIndex(h => h.includes('score') || h.includes('skor') || h.includes('total point') || h.includes('nilai') || h.includes('poin'));
             const timestampColIdx = headers.findIndex(h => h.includes('timestamp') || h.includes('waktu') || h.includes('tanggal'));
 
             if (emailColIdx === -1) {
               return sendJson(res, 400, { error: 'Kolom Email tidak ditemukan pada header sheet. Pastikan form mengumpulkan email.' });
             }
 
-            const hasOAuth = Boolean((inst?.google_client_id || '').trim());
             const allUsers = dbApi.getUsers().filter(u => u.role === 'student');
             const existingScores = dbApi.getScores(examSessionId);
                   let matchedCount = 0;
@@ -864,16 +875,11 @@ const server = http.createServer(async (req, res) => {
                     const email = String(row[emailColIdx] || '').trim().toLowerCase();
                     if (!email) continue;
 
-                    // 1 siswa = 1 email terverifikasi SSO
-                    const matchedUser = allUsers.find(u => {
-                      if (u.google_linked && u.google_email) {
-                        return u.google_email.toLowerCase() === email;
-                      }
-                      if (!hasOAuth && u.email) {
-                        return u.email.toLowerCase() === email;
-                      }
-                      return false;
-                    });
+                    // Prioritas 1: Email SSO Google tertaut; Alternatif: Email data peserta walau SSO belum aktif
+                    const matchedUser =
+                      allUsers.find(u => u.google_email && u.google_email.trim().toLowerCase() === email) ||
+                      allUsers.find(u => u.email && u.email.trim().toLowerCase() === email) ||
+                      null;
 
                     // Immutability: jika siswa sudah memiliki rekaman nilai di sesi ini dengan email berbeda, jangan timpa
                     if (matchedUser) {

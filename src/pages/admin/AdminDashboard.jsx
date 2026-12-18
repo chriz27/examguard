@@ -544,7 +544,11 @@ export default function AdminDashboard({ currentUser, onLogout }) {
   const [examValidQuestionCount, setExamValidQuestionCount] = useState(0);
   const [validatingGformApi, setValidatingGformApi] = useState(false);
   const [gformApiMeta, setGformApiMeta] = useState(null);
+  const [gformApiError, setGformApiError] = useState('');
+  const [gsheetApiMeta, setGsheetApiMeta] = useState(null);
+  const [gsheetApiError, setGsheetApiError] = useState('');
   const gformBaseUrlInputRef = useRef(null);
+  const responBaseUrlInputRef = useRef(null);
   const scoreMaxInputRef = useRef(null);
   const [showScoreConversionInfo, setShowScoreConversionInfo] = useState(false);
   // State Impor Peserta dari Google Sheet Private (Fase 3)
@@ -3352,6 +3356,9 @@ export default function AdminDashboard({ currentUser, onLogout }) {
     setExamRequireGformSubmitVerify(false);
     setExamValidQuestionCount(0);
     setGformApiMeta(null);
+    setGformApiError('');
+    setGsheetApiMeta(null);
+    setGsheetApiError('');
     setExamDuration(90);
     setExamStartTime(def.startTime);
     setExamEndTime(def.endTime);
@@ -3374,6 +3381,9 @@ export default function AdminDashboard({ currentUser, onLogout }) {
     setExamRequireGformSubmitVerify(Boolean(exam.require_gform_submit_verify));
     setExamValidQuestionCount(Number(exam.valid_question_count) || 0);
     setGformApiMeta(null);
+    setGformApiError('');
+    setGsheetApiMeta(null);
+    setGsheetApiError('');
     const dur = parseInt(exam.duration_minutes, 10) || 90;
     setExamDuration(dur);
     const def = getDefaultExamTimes(dur);
@@ -3385,35 +3395,98 @@ export default function AdminDashboard({ currentUser, onLogout }) {
     setShowExamModal(true);
   };
 
-  // Validasi Google Form via Google Forms API v1 (Fase 2)
-  const handleValidateGoogleFormApi = async () => {
-    const target = (examGformApiId || '').trim();
-    if (!target) {
-      showNotification('Masukkan URL Editor Google Form (/forms/d/<ID>/edit) atau Form ID terlebih dahulu.', 'warning');
+  // Validasi 1-Klik Gabungan atau Individual: mode = 'both' | 'form' | 'sheet'
+  const handleValidateGoogleFormApi = async (mode = 'both') => {
+    const checkForm = mode === 'both' || mode === 'form';
+    const checkSheet = mode === 'both' || mode === 'sheet';
+    const targetForm = (examGformApiId || '').trim();
+    const targetSheet = (responBaseUrlInputRef.current?.value || '').trim();
+
+    if (checkForm && !checkSheet && !targetForm) {
+      showNotification('Masukkan Link Editor Google Form / Form ID terlebih dahulu.', 'warning');
       return;
     }
-    setValidatingGformApi(true);
-    setGformApiMeta(null);
+    if (checkSheet && !checkForm && !targetSheet) {
+      showNotification('Masukkan URL Spreadsheet Respon Jawaban terlebih dahulu.', 'warning');
+      return;
+    }
+    if (!targetForm && !targetSheet) {
+      showNotification('Masukkan Link Editor Google Form atau URL Spreadsheet Respon terlebih dahulu.', 'warning');
+      return;
+    }
+
+    setValidatingGformApi(mode);
+    if (checkForm) {
+      setGformApiMeta(null);
+      setGformApiError('');
+    }
+    if (checkSheet) {
+      setGsheetApiMeta(null);
+      setGsheetApiError('');
+    }
     try {
-      const res = await dbService.validateGoogleForm(target);
-      if (res?.success) {
-        setGformApiMeta(res);
-        setExamValidQuestionCount(Number(res.validQuestionCount) || 0);
-        if (res.responderUri && gformBaseUrlInputRef.current && !gformBaseUrlInputRef.current.value.trim()) {
-          gformBaseUrlInputRef.current.value = convertGoogleFormUrl(res.responderUri);
-        }
-        if (Number(res.maxScore) > 0 && scoreMaxInputRef.current) {
-          scoreMaxInputRef.current.value = String(res.maxScore);
-        }
-        showNotification(
-          `✓ Form tervalidasi: "${res.title}" (${res.isQuiz ? 'Mode Quiz Aktif' : 'Non-Quiz'}, Soal Valid: ${res.validQuestionCount ?? 0}${Number(res.maxScore) > 0 ? `, Skor Max: ${res.maxScore}` : ''}).`,
-          'success'
+      const tasks = [];
+      if (checkForm && targetForm) {
+        tasks.push(
+          dbService.validateGoogleForm(targetForm)
+            .then((res) => ({ kind: 'form', res }))
+            .catch((err) => ({ kind: 'form', err: err?.message || 'Gagal memvalidasi Google Form.' }))
         );
-      } else {
-        showNotification(res?.error || 'Gagal memvalidasi Google Form.', 'error');
       }
-    } catch (err) {
-      showNotification(err?.message || 'Gagal memvalidasi Google Form.', 'error');
+      if (checkSheet && targetSheet) {
+        tasks.push(
+          dbService.validateGoogleSpreadsheet(targetSheet)
+            .then((res) => ({ kind: 'sheet', res }))
+            .catch((err) => ({ kind: 'sheet', err: err?.message || 'Gagal memvalidasi Google Spreadsheet.' }))
+        );
+      }
+
+      const results = await Promise.all(tasks);
+      let formOk = false;
+      let sheetOk = false;
+      let anyError = false;
+
+      for (const item of results) {
+        if (item.kind === 'form') {
+          if (item.res?.success) {
+            formOk = true;
+            setGformApiMeta(item.res);
+            setExamValidQuestionCount(Number(item.res.validQuestionCount) || 0);
+            if (item.res.responderUri && gformBaseUrlInputRef.current) {
+              gformBaseUrlInputRef.current.value = convertGoogleFormUrl(item.res.responderUri);
+            }
+            if (Number(item.res.maxScore) > 0 && scoreMaxInputRef.current) {
+              scoreMaxInputRef.current.value = String(item.res.maxScore);
+            }
+          } else {
+            anyError = true;
+            setGformApiError(item.res?.error || item.err || 'Gagal memvalidasi Google Form.');
+          }
+        }
+        if (item.kind === 'sheet') {
+          if (item.res?.success) {
+            setGsheetApiMeta(item.res);
+            if (item.res.isHeaderValid) {
+              sheetOk = true;
+            } else {
+              anyError = true;
+              setGsheetApiError(`Kolom wajib belum ditemukan di tab "${item.res.sheetTitle}": ${(item.res.missingColumns || []).join(', ')}.`);
+            }
+          } else {
+            anyError = true;
+            setGsheetApiError(item.res?.error || item.err || 'Gagal menghubungkan ke Google Spreadsheet.');
+          }
+        }
+      }
+
+      if (!anyError && (formOk || sheetOk)) {
+        const parts = [];
+        if (formOk) parts.push('Google Form');
+        if (sheetOk) parts.push('Google Spreadsheet');
+        showNotification(`✓ Sinkronisasi ${parts.join(' & ')} berhasil tervalidasi!`, 'success');
+      } else if (anyError) {
+        showNotification('Terdapat kendala pada validasi Form/Spreadsheet. Lihat detail peringatan merah di bawah input.', 'error');
+      }
     } finally {
       setValidatingGformApi(false);
     }
@@ -14000,7 +14073,28 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                 </div>
 
                 {/* FITUR 5: PENGATURAN CEKLIST IZIN PERAMBAN & DUKUNGAN PERANGKAT (PRE-FLIGHT CHECKS) */}
-                <div className={`bg-white border rounded-2xl p-6 shadow-2xs transition-all ${Object.values(institution.browser_permissions || {}).some(Boolean)
+                {(() => {
+                  const PREFLIGHT_BOOL_KEYS = [
+                    'location_gps',
+                    'notifications',
+                    'sound_audio',
+                    'google_sso',
+                    'block_clipboard',
+                    'camera_webcam',
+                    'cookies_iframe',
+                    'fullscreen',
+                  ];
+                  const currentPerms = institution.browser_permissions || {};
+                  const activePermCount = PREFLIGHT_BOOL_KEYS.filter((k) => Boolean(currentPerms[k])).length;
+                  const anyPermActive = activePermCount > 0;
+                  const isSimMode = appModeConfig?.app_mode === 'simulation';
+                  const isSsoAllowed = isSimMode || (institution.google_oauth_verified && institution.google_oauth_enabled);
+                  const isSsoActive = isSimMode
+                    ? Boolean(currentPerms.google_sso ?? appModeConfig?.bypass_google_sso)
+                    : Boolean(currentPerms.google_sso && institution.google_oauth_verified);
+
+                  return (
+                <div className={`bg-white border rounded-2xl p-6 shadow-2xs transition-all ${anyPermActive
                     ? 'border-purple-200/90 ring-1 ring-purple-100'
                     : 'border-zinc-200/80'
                   }`}>
@@ -14011,7 +14105,7 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                       title={isPreflightCardOpen ? 'Klik untuk menciutkan ceklis izin' : 'Klik untuk membuka detail ceklis izin'}
                     >
                       <div
-                        className={`w-11 h-11 rounded-2xl flex items-center justify-center transition-all ${Object.values(institution.browser_permissions || {}).some(Boolean)
+                        className={`w-11 h-11 rounded-2xl flex items-center justify-center transition-all ${anyPermActive
                             ? 'bg-purple-50/80 border border-purple-200/90 shadow-2xs ring-4 ring-purple-50/60 text-purple-700'
                             : 'bg-zinc-100 border border-zinc-200 text-zinc-500'
                           }`}
@@ -14033,14 +14127,17 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                       <button
                         type="button"
                         role="switch"
-                        aria-checked={Object.values(institution.browser_permissions || {}).some(Boolean)}
+                        aria-checked={anyPermActive}
                         onClick={(e) => {
                           e.stopPropagation();
-                          const currentPerms = institution.browser_permissions || {};
-                          const anyActive = Object.values(currentPerms).some(Boolean);
-                          const nextVal = !anyActive;
-                          const newPerms = { ...currentPerms };
-                          Object.keys(newPerms).forEach((key) => {
+                          const nextVal = !anyPermActive;
+                          const newPerms = {
+                            ...currentPerms,
+                            max_violations: Number.isFinite(Number(currentPerms.max_violations))
+                              ? Number(currentPerms.max_violations)
+                              : 3,
+                          };
+                          PREFLIGHT_BOOL_KEYS.forEach((key) => {
                             if (key === 'google_sso' && nextVal) {
                               newPerms[key] = Boolean(
                                 (appModeConfig?.app_mode === 'simulation') ||
@@ -14066,18 +14163,18 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                               : 'Seluruh ceklis izin browser dinonaktifkan (OFF).'
                           );
                         }}
-                        className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none ${Object.values(institution.browser_permissions || {}).some(Boolean)
+                        className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none ${anyPermActive
                             ? 'bg-purple-600'
                             : 'bg-zinc-300 hover:bg-zinc-400'
                           }`}
                         title={
-                          Object.values(institution.browser_permissions || {}).some(Boolean)
-                            ? `Pre-Flight Checks: AKTIF (${Object.values(institution.browser_permissions || {}).filter(Boolean).length} izin diwajibkan). Klik untuk nonaktifkan semua izin.`
+                          anyPermActive
+                            ? `Pre-Flight Checks: AKTIF (${activePermCount} dari ${PREFLIGHT_BOOL_KEYS.length} izin diwajibkan). Klik untuk nonaktifkan semua izin.`
                             : 'Pre-Flight Checks: NON-AKTIF (Semua izin dilewati). Klik untuk mengaktifkan seluruh izin.'
                         }
                       >
                         <span
-                          className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow-md transition duration-200 ease-in-out ${Object.values(institution.browser_permissions || {}).some(Boolean)
+                          className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow-md transition duration-200 ease-in-out ${anyPermActive
                               ? 'translate-x-5'
                               : 'translate-x-0'
                             }`}
@@ -14091,7 +14188,7 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                         title={
                           isPreflightCardOpen
                             ? 'Tutup Detail Ceklis Izin'
-                            : `Buka Detail Ceklis Izin (${Object.values(institution.browser_permissions || {}).filter(Boolean).length} izin aktif)`
+                            : `Buka Detail Ceklis Izin (${activePermCount} dari ${PREFLIGHT_BOOL_KEYS.length} izin aktif)`
                         }
                         aria-label={isPreflightCardOpen ? 'Tutup Detail Ceklis Izin' : 'Buka Detail Ceklis Izin'}
                       >
@@ -14103,12 +14200,12 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                   {isPreflightCardOpen && (
                     <div className="pt-2 space-y-4 animate-in fade-in slide-in-from-top-2 duration-200">
                       <p className="text-xs text-zinc-600 leading-relaxed">
-                        Ceklis di bawah ini secara dinamis menentukan pemeriksaan pada halaman <strong>Pre-Flight Peserta</strong>. Izin yang dicentang (ON) akan menjadi syarat wajib sebelum peserta dapat masuk ke beranda atau membuka soal.
+                        Ceklis di bawah ini secara dinamis menentukan pemeriksaan pada halaman <strong>Pre-Flight Peserta</strong> (urutan disamakan persis dengan portal peserta). Izin yang dicentang (ON) menjadi syarat wajib sebelum peserta dapat masuk ke beranda atau membuka soal.
                       </p>
 
-                      {/* List Ceklis Izin */}
+                      {/* List Ceklis Izin (Urutan 1-8 sama persis dengan StudentPortal) */}
                       <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
-                        {/* Item 1: Izinkan Lokasi (GPS) */}
+                        {/* Item 1: Izinkan Lokasi (Login GPS & Radius) */}
                         <div className="p-4 rounded-xl border border-zinc-200/90 bg-zinc-50/50 hover:bg-zinc-50 transition-colors flex items-start justify-between gap-3 shadow-2xs">
                           <div className="flex items-start gap-3 min-w-0">
                             <div className="p-2 rounded-lg bg-blue-100/70 text-blue-700 shrink-0 mt-0.5">
@@ -14117,12 +14214,12 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                             <div className="min-w-0">
                               <div className="flex items-center gap-1.5 flex-wrap">
                                 <span className="text-xs font-semibold text-zinc-900">
-                                  1. Izinkan Lokasi (Login GPS)
+                                  1. Izinkan Lokasi (Login GPS &amp; Radius)
                                 </span>
-                                <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-white text-zinc-600 text-[9px] font-medium border border-zinc-200" title="Didukung di Smartphone via GPS Satelit">
+                                <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-white text-zinc-600 text-[9px] font-medium border border-zinc-200" title="Android & iPhone via GPS (wajib HTTPS)">
                                   <Smartphone className="w-2.5 h-2.5" /> HP
                                 </span>
-                                <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-white text-zinc-600 text-[9px] font-medium border border-zinc-200" title="Didukung di Laptop via GeoIP / WiFi">
+                                <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-white text-zinc-600 text-[9px] font-medium border border-zinc-200" title="Windows/Laptop via Lokasi OS & WiFi (wajib HTTPS)">
                                   <Laptop className="w-2.5 h-2.5" /> Laptop
                                 </span>
                               </div>
@@ -14134,19 +14231,19 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                           <button
                             type="button"
                             role="switch"
-                            aria-checked={Boolean(institution.browser_permissions?.location_gps)}
+                            aria-checked={Boolean(currentPerms.location_gps)}
                             onClick={() => handleToggleBrowserPermission('location_gps', 'Izinkan Lokasi (GPS)')}
-                            className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors duration-200 ease-in-out cursor-pointer shadow-2xs mt-1 ${institution.browser_permissions?.location_gps ? 'bg-emerald-500' : 'bg-zinc-300'
+                            className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors duration-200 ease-in-out cursor-pointer shadow-2xs mt-1 ${currentPerms.location_gps ? 'bg-emerald-500' : 'bg-zinc-300'
                               }`}
                           >
                             <span
-                              className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow-xs transition duration-200 ease-in-out ${institution.browser_permissions?.location_gps ? 'translate-x-4' : 'translate-x-1'
+                              className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow-xs transition duration-200 ease-in-out ${currentPerms.location_gps ? 'translate-x-4' : 'translate-x-1'
                                 }`}
                             />
                           </button>
                         </div>
 
-                        {/* Item 2: Izinkan Notifications */}
+                        {/* Item 2: Izinkan Notifications (Peringatan) */}
                         <div className="p-4 rounded-xl border border-zinc-200/90 bg-zinc-50/50 hover:bg-zinc-50 transition-colors flex items-start justify-between gap-3 shadow-2xs">
                           <div className="flex items-start gap-3 min-w-0">
                             <div className="p-2 rounded-lg bg-purple-100/70 text-purple-700 shrink-0 mt-0.5">
@@ -14157,10 +14254,10 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                                 <span className="text-xs font-semibold text-zinc-900">
                                   2. Izinkan Notifications (Peringatan)
                                 </span>
-                                <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-white text-zinc-600 text-[9px] font-medium border border-zinc-200" title="Didukung di HP Android (Web Notification) & iOS Safari (Notifikasi Layar & Getar)">
+                                <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-white text-zinc-600 text-[9px] font-medium border border-zinc-200" title="Android via Web Notification; iPhone Safari via banner peringatan dalam aplikasi">
                                   <Smartphone className="w-2.5 h-2.5" /> HP
                                 </span>
-                                <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-white text-zinc-600 text-[9px] font-medium border border-zinc-200" title="Didukung di Laptop / PC">
+                                <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-white text-zinc-600 text-[9px] font-medium border border-zinc-200" title="Windows Chrome/Edge/Firefox via Web Notification">
                                   <Laptop className="w-2.5 h-2.5" /> Laptop
                                 </span>
                               </div>
@@ -14172,19 +14269,19 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                           <button
                             type="button"
                             role="switch"
-                            aria-checked={Boolean(institution.browser_permissions?.notifications)}
+                            aria-checked={Boolean(currentPerms.notifications)}
                             onClick={() => handleToggleBrowserPermission('notifications', 'Izinkan Notifications')}
-                            className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors duration-200 ease-in-out cursor-pointer shadow-2xs mt-1 ${institution.browser_permissions?.notifications ? 'bg-emerald-500' : 'bg-zinc-300'
+                            className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors duration-200 ease-in-out cursor-pointer shadow-2xs mt-1 ${currentPerms.notifications ? 'bg-emerald-500' : 'bg-zinc-300'
                               }`}
                           >
                             <span
-                              className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow-xs transition duration-200 ease-in-out ${institution.browser_permissions?.notifications ? 'translate-x-4' : 'translate-x-1'
+                              className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow-xs transition duration-200 ease-in-out ${currentPerms.notifications ? 'translate-x-4' : 'translate-x-1'
                                 }`}
                             />
                           </button>
                         </div>
 
-                        {/* Item 3: Izinkan Sound */}
+                        {/* Item 3: Izinkan Sound (Suara Audio Alarm) */}
                         <div className="p-4 rounded-xl border border-zinc-200/90 bg-zinc-50/50 hover:bg-zinc-50 transition-colors flex items-start justify-between gap-3 shadow-2xs">
                           <div className="flex items-start gap-3 min-w-0">
                             <div className="p-2 rounded-lg bg-amber-100/70 text-amber-700 shrink-0 mt-0.5">
@@ -14193,12 +14290,12 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                             <div className="min-w-0">
                               <div className="flex items-center gap-1.5 flex-wrap">
                                 <span className="text-xs font-semibold text-zinc-900">
-                                  3. Izinkan Sound (Alarm Audio)
+                                  3. Izinkan Sound (Suara Audio Alarm)
                                 </span>
-                                <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-white text-zinc-600 text-[9px] font-medium border border-zinc-200" title="Didukung di HP Android / iOS">
+                                <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-white text-zinc-600 text-[9px] font-medium border border-zinc-200" title="Android & iPhone (memerlukan 1x klik uji suara untuk membuka kunci audio browser)">
                                   <Smartphone className="w-2.5 h-2.5" /> HP
                                 </span>
-                                <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-white text-zinc-600 text-[9px] font-medium border border-zinc-200" title="Didukung di Laptop / PC">
+                                <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-white text-zinc-600 text-[9px] font-medium border border-zinc-200" title="Windows Chrome/Edge/Firefox via Web Audio API">
                                   <Laptop className="w-2.5 h-2.5" /> Laptop
                                 </span>
                               </div>
@@ -14210,135 +14307,125 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                           <button
                             type="button"
                             role="switch"
-                            aria-checked={Boolean(institution.browser_permissions?.sound_audio)}
+                            aria-checked={Boolean(currentPerms.sound_audio)}
                             onClick={() => handleToggleBrowserPermission('sound_audio', 'Izinkan Sound')}
-                            className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors duration-200 ease-in-out cursor-pointer shadow-2xs mt-1 ${institution.browser_permissions?.sound_audio ? 'bg-emerald-500' : 'bg-zinc-300'
+                            className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors duration-200 ease-in-out cursor-pointer shadow-2xs mt-1 ${currentPerms.sound_audio ? 'bg-emerald-500' : 'bg-zinc-300'
                               }`}
                           >
                             <span
-                              className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow-xs transition duration-200 ease-in-out ${institution.browser_permissions?.sound_audio ? 'translate-x-4' : 'translate-x-1'
+                              className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow-xs transition duration-200 ease-in-out ${currentPerms.sound_audio ? 'translate-x-4' : 'translate-x-1'
                                 }`}
                             />
                           </button>
                         </div>
 
-                        {/* Item 4: Izinkan Fullscreen */}
-                        <div className="p-4 rounded-xl border border-zinc-200/90 bg-zinc-50/50 hover:bg-zinc-50 transition-colors flex items-start justify-between gap-3 shadow-2xs">
+                        {/* Item 4: Login Akun Google (SSO Workspace) */}
+                        <div className={`p-4 rounded-xl border transition-colors flex items-start justify-between gap-3 shadow-2xs ${!isSsoAllowed
+                            ? 'border-amber-200/70 bg-amber-50/20'
+                            : 'border-zinc-200/90 bg-zinc-50/50 hover:bg-zinc-50'
+                          }`}>
                           <div className="flex items-start gap-3 min-w-0">
-                            <div className="p-2 rounded-lg bg-emerald-100/70 text-emerald-700 shrink-0 mt-0.5">
-                              <Maximize2 className="w-4 h-4" />
+                            <div className="p-2 rounded-lg bg-blue-100/70 text-blue-700 shrink-0 mt-0.5">
+                              <CheckCircle2 className="w-4 h-4" />
                             </div>
                             <div className="min-w-0">
                               <div className="flex items-center gap-1.5 flex-wrap">
                                 <span className="text-xs font-semibold text-zinc-900">
-                                  4. Izinkan Fullscreen (Layar Penuh)
+                                  4. Login Akun Google (SSO Workspace)
                                 </span>
-                                <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-white text-zinc-600 text-[9px] font-medium border border-zinc-200" title="Didukung di HP Android (Chrome Fullscreen) & iOS Safari (Viewport Lock)">
+                                <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-white text-zinc-600 text-[9px] font-medium border border-zinc-200" title="Didukung di Android & iPhone (wajib HTTPS & origin terdaftar di Google Cloud)">
                                   <Smartphone className="w-2.5 h-2.5" /> HP
                                 </span>
-                                <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-white text-zinc-600 text-[9px] font-medium border border-zinc-200" title="Didukung di Laptop / PC via F11 / Fullscreen API">
+                                <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-white text-zinc-600 text-[9px] font-medium border border-zinc-200" title="Didukung di Laptop / PC (wajib HTTPS)">
                                   <Laptop className="w-2.5 h-2.5" /> Laptop
                                 </span>
+                                {isSimMode ? (
+                                  <span className="text-[9px] px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 font-semibold border border-amber-300 flex items-center gap-1">
+                                    <span className="w-1.5 h-1.5 rounded-full bg-amber-500 animate-pulse"></span>
+                                    <span>Mode Demo: {isSsoActive ? 'Bypass SSO Aktif (Tersinkron)' : 'SSO Nonaktif'}</span>
+                                  </span>
+                                ) : institution.google_oauth_verified && institution.google_oauth_enabled ? (
+                                  <span className="text-[9px] px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 font-medium">
+                                    Terverifikasi: {institution.google_oauth_verified_email}
+                                  </span>
+                                ) : (
+                                  <span className="text-[9px] px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 font-semibold border border-amber-200">
+                                    Terkunci OFF (Wajib Login Akun Google)
+                                  </span>
+                                )}
                               </div>
                               <p className="text-[11px] text-zinc-500 mt-1 leading-relaxed">
-                                Wajib layar penuh saat membuka soal ujian. Menutup layar penuh langsung mengunci ujian (Auto-Lock).
+                                {isSimMode
+                                  ? 'Mode Demo / Simulasi aktif: Izin ceklis SSO tersinkronisasi otomatis dengan Bypass SSO. Peserta dapat masuk dan lolos kelayakan tanpa hambatan verifikasi riil.'
+                                  : institution.google_oauth_verified && institution.google_oauth_enabled
+                                    ? 'Memastikan peserta wajib masuk dengan akun Google resmi sekolah sebelum diizinkan mengakses soal.'
+                                    : 'Fitur SSO terkunci OFF. Admin wajib login akun Google pada kartu Google OAuth di atas terlebih dahulu.'}
                               </p>
                             </div>
                           </div>
                           <button
                             type="button"
                             role="switch"
-                            aria-checked={Boolean(institution.browser_permissions?.fullscreen)}
-                            onClick={() => handleToggleBrowserPermission('fullscreen', 'Izinkan Fullscreen')}
-                            className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors duration-200 ease-in-out cursor-pointer shadow-2xs mt-1 ${institution.browser_permissions?.fullscreen ? 'bg-emerald-500' : 'bg-zinc-300'
+                            aria-checked={isSsoActive}
+                            onClick={() => handleToggleBrowserPermission('google_sso', 'Login Akun Google (Wajib SSO)')}
+                            className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors duration-200 ease-in-out shadow-2xs mt-1 ${!isSsoAllowed
+                                ? 'bg-zinc-200 cursor-not-allowed opacity-60'
+                                : isSsoActive
+                                  ? 'bg-emerald-500 cursor-pointer'
+                                  : 'bg-zinc-300 cursor-pointer'
                               }`}
+                            title={
+                              !isSsoAllowed
+                                ? 'Terkunci: Wajib verifikasi OAuth Google dengan login akun Google terlebih dahulu'
+                                : 'Klik untuk mengaktifkan/menonaktifkan kewajiban SSO Google'
+                            }
                           >
                             <span
-                              className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow-xs transition duration-200 ease-in-out ${institution.browser_permissions?.fullscreen ? 'translate-x-4' : 'translate-x-1'
+                              className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow-xs transition duration-200 ease-in-out ${isSsoActive ? 'translate-x-4' : 'translate-x-1'
                                 }`}
                             />
                           </button>
                         </div>
 
-                        {/* Item 5: Login Akun Google (Wajib SSO) */}
-                        {(() => {
-                          const isSimMode = appModeConfig?.app_mode === 'simulation';
-                          const isSsoAllowed = isSimMode || (institution.google_oauth_verified && institution.google_oauth_enabled);
-                          const isSsoActive = isSimMode
-                            ? Boolean(institution.browser_permissions?.google_sso ?? appModeConfig?.bypass_google_sso)
-                            : Boolean(institution.browser_permissions?.google_sso && institution.google_oauth_verified);
-
-                          return (
-                            <div className={`p-4 rounded-xl border transition-colors flex items-start justify-between gap-3 shadow-2xs ${!isSsoAllowed
-                                ? 'border-amber-200/70 bg-amber-50/20'
-                                : 'border-zinc-200/90 bg-zinc-50/50 hover:bg-zinc-50'
-                              }`}>
-                              <div className="flex items-start gap-3 min-w-0">
-                                <div className="p-2 rounded-lg bg-blue-100/70 text-blue-700 shrink-0 mt-0.5">
-                                  <CheckCircle2 className="w-4 h-4" />
-                                </div>
-                                <div className="min-w-0">
-                                  <div className="flex items-center gap-1.5 flex-wrap">
-                                    <span className="text-xs font-semibold text-zinc-900">
-                                      5. Login Akun Google (Wajib SSO)
-                                    </span>
-                                    <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-white text-zinc-600 text-[9px] font-medium border border-zinc-200" title="Didukung di HP">
-                                      <Smartphone className="w-2.5 h-2.5" /> HP
-                                    </span>
-                                    <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-white text-zinc-600 text-[9px] font-medium border border-zinc-200" title="Didukung di Laptop">
-                                      <Laptop className="w-2.5 h-2.5" /> Laptop
-                                    </span>
-                                    {isSimMode ? (
-                                      <span className="text-[9px] px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 font-semibold border border-amber-300 flex items-center gap-1">
-                                        <span className="w-1.5 h-1.5 rounded-full bg-amber-500 animate-pulse"></span>
-                                        <span>Mode Demo: {isSsoActive ? 'Bypass SSO Aktif (Tersinkron)' : 'SSO Nonaktif'}</span>
-                                      </span>
-                                    ) : institution.google_oauth_verified && institution.google_oauth_enabled ? (
-                                      <span className="text-[9px] px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 font-medium">
-                                        Terverifikasi: {institution.google_oauth_verified_email}
-                                      </span>
-                                    ) : (
-                                      <span className="text-[9px] px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 font-semibold border border-amber-200">
-                                        Terkunci OFF (Wajib Login Akun Google)
-                                      </span>
-                                    )}
-                                  </div>
-                                  <p className="text-[11px] text-zinc-500 mt-1 leading-relaxed">
-                                    {isSimMode
-                                      ? 'Mode Demo / Simulasi aktif: Izin ceklis SSO tersinkronisasi otomatis dengan Bypass SSO. Peserta dapat masuk dan lolos kelayakan tanpa hambatan verifikasi riil.'
-                                      : institution.google_oauth_verified && institution.google_oauth_enabled
-                                        ? 'Memastikan peserta wajib masuk dengan akun Google resmi sekolah sebelum diizinkan mengakses soal.'
-                                        : 'Fitur SSO terkunci OFF. Admin wajib login akun Google pada kartu Google OAuth di atas terlebih dahulu.'}
-                                  </p>
-                                </div>
-                              </div>
-                              <button
-                                type="button"
-                                role="switch"
-                                aria-checked={isSsoActive}
-                                onClick={() => handleToggleBrowserPermission('google_sso', 'Login Akun Google (Wajib SSO)')}
-                                className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors duration-200 ease-in-out shadow-2xs mt-1 ${!isSsoAllowed
-                                    ? 'bg-zinc-200 cursor-not-allowed opacity-60'
-                                    : isSsoActive
-                                      ? 'bg-emerald-500 cursor-pointer'
-                                      : 'bg-zinc-300 cursor-pointer'
-                                  }`}
-                                title={
-                                  !isSsoAllowed
-                                    ? 'Terkunci: Wajib verifikasi OAuth Google dengan login akun Google terlebih dahulu'
-                                    : 'Klik untuk mengaktifkan/menonaktifkan kewajiban SSO Google'
-                                }
-                              >
-                                <span
-                                  className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow-xs transition duration-200 ease-in-out ${isSsoActive ? 'translate-x-4' : 'translate-x-1'
-                                    }`}
-                                />
-                              </button>
+                        {/* Item 5: Block Clipboard (Papan Klip) */}
+                        <div className="p-4 rounded-xl border border-zinc-200/90 bg-zinc-50/50 hover:bg-zinc-50 transition-colors flex items-start justify-between gap-3 shadow-2xs">
+                          <div className="flex items-start gap-3 min-w-0">
+                            <div className="p-2 rounded-lg bg-rose-100/70 text-rose-700 shrink-0 mt-0.5">
+                              <ClipboardCheck className="w-4 h-4" />
                             </div>
-                          );
-                        })()}
+                            <div className="min-w-0">
+                              <div className="flex items-center gap-1.5 flex-wrap">
+                                <span className="text-xs font-semibold text-zinc-900">
+                                  5. Block Clipboard (Papan Klip)
+                                </span>
+                                <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-white text-zinc-600 text-[9px] font-medium border border-zinc-200" title="Memblokir salin/tempel pada halaman ExamGuard di HP Android & iPhone">
+                                  <Smartphone className="w-2.5 h-2.5" /> HP
+                                </span>
+                                <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-white text-zinc-600 text-[9px] font-medium border border-zinc-200" title="Memblokir klik kanan, Ctrl+C/V, dan PrintScreen di Laptop/PC">
+                                  <Laptop className="w-2.5 h-2.5" /> Laptop
+                                </span>
+                              </div>
+                              <p className="text-[11px] text-zinc-500 mt-1 leading-relaxed">
+                                Mengaktifkan proteksi anti salin/tempel (copy/cut/paste) &amp; blokir pintasan papan klip pada layar ujian peserta.
+                              </p>
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            role="switch"
+                            aria-checked={Boolean(currentPerms.block_clipboard)}
+                            onClick={() => handleToggleBrowserPermission('block_clipboard', 'Block Clipboard (Papan Klip)')}
+                            className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors duration-200 ease-in-out cursor-pointer shadow-2xs mt-1 ${currentPerms.block_clipboard ? 'bg-emerald-500' : 'bg-zinc-300'
+                              }`}
+                          >
+                            <span
+                              className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow-xs transition duration-200 ease-in-out ${currentPerms.block_clipboard ? 'translate-x-4' : 'translate-x-1'
+                                }`}
+                            />
+                          </button>
+                        </div>
 
-                        {/* Item 7: Sensor Kamera & Mikrofon */}
+                        {/* Item 6: Sensor Kamera & Mikrofon */}
                         <div className="p-4 rounded-xl border border-zinc-200/90 bg-zinc-50/50 hover:bg-zinc-50 transition-colors flex items-start justify-between gap-3 shadow-2xs">
                           <div className="flex items-start gap-3 min-w-0">
                             <div className="p-2 rounded-lg bg-cyan-100/70 text-cyan-700 shrink-0 mt-0.5">
@@ -14347,12 +14434,12 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                             <div className="min-w-0">
                               <div className="flex items-center gap-1.5 flex-wrap">
                                 <span className="text-xs font-semibold text-zinc-900">
-                                  7. Sensor Kamera & Mikrofon
+                                  6. Sensor Kamera &amp; Mikrofon
                                 </span>
-                                <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-white text-zinc-600 text-[9px] font-medium border border-zinc-200" title="Didukung di HP">
+                                <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-white text-zinc-600 text-[9px] font-medium border border-zinc-200" title="Android & iPhone (wajib HTTPS)">
                                   <Smartphone className="w-2.5 h-2.5" /> HP
                                 </span>
-                                <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-white text-zinc-600 text-[9px] font-medium border border-zinc-200" title="Didukung di Laptop">
+                                <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-white text-zinc-600 text-[9px] font-medium border border-zinc-200" title="Laptop/PC dengan webcam/mic (otomatis fallback jika hanya salah satu tersedia)">
                                   <Laptop className="w-2.5 h-2.5" /> Laptop
                                 </span>
                               </div>
@@ -14364,19 +14451,19 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                           <button
                             type="button"
                             role="switch"
-                            aria-checked={Boolean(institution.browser_permissions?.camera_webcam)}
+                            aria-checked={Boolean(currentPerms.camera_webcam)}
                             onClick={() => handleToggleBrowserPermission('camera_webcam', 'Sensor Kamera & Mikrofon')}
-                            className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors duration-200 ease-in-out cursor-pointer shadow-2xs mt-1 ${institution.browser_permissions?.camera_webcam ? 'bg-emerald-500' : 'bg-zinc-300'
+                            className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors duration-200 ease-in-out cursor-pointer shadow-2xs mt-1 ${currentPerms.camera_webcam ? 'bg-emerald-500' : 'bg-zinc-300'
                               }`}
                           >
                             <span
-                              className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow-xs transition duration-200 ease-in-out ${institution.browser_permissions?.camera_webcam ? 'translate-x-4' : 'translate-x-1'
+                              className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow-xs transition duration-200 ease-in-out ${currentPerms.camera_webcam ? 'translate-x-4' : 'translate-x-1'
                                 }`}
                             />
                           </button>
                         </div>
 
-                        {/* Item 8: Cookies Pihak Ketiga (Iframe GForm) */}
+                        {/* Item 7: Akses Cookies & Iframe GForm */}
                         <div className="p-4 rounded-xl border border-zinc-200/90 bg-zinc-50/50 hover:bg-zinc-50 transition-colors flex items-start justify-between gap-3 shadow-2xs">
                           <div className="flex items-start gap-3 min-w-0">
                             <div className="p-2 rounded-lg bg-orange-100/70 text-orange-700 shrink-0 mt-0.5">
@@ -14385,12 +14472,12 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                             <div className="min-w-0">
                               <div className="flex items-center gap-1.5 flex-wrap">
                                 <span className="text-xs font-semibold text-zinc-900">
-                                  8. Akses Cookies & Iframe GForm
+                                  7. Akses Cookies &amp; Iframe GForm
                                 </span>
-                                <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-white text-zinc-600 text-[9px] font-medium border border-zinc-200" title="Didukung di HP">
+                                <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-white text-zinc-600 text-[9px] font-medium border border-zinc-200" title="Android & iPhone (Safari perlu nonaktifkan Prevent Cross-Site Tracking jika GForm wajib login)">
                                   <Smartphone className="w-2.5 h-2.5" /> HP
                                 </span>
-                                <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-white text-zinc-600 text-[9px] font-medium border border-zinc-200" title="Didukung di Laptop">
+                                <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-white text-zinc-600 text-[9px] font-medium border border-zinc-200" title="Windows Chrome/Edge/Firefox">
                                   <Laptop className="w-2.5 h-2.5" /> Laptop
                                 </span>
                               </div>
@@ -14402,13 +14489,51 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                           <button
                             type="button"
                             role="switch"
-                            aria-checked={Boolean(institution.browser_permissions?.cookies_iframe)}
+                            aria-checked={Boolean(currentPerms.cookies_iframe)}
                             onClick={() => handleToggleBrowserPermission('cookies_iframe', 'Cookies & Iframe GForm')}
-                            className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors duration-200 ease-in-out cursor-pointer shadow-2xs mt-1 ${institution.browser_permissions?.cookies_iframe ? 'bg-emerald-500' : 'bg-zinc-300'
+                            className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors duration-200 ease-in-out cursor-pointer shadow-2xs mt-1 ${currentPerms.cookies_iframe ? 'bg-emerald-500' : 'bg-zinc-300'
                               }`}
                           >
                             <span
-                              className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow-xs transition duration-200 ease-in-out ${institution.browser_permissions?.cookies_iframe ? 'translate-x-4' : 'translate-x-1'
+                              className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow-xs transition duration-200 ease-in-out ${currentPerms.cookies_iframe ? 'translate-x-4' : 'translate-x-1'
+                                }`}
+                            />
+                          </button>
+                        </div>
+
+                        {/* Item 8: Izinkan Fullscreen (Layar Penuh) */}
+                        <div className="p-4 rounded-xl border border-zinc-200/90 bg-zinc-50/50 hover:bg-zinc-50 transition-colors flex items-start justify-between gap-3 shadow-2xs">
+                          <div className="flex items-start gap-3 min-w-0">
+                            <div className="p-2 rounded-lg bg-emerald-100/70 text-emerald-700 shrink-0 mt-0.5">
+                              <Maximize2 className="w-4 h-4" />
+                            </div>
+                            <div className="min-w-0">
+                              <div className="flex items-center gap-1.5 flex-wrap">
+                                <span className="text-xs font-semibold text-zinc-900">
+                                  8. Izinkan Fullscreen (Layar Penuh)
+                                </span>
+                                <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-white text-zinc-600 text-[9px] font-medium border border-zinc-200" title="Android Chrome/Firefox via Fullscreen API; iPhone Safari via Viewport Lock">
+                                  <Smartphone className="w-2.5 h-2.5" /> HP
+                                </span>
+                                <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-white text-zinc-600 text-[9px] font-medium border border-zinc-200" title="Windows Chrome/Edge/Firefox via Fullscreen API">
+                                  <Laptop className="w-2.5 h-2.5" /> Laptop
+                                </span>
+                              </div>
+                              <p className="text-[11px] text-zinc-500 mt-1 leading-relaxed">
+                                Wajib layar penuh saat membuka soal ujian. Menutup layar penuh langsung mencatat pelanggaran / mengunci ujian.
+                              </p>
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            role="switch"
+                            aria-checked={Boolean(currentPerms.fullscreen)}
+                            onClick={() => handleToggleBrowserPermission('fullscreen', 'Izinkan Fullscreen')}
+                            className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors duration-200 ease-in-out cursor-pointer shadow-2xs mt-1 ${currentPerms.fullscreen ? 'bg-emerald-500' : 'bg-zinc-300'
+                              }`}
+                          >
+                            <span
+                              className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow-xs transition duration-200 ease-in-out ${currentPerms.fullscreen ? 'translate-x-4' : 'translate-x-1'
                                 }`}
                             />
                           </button>
@@ -14423,13 +14548,13 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                             <span className="text-xs font-semibold text-zinc-900">
                               Batas Toleransi Pelanggaran (Terkunci Otomatis)
                             </span>
-                            {Number(institution.browser_permissions?.max_violations ?? 3) === 0 ? (
+                            {Number(currentPerms.max_violations ?? 3) === 0 ? (
                               <span className="text-[10px] px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 font-bold border border-emerald-200">
                                 Mode Bebas / Unlimited
                               </span>
                             ) : (
                               <span className="text-[10px] px-2 py-0.5 rounded-full bg-rose-100 text-rose-800 font-bold border border-rose-200">
-                                Kunci Setelah {institution.browser_permissions?.max_violations ?? 3}x
+                                Kunci Setelah {currentPerms.max_violations ?? 3}x
                               </span>
                             )}
                           </div>
@@ -14443,7 +14568,7 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                             type="number"
                             min="0"
                             max="99"
-                            value={institution.browser_permissions?.max_violations ?? 3}
+                            value={currentPerms.max_violations ?? 3}
                             onChange={(e) => {
                               isInstitutionDirtyRef.current = true;
                               const val = Math.max(0, parseInt(e.target.value, 10) || 0);
@@ -14474,6 +14599,8 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                     </div>
                   )}
                 </div>
+                  );
+                })()}
 
                 {/* FITUR 6: PANDUAN PASANG DI SUBDOMAIN WEB SEKOLAH (CPANEL HOSTING) */}
                 <div className="bg-white border border-zinc-200/80 rounded-2xl p-6 shadow-2xs space-y-5">
@@ -16214,172 +16341,268 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                 </div>
               </div>
 
-              {institution.google_sa_verified && institution.google_sa_enabled && institution.google_sa_client_email ? (
-                /* MODE API SERVICE ACCOUNT AKTIF: Kartu Terpadu (Email Bot + Link Editor/Validasi + Link Siswa + Spreadsheet) */
-                <div className="p-3.5 bg-purple-50/40 border border-purple-200/90 rounded-xl space-y-3">
-                  <div className="flex items-center justify-between gap-2 flex-wrap">
-                    <div className="flex items-center gap-1.5">
-                      <GoogleFormsBrandIcon className="w-4 h-4" active={true} />
-                      <span className="text-xs font-bold text-purple-950">Tautan Google Form &amp; Spreadsheet (API)</span>
-                    </div>
-                    <span className="px-2 py-0.5 rounded-full text-[9px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">
-                      Service Account Aktif
-                    </span>
-                  </div>
+              {(() => {
+                const isGoogleSAActive = Boolean(institution.google_sa_verified && institution.google_sa_enabled && institution.google_sa_client_email);
+                const isGformApiValid = Boolean(isGoogleSAActive && gformApiMeta && !gformApiError && gformApiMeta.responderUri);
+                const isGsheetApiValid = Boolean(isGoogleSAActive && gsheetApiMeta && !gsheetApiError);
 
-                  {/* Email Bot Service Account untuk Share Form & Sheet */}
-                  <div className="p-2.5 rounded-lg bg-white border border-purple-200/80 flex items-center justify-between gap-2 flex-wrap">
-                    <div className="min-w-0">
-                      <span className="block text-[10px] font-semibold text-purple-900">
-                        Bagikan (Share) Google Form &amp; Spreadsheet ke Email Bot:
-                      </span>
-                      <code className="block font-mono text-[11px] text-purple-800 font-bold truncate select-all">
-                        {institution.google_sa_client_email}
-                      </code>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        if (typeof navigator !== 'undefined' && navigator.clipboard) {
-                          navigator.clipboard.writeText(institution.google_sa_client_email);
-                          showNotification('Email bot Service Account berhasil disalin!', 'success');
-                        }
-                      }}
-                      className="inline-flex items-center gap-1 px-2.5 py-1 bg-purple-50 hover:bg-purple-100 text-purple-800 border border-purple-200 rounded-lg text-[10.5px] font-semibold cursor-pointer shrink-0"
-                    >
-                      <Copy className="w-3 h-3" />
-                      <span>Salin Email</span>
-                    </button>
-                  </div>
+                return (
+                  <div className="space-y-3">
+                    {isGoogleSAActive && (
+                      /* CARD API SERVICE ACCOUNT: Email Bot + Input Link Editor GForm + Input Link Sheet + Tombol Validasi di Bawah */
+                      <div className="p-3.5 bg-purple-50/40 border border-purple-200/90 rounded-xl space-y-3">
+                        <div className="flex items-center justify-between gap-2 flex-wrap">
+                          <div className="flex items-center gap-1.5">
+                            <GoogleFormsBrandIcon className="w-4 h-4" active={true} />
+                            <GoogleSheetsBrandIcon className="w-4 h-4" active={true} />
+                            <span className="text-xs font-bold text-purple-950">Sinkronisasi Google Form &amp; Spreadsheet (API)</span>
+                          </div>
+                          <span className="px-2 py-0.5 rounded-full text-[9px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">
+                            Service Account Aktif
+                          </span>
+                        </div>
 
-                  {/* 1. Link Editor Google Form + Validasi Form */}
-                  <div>
-                    <label className="block text-[11px] font-semibold text-zinc-700 mb-1">
-                      Link Editor Google Form / Form ID <span className="text-zinc-400 font-normal">(untuk Validasi &amp; Cek Submit API)</span>
-                    </label>
-                    <div className="flex flex-col sm:flex-row gap-2">
-                      <input
-                        type="text"
-                        value={examGformApiId}
-                        onChange={(e) => setExamGformApiId(e.target.value)}
-                        placeholder="https://docs.google.com/forms/d/<FORM_ID>/edit"
-                        className="flex-1 px-3 py-2 bg-white border border-purple-200 rounded-lg font-mono text-[11px] focus:ring-2 focus:ring-purple-600 focus:outline-none"
-                      />
-                      <button
-                        type="button"
-                        onClick={handleValidateGoogleFormApi}
-                        disabled={validatingGformApi || !examGformApiId.trim()}
-                        className="inline-flex items-center justify-center gap-1.5 px-3 py-2 bg-purple-600 hover:bg-purple-700 disabled:opacity-50 text-white rounded-lg text-[11px] font-semibold cursor-pointer shrink-0 transition-colors"
-                      >
-                        <RefreshCw className={`w-3.5 h-3.5 ${validatingGformApi ? 'animate-spin' : ''}`} />
-                        <span>{validatingGformApi ? 'Memeriksa...' : 'Validasi Form'}</span>
-                      </button>
-                    </div>
-                  </div>
+                        {/* Email Bot Service Account untuk Share Form & Sheet */}
+                        <div className="p-2.5 rounded-lg bg-white border border-purple-200/80 flex items-center justify-between gap-2 flex-wrap">
+                          <div className="min-w-0">
+                            <span className="block text-[10px] font-semibold text-purple-900">
+                              Bagikan (Share) Google Form &amp; Spreadsheet ke Email Bot:
+                            </span>
+                            <code className="block font-mono text-[11px] text-purple-800 font-bold truncate select-all">
+                              {institution.google_sa_client_email}
+                            </code>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (typeof navigator !== 'undefined' && navigator.clipboard) {
+                                navigator.clipboard.writeText(institution.google_sa_client_email);
+                                showNotification('Email bot Service Account berhasil disalin!', 'success');
+                              }
+                            }}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 bg-purple-50 hover:bg-purple-100 text-purple-800 border border-purple-200 rounded-lg text-[10.5px] font-semibold cursor-pointer shrink-0"
+                          >
+                            <Copy className="w-3 h-3" />
+                            <span>Salin Email</span>
+                          </button>
+                        </div>
 
-                  {gformApiMeta && (
-                    <div className="p-2.5 rounded-lg bg-emerald-50 border border-emerald-200 text-[11px] text-emerald-900 space-y-1">
-                      <div className="font-semibold flex items-center gap-1.5">
-                        <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
-                        <span>{gformApiMeta.title}</span>
-                      </div>
-                      <div className="flex flex-wrap gap-2 text-[10px] text-emerald-800">
-                        <span>Mode Quiz: <strong>{gformApiMeta.isQuiz ? 'Aktif' : 'Nonaktif'}</strong></span>
-                        <span>•</span>
-                        <span>Soal Valid: <strong>{gformApiMeta.validQuestionCount ?? 0}</strong></span>
-                        {Number(gformApiMeta.maxScore) > 0 && (
-                          <>
-                            <span>•</span>
-                            <span>Skor Max: <strong>{gformApiMeta.maxScore}</strong></span>
-                          </>
-                        )}
-                        {gformApiMeta.responderUri && (
-                          <>
-                            <span>•</span>
+                        {/* 1. Input Link Editor Google Form + Ikon Status & Validasi Ulang */}
+                        <div className="space-y-1.5">
+                          <label className="flex items-center gap-1.5 text-[11px] font-semibold text-zinc-700">
+                            <GoogleFormsBrandIcon className="w-3.5 h-3.5 shrink-0" active={true} />
+                            <span>Link Editor Google Form / Form ID</span>
+                            <span className="text-zinc-400 font-normal">(untuk Validasi &amp; Cek Submit API)</span>
+                          </label>
+                          <div className="flex items-center gap-1.5">
+                            <div className="relative flex-1">
+                              <input
+                                type="text"
+                                value={examGformApiId}
+                                onChange={(e) => {
+                                  setExamGformApiId(e.target.value);
+                                  if (gformApiMeta || gformApiError) {
+                                    setGformApiMeta(null);
+                                    setGformApiError('');
+                                  }
+                                }}
+                                placeholder="https://docs.google.com/forms/d/<FORM_ID>/edit"
+                                className={`w-full pl-3 pr-8 py-2 bg-white border rounded-lg font-mono text-[11px] focus:ring-2 focus:outline-none ${
+                                  gformApiError
+                                    ? 'border-rose-300 focus:ring-rose-500/30'
+                                    : isGformApiValid
+                                      ? 'border-emerald-300 focus:ring-emerald-500/30'
+                                      : 'border-purple-200 focus:ring-purple-600/30'
+                                }`}
+                              />
+                              <span className="absolute right-2.5 top-1/2 -translate-y-1/2 pointer-events-none">
+                                {gformApiError ? (
+                                  <XCircle className="w-4 h-4 text-rose-500" title="Validasi GForm gagal" />
+                                ) : isGformApiValid ? (
+                                  <CheckCircle2 className="w-4 h-4 text-emerald-600" title="GForm tervalidasi" />
+                                ) : null}
+                              </span>
+                            </div>
                             <button
                               type="button"
-                              onClick={() => {
-                                if (gformBaseUrlInputRef.current) {
-                                  gformBaseUrlInputRef.current.value = convertGoogleFormUrl(gformApiMeta.responderUri);
-                                  showNotification('URL Pengisian Google Form diisi otomatis dari Forms API.', 'success');
-                                }
-                              }}
-                              className="underline font-semibold hover:text-emerald-950 cursor-pointer"
+                              onClick={() => handleValidateGoogleFormApi('form')}
+                              disabled={Boolean(validatingGformApi) || !examGformApiId.trim()}
+                              className={`p-2 rounded-lg border transition-colors cursor-pointer disabled:opacity-40 shrink-0 ${
+                                gformApiError
+                                  ? 'bg-rose-50 hover:bg-rose-100 border-rose-200 text-rose-600'
+                                  : isGformApiValid
+                                    ? 'bg-emerald-50 hover:bg-emerald-100 border-emerald-200 text-emerald-700'
+                                    : 'bg-white hover:bg-purple-50 border-purple-200 text-purple-700'
+                              }`}
+                              title="Validasi / cek ulang Google Form"
+                              aria-label="Validasi ulang Google Form"
                             >
-                              Isi Link Siswa Otomatis
+                              <RefreshCw className={`w-3.5 h-3.5 ${validatingGformApi === 'form' || validatingGformApi === 'both' ? 'animate-spin' : ''}`} />
                             </button>
-                          </>
+                          </div>
+
+                          {/* Status Ringkas GForm */}
+                          {gformApiError && (
+                            <p className="text-[10.5px] text-rose-700 bg-rose-50 border border-rose-200 px-2.5 py-1.5 rounded-lg flex items-start gap-1.5">
+                              <XCircle className="w-3.5 h-3.5 text-rose-600 shrink-0 mt-0.5" />
+                              <span><strong>Google Form Error:</strong> {gformApiError}</span>
+                            </p>
+                          )}
+                          {gformApiMeta && !gformApiError && (
+                            <div className="text-[10.5px] text-emerald-900 bg-emerald-50 border border-emerald-200 px-2.5 py-1.5 rounded-lg flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                              <span className="font-semibold flex items-center gap-1">
+                                <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                                {gformApiMeta.title}
+                              </span>
+                              <span>•</span>
+                              <span>Quiz: <strong>{gformApiMeta.isQuiz ? 'Aktif' : 'Nonaktif'}</strong></span>
+                              <span>•</span>
+                              <span>Soal Valid: <strong>{gformApiMeta.validQuestionCount ?? 0}</strong></span>
+                              {Number(gformApiMeta.maxScore) > 0 && (
+                                <>
+                                  <span>•</span>
+                                  <span>Skor Max: <strong>{gformApiMeta.maxScore}</strong></span>
+                                </>
+                              )}
+                            </div>
+                          )}
+                        </div>
+
+                        {/* 2. Input URL Spreadsheet Respon Jawaban + Ikon Status & Validasi Ulang */}
+                        <div className="space-y-1.5">
+                          <label className="flex items-center gap-1.5 text-[11px] font-semibold text-zinc-700">
+                            <GoogleSheetsBrandIcon className="w-3.5 h-3.5 shrink-0" active={true} />
+                            <span>URL Spreadsheet Respon Jawaban</span>
+                            <span className="text-zinc-400 font-normal">(Opsional — Google Sheets)</span>
+                          </label>
+                          <div className="flex items-center gap-1.5">
+                            <div className="relative flex-1">
+                              <input
+                                ref={responBaseUrlInputRef}
+                                type="url"
+                                name="respon_base_url"
+                                defaultValue={editingExam?.respon_base_url || ''}
+                                onChange={() => {
+                                  if (gsheetApiMeta || gsheetApiError) {
+                                    setGsheetApiMeta(null);
+                                    setGsheetApiError('');
+                                  }
+                                }}
+                                placeholder="https://docs.google.com/spreadsheets/d/.../edit"
+                                className={`w-full pl-3 pr-8 py-2 bg-white border rounded-lg font-mono text-[11px] focus:ring-2 focus:outline-none ${
+                                  gsheetApiError
+                                    ? 'border-rose-300 focus:ring-rose-500/30'
+                                    : isGsheetApiValid
+                                      ? 'border-emerald-300 focus:ring-emerald-500/30'
+                                      : 'border-zinc-300 focus:ring-zinc-900/20'
+                                }`}
+                              />
+                              <span className="absolute right-2.5 top-1/2 -translate-y-1/2 pointer-events-none">
+                                {gsheetApiError ? (
+                                  <XCircle className="w-4 h-4 text-rose-500" title="Validasi Spreadsheet gagal" />
+                                ) : isGsheetApiValid ? (
+                                  <CheckCircle2 className="w-4 h-4 text-emerald-600" title="Spreadsheet tervalidasi" />
+                                ) : null}
+                              </span>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => handleValidateGoogleFormApi('sheet')}
+                              disabled={Boolean(validatingGformApi)}
+                              className={`p-2 rounded-lg border transition-colors cursor-pointer disabled:opacity-40 shrink-0 ${
+                                gsheetApiError
+                                  ? 'bg-rose-50 hover:bg-rose-100 border-rose-200 text-rose-600'
+                                  : isGsheetApiValid
+                                    ? 'bg-emerald-50 hover:bg-emerald-100 border-emerald-200 text-emerald-700'
+                                    : 'bg-white hover:bg-emerald-50 border-zinc-300 text-emerald-700'
+                              }`}
+                              title="Validasi / cek ulang koneksi & kolom Spreadsheet"
+                              aria-label="Validasi ulang Google Spreadsheet"
+                            >
+                              <RefreshCw className={`w-3.5 h-3.5 ${validatingGformApi === 'sheet' || validatingGformApi === 'both' ? 'animate-spin' : ''}`} />
+                            </button>
+                          </div>
+
+                          {/* Status Ringkas Spreadsheet */}
+                          {gsheetApiError && (
+                            <p className="text-[10.5px] text-rose-700 bg-rose-50 border border-rose-200 px-2.5 py-1.5 rounded-lg flex items-start gap-1.5">
+                              <XCircle className="w-3.5 h-3.5 text-rose-600 shrink-0 mt-0.5" />
+                              <span><strong>Spreadsheet Error:</strong> {gsheetApiError}</span>
+                            </p>
+                          )}
+                          {gsheetApiMeta && !gsheetApiError && (
+                            <div className="text-[10.5px] text-emerald-900 bg-emerald-50 border border-emerald-200 px-2.5 py-1.5 rounded-lg flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                              <span className="font-semibold flex items-center gap-1">
+                                <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                                {gsheetApiMeta.title} ({gsheetApiMeta.sheetTitle})
+                              </span>
+                              {gsheetApiMeta.detectedColumns && (
+                                <>
+                                  <span>•</span>
+                                  <span>Email: <strong>Kolom {gsheetApiMeta.detectedColumns.email?.col || '-'}</strong></span>
+                                  <span>•</span>
+                                  <span>Timestamp: <strong>Kolom {gsheetApiMeta.detectedColumns.timestamp?.col || '-'}</strong></span>
+                                  <span>•</span>
+                                  <span>Skor: <strong>Kolom {gsheetApiMeta.detectedColumns.score?.col || '-'}</strong></span>
+                                </>
+                              )}
+                            </div>
+                          )}
+                        </div>
+
+                        {/* 3. Tombol Validasi Gabungan (Form & Sheet) di Bawah Input Spreadsheet */}
+                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 pt-1.5 border-t border-purple-100">
+                          <label className="flex items-start gap-2 cursor-pointer select-none flex-1">
+                            <input
+                              type="checkbox"
+                              checked={examRequireGformSubmitVerify}
+                              onChange={(e) => setExamRequireGformSubmitVerify(e.target.checked)}
+                              disabled={!examGformApiId.trim()}
+                              className="mt-0.5 rounded border-purple-300 text-purple-600 focus:ring-purple-500"
+                            />
+                            <span className="text-[11px] text-zinc-700 leading-snug">
+                              <strong>Wajib Verifikasi Submit GForm</strong> sebelum klik <em>Selesai Ujian</em>.
+                            </span>
+                          </label>
+
+                          <button
+                            type="button"
+                            onClick={() => handleValidateGoogleFormApi('both')}
+                            disabled={Boolean(validatingGformApi)}
+                            className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 bg-purple-600 hover:bg-purple-700 disabled:opacity-50 text-white rounded-lg text-[11px] font-semibold cursor-pointer shrink-0 shadow-2xs transition-colors"
+                            title="Validasi sinkronisasi Google Form & Google Spreadsheet sekaligus"
+                          >
+                            <RefreshCw className={`w-3.5 h-3.5 ${validatingGformApi === 'both' ? 'animate-spin' : ''}`} />
+                            <span>{validatingGformApi ? 'Memeriksa...' : 'Validasi Form & Sheet'}</span>
+                          </button>
+                        </div>
+                      </div>
+                    )}
+
+                    {/* INPUT DI LUAR CARD: URL Pengisian Google Form (Peserta) — Otomatis & Terkunci jika GForm Editor Valid; Manual jika Tidak */}
+                    <div>
+                      <div className="flex items-center justify-between gap-2 mb-1 flex-wrap">
+                        <label className="block font-medium text-zinc-700 text-xs">
+                          URL Pengisian Google Form (Peserta) <span className="text-rose-500">*</span>
+                        </label>
+                        {isGformApiValid ? (
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">
+                            <Lock className="w-2.5 h-2.5" />
+                            <span>Terisi Otomatis dari Google Form API</span>
+                          </span>
+                        ) : (
+                          <span className="text-[10px] text-zinc-400">Input manual / otomatis saat Form valid</span>
                         )}
                       </div>
-                    </div>
-                  )}
-
-                  {/* 2. URL Pengisian Google Form (Link Siswa) */}
-                  <div>
-                    <label className="block text-[11px] font-semibold text-zinc-700 mb-1">
-                      URL Pengisian Google Form (Siswa) <span className="text-rose-500">*</span>
-                    </label>
-                    <input
-                      ref={gformBaseUrlInputRef}
-                      type="url"
-                      name="gform_base_url"
-                      required
-                      defaultValue={editingExam?.gform_base_url || ''}
-                      onBlur={(e) => {
-                        const converted = convertGoogleFormUrl(e.target.value);
-                        if (converted !== e.target.value) {
-                          e.target.value = converted;
-                          showNotification('Link Google Form otomatis dikonversi ke format embed standar!', 'info');
-                        }
-                      }}
-                      placeholder="https://docs.google.com/forms/d/e/.../viewform (otomatis terisi saat Validasi Form)"
-                      className="w-full px-3 py-2 bg-white border border-zinc-300 rounded-lg font-mono text-[11px] focus:ring-2 focus:ring-zinc-900 focus:outline-none"
-                    />
-                  </div>
-
-                  {/* 3. URL Spreadsheet Respon Jawaban */}
-                  <div>
-                    <label className="block text-[11px] font-semibold text-zinc-700 mb-1">
-                      URL Spreadsheet Respon Jawaban <span className="text-zinc-400 font-normal">(Opsional — Google Sheets)</span>
-                    </label>
-                    <input
-                      type="url"
-                      name="respon_base_url"
-                      defaultValue={editingExam?.respon_base_url || ''}
-                      placeholder="https://docs.google.com/spreadsheets/d/.../edit"
-                      className="w-full px-3 py-2 bg-white border border-zinc-300 rounded-lg font-mono text-[11px] focus:ring-2 focus:ring-zinc-900 focus:outline-none"
-                    />
-                  </div>
-
-                  {/* 4. Kebijakan Verifikasi Submit Nyata */}
-                  <label className="flex items-start gap-2 cursor-pointer select-none pt-1 border-t border-purple-100">
-                    <input
-                      type="checkbox"
-                      checked={examRequireGformSubmitVerify}
-                      onChange={(e) => setExamRequireGformSubmitVerify(e.target.checked)}
-                      disabled={!examGformApiId.trim()}
-                      className="mt-0.5 rounded border-purple-300 text-purple-600 focus:ring-purple-500"
-                    />
-                    <span className="text-[11px] text-zinc-700 leading-snug">
-                      <strong>Wajib Verifikasi Submit Google Form</strong> — Peserta tidak dapat menekan <em>Selesai Ujian</em> sebelum jawaban terdeteksi terkirim di Google Form.
-                    </span>
-                  </label>
-                </div>
-              ) : (
-                /* MODE API SERVICE ACCOUNT OFF: Hanya Input Link Standar (Tanpa Validasi Form) */
-                <div className="space-y-3">
-                  <div>
-                    <label className="block font-medium text-zinc-700 mb-1">
-                      URL Pengisian Google Form <span className="text-rose-500">*</span>
-                    </label>
-                    <div className="space-y-1">
                       <input
                         ref={gformBaseUrlInputRef}
                         type="url"
                         name="gform_base_url"
                         required
+                        readOnly={isGformApiValid}
                         defaultValue={editingExam?.gform_base_url || ''}
                         onBlur={(e) => {
+                          if (isGformApiValid) return;
                           const converted = convertGoogleFormUrl(e.target.value);
                           if (converted !== e.target.value) {
                             e.target.value = converted;
@@ -16387,28 +16610,33 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                           }
                         }}
                         placeholder="https://docs.google.com/forms/d/e/.../viewform"
-                        className="w-full px-3 py-2 border border-zinc-300 rounded-lg font-mono text-[11px] focus:ring-2 focus:ring-zinc-900 focus:outline-none"
+                        className={`w-full px-3 py-2 border rounded-lg font-mono text-[11px] focus:outline-none ${
+                          isGformApiValid
+                            ? 'bg-zinc-100 border-zinc-200 text-zinc-600 cursor-not-allowed select-all'
+                            : 'bg-white border-zinc-300 text-zinc-900 focus:ring-2 focus:ring-zinc-900'
+                        }`}
                       />
-                      <p className="text-[10px] text-zinc-500">
-                        Tempel link Google Forms di sini (sistem otomatis mengonversi ke format embed standar ujian).
-                      </p>
                     </div>
-                  </div>
 
-                  <div>
-                    <label className="block font-medium text-zinc-700 mb-1">
-                      URL Spreadsheet Respon Jawaban (Google Sheets)
-                    </label>
-                    <input
-                      type="url"
-                      name="respon_base_url"
-                      defaultValue={editingExam?.respon_base_url || ''}
-                      placeholder="https://docs.google.com/spreadsheets/d/.../edit"
-                      className="w-full px-3 py-2 border border-zinc-300 rounded-lg font-mono text-[11px] focus:ring-2 focus:ring-zinc-900 focus:outline-none"
-                    />
+                    {/* Input Spreadsheet Standar jika Mode API Service Account OFF */}
+                    {!isGoogleSAActive && (
+                      <div>
+                        <label className="block font-medium text-zinc-700 text-xs mb-1">
+                          URL Spreadsheet Respon Jawaban (Google Sheets)
+                        </label>
+                        <input
+                          ref={responBaseUrlInputRef}
+                          type="url"
+                          name="respon_base_url"
+                          defaultValue={editingExam?.respon_base_url || ''}
+                          placeholder="https://docs.google.com/spreadsheets/d/.../edit"
+                          className="w-full px-3 py-2 border border-zinc-300 rounded-lg font-mono text-[11px] focus:ring-2 focus:ring-zinc-900 focus:outline-none"
+                        />
+                      </div>
+                    )}
                   </div>
-                </div>
-              )}
+                );
+              })()}
 
               {/* Blok Pengaturan Bobot & Formula Nilai (F4) */}
               <div className="p-3.5 bg-emerald-50/50 border border-emerald-200/80 rounded-xl space-y-2.5">

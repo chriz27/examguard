@@ -379,6 +379,45 @@ async function test(name, fn) {
     assert.ok(fetched.csvText.includes('"Ahmad, S.Pd",001-01,0058291021,7801'));
   });
 
+  await test('validateGoogleSpreadsheet mendeteksi posisi kolom dinamis & memilih kolom PERTAMA saat ada header ganda', async () => {
+    const mockFetch = async (url) => {
+      if (url === googleSA.GOOGLE_OAUTH_TOKEN_URL) {
+        return { ok: true, status: 200, json: async () => ({ access_token: 'ya29.sheets-val', expires_in: 3600 }) };
+      }
+      if (url.includes('fields=properties.title')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            properties: { title: 'Respon IPA' },
+            sheets: [{ properties: { sheetId: 0, title: 'Form Responses 1' } }],
+          }),
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          values: [
+            ['Score', 'Timestamp', 'Email Address', 'Nama', 'Email Address', 'Score'],
+            ['25 / 25', '2026-12-13 10:00:00', 'budi@sekolah.sch.id', 'Budi', 'lain@gmail.com', '0 / 25'],
+          ],
+        }),
+      };
+    };
+
+    const val = await googleSA.validateGoogleSpreadsheet(
+      dbApi.getGoogleServiceAccountSecret(),
+      'https://docs.google.com/spreadsheets/d/1BxiMVs0XRA5nFMdKvBdBZjgmUUqptlbs74OgvE2upms/edit',
+      { fetchImpl: mockFetch }
+    );
+    assert.strictEqual(val.isHeaderValid, true);
+    assert.strictEqual(val.detectedColumns.score.col, 'A', 'Score harus mengambil kolom pertama (A), bukan F');
+    assert.strictEqual(val.detectedColumns.timestamp.col, 'B');
+    assert.strictEqual(val.detectedColumns.email.col, 'C', 'Email harus mengambil kolom pertama (C), bukan E');
+    assert.strictEqual(val.missingColumns.length, 0);
+  });
+
   console.log(`\nRingkasan Google API Suite (Fase 1, 2, & 3): ${passed} lulus, ${failed} gagal.\n`);
   try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
   process.exit(failed > 0 ? 1 : 0);

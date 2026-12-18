@@ -492,6 +492,9 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
           sessionStorage.removeItem(`examguard_preflight_passed_${currentUser?.id}`);
           localStorage.removeItem(`examguard_preflight_passed_${currentUser?.id}`);
           sessionStorage.removeItem(`examguard_gps_bypassed_${currentUser?.id}`);
+          sessionStorage.removeItem(`examguard_audio_tested_${currentUser?.id}`);
+          sessionStorage.removeItem(`examguard_notif_fallback_${currentUser?.id}`);
+          sessionStorage.removeItem(`examguard_media_granted_${currentUser?.id}`);
           setGpsPinBypassed(false);
         } catch { }
         if (onLogout) onLogout();
@@ -563,7 +566,13 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
     };
   });
   const [gpsSimulatedOverride, setGpsSimulatedOverride] = useState(false);
-  const [audioTested, setAudioTested] = useState(false);
+  const [audioTested, setAudioTested] = useState(() => {
+    try {
+      return Boolean(currentUser?.id && sessionStorage.getItem(`examguard_audio_tested_${currentUser.id}`) === 'true');
+    } catch {
+      return false;
+    }
+  });
   const [recheckTrigger, setRecheckTrigger] = useState(0);
 
   // Konfigurasi Mode Aplikasi (Produksi Resmi vs Simulasi/Dev) dengan Zero-Trust Hardening
@@ -581,7 +590,12 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
   const browserPerms = typeof institution?.browser_permissions === 'string'
     ? (() => { try { return JSON.parse(institution.browser_permissions); } catch { return {}; } })()
     : (institution?.browser_permissions || {});
-  const isGoogleSsoRequired = browserPerms?.google_sso === true;
+  const isOAuthReadyForSso = Boolean(
+    institution?.google_oauth_verified &&
+    institution?.google_oauth_enabled &&
+    institution?.google_client_id?.trim()
+  );
+  const isGoogleSsoRequired = browserPerms?.google_sso === true && isOAuthReadyForSso;
   const isGoogleSsoBypassed = isSimMode && Boolean(appModeConfig?.bypass_google_sso);
 
   const isGpsDisabled =
@@ -721,6 +735,19 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
     }
   }, [currentStage, isGoogleSsoRequired, preflightStatus.google_sso.passed, institution?.google_client_id]);
 
+  // Preload Google Identity Services sejak awal agar klik tombol Login Google sinkron (anti popup blocker Safari iOS & Firefox)
+  useEffect(() => {
+    if (!institution?.google_client_id?.trim()) return;
+    if (window.google?.accounts?.oauth2) return;
+    if (document.getElementById('google-jssdk-portal')) return;
+    const s = document.createElement('script');
+    s.id = 'google-jssdk-portal';
+    s.src = 'https://accounts.google.com/gsi/client';
+    s.async = true;
+    s.defer = true;
+    document.head.appendChild(s);
+  }, [institution?.google_client_id]);
+
   const handleDirectGoogleSso = async () => {
     setGoogleLoginError('');
     if (!institution?.google_client_id?.trim()) {
@@ -753,6 +780,17 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
       const tokenClient = window.google.accounts.oauth2.initTokenClient({
         client_id: institution.google_client_id.trim(),
         scope: 'email profile openid',
+        error_callback: (err) => {
+          setIsGoogleLoginSubmitting(false);
+          const errType = err?.type || '';
+          if (errType === 'popup_closed') {
+            setGoogleLoginError('Jendela login Google ditutup sebelum selesai. Silakan klik tombol lagi.');
+          } else if (errType === 'popup_failed_to_open') {
+            setGoogleLoginError('Popup login Google diblokir peramban. Izinkan pop-up untuk situs ini lalu coba lagi.');
+          } else {
+            setGoogleLoginError('Autentikasi Google dibatalkan atau gagal membuka jendela login.');
+          }
+        },
         callback: async (response) => {
           if (response.error) {
             setIsGoogleLoginSubmitting(false);
@@ -936,13 +974,17 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
 
   // (appModeConfig, isProduction, isSimMode, effectiveGpsOverride telah dideklarasikan di level atas komponen)
 
-  // Deteksi Perangkat Seluler (HP / Tablet), Safari iOS & Konteks Jaringan
+  // Deteksi Perangkat Seluler (HP / Tablet / iPadOS 13+), Safari iOS & Konteks Jaringan
+  const isIOS = typeof navigator !== 'undefined' && (
+    /iPhone|iPad|iPod/i.test(navigator.userAgent) ||
+    (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1)
+  );
   const isMobileDevice = typeof navigator !== 'undefined' && (
+    isIOS ||
     /Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini/i.test(navigator.userAgent) ||
     (typeof window !== 'undefined' && window.matchMedia && window.matchMedia('(max-width: 768px)').matches)
   );
-  const isIOS = typeof navigator !== 'undefined' && /iPhone|iPad|iPod/i.test(navigator.userAgent);
-  const isSafari = typeof navigator !== 'undefined' && /^((?!chrome|android).)*safari/i.test(navigator.userAgent);
+  const isSafari = typeof navigator !== 'undefined' && /^((?!chrome|android|crios|fxios|edgios|opios).)*safari/i.test(navigator.userAgent);
   const hasNativeFullscreen = typeof document !== 'undefined' && Boolean(
     document.documentElement.requestFullscreen ||
     document.documentElement.webkitRequestFullscreen ||
@@ -967,6 +1009,13 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
   const [selectedExam, setSelectedExam] = useState(null);
   const [showWarningModal, setShowWarningModal] = useState(false);
   const [agreedToRules, setAgreedToRules] = useState(false);
+  const [confirmedEmailMatch, setConfirmedEmailMatch] = useState(false);
+  const registeredStudentEmail = String(currentUser?.google_email || currentUser?.email || '').trim();
+  useEffect(() => {
+    if (showWarningModal) {
+      setConfirmedEmailMatch(false);
+    }
+  }, [showWarningModal]);
 
   // Exam Active State
   const [activeExam, setActiveExam] = useState(null);
@@ -1386,10 +1435,17 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
         media: {
           checking: false,
           passed: false,
-          message: 'Peramban atau koneksi jaringan tidak mendukung API Kamera/Mikrofon',
+          message: isInsecureContext
+            ? 'Kamera/Mikrofon diblokir browser karena halaman dibuka melalui HTTP. Gunakan alamat HTTPS.'
+            : 'Peramban atau perangkat tidak mendukung API Kamera/Mikrofon',
         },
       }));
     } else {
+      const hasSessionMediaGranted = Boolean(
+        typeof window !== 'undefined' &&
+        currentUser?.id &&
+        sessionStorage.getItem(`examguard_media_granted_${currentUser.id}`) === 'true'
+      );
       // Periksa status izin kamera jika permissions query didukung
       if (navigator.permissions && navigator.permissions.query) {
         navigator.permissions
@@ -1405,12 +1461,22 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
                 },
               }));
             } else if (perm.state === 'denied') {
+              try { if (currentUser?.id) sessionStorage.removeItem(`examguard_media_granted_${currentUser.id}`); } catch { }
               setPreflightStatus((prev) => ({
                 ...prev,
                 media: {
                   checking: false,
                   passed: false,
-                  message: 'Izin Kamera diblokir oleh peramban. Klik ikon gembok di URL bar.',
+                  message: 'Izin Kamera diblokir oleh peramban. Klik ikon gembok di URL bar untuk mengizinkan.',
+                },
+              }));
+            } else if (hasSessionMediaGranted) {
+              setPreflightStatus((prev) => ({
+                ...prev,
+                media: {
+                  checking: false,
+                  passed: true,
+                  message: 'Sensor Kamera & Mikrofon terverifikasi pada sesi ini',
                 },
               }));
             } else {
@@ -1419,22 +1485,42 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
                 media: {
                   checking: false,
                   passed: false,
-                  message: 'Izin Kamera belum diberikan. Klik tombol "Izinkan Kamera & Mic" di bawah.',
+                  message: 'Izin Kamera belum diberikan. Klik tombol "Izinkan Sensor Kamera & Mic" di bawah.',
                 },
               }));
             }
           })
           .catch(() => {
-            // Jika query tidak didukung untuk camera di browser ini, minta interaksi pengguna
-            setPreflightStatus((prev) => ({
-              ...prev,
-              media: {
-                checking: false,
-                passed: false,
-                message: 'Izin Kamera & Mikrofon belum diverifikasi. Klik tombol di bawah.',
-              },
-            }));
+            // Firefox & Safari iOS tidak mendukung permissions.query({ name: 'camera' })
+            if (hasSessionMediaGranted) {
+              setPreflightStatus((prev) => ({
+                ...prev,
+                media: {
+                  checking: false,
+                  passed: true,
+                  message: 'Sensor Kamera & Mikrofon terverifikasi pada sesi ini',
+                },
+              }));
+            } else {
+              setPreflightStatus((prev) => ({
+                ...prev,
+                media: {
+                  checking: false,
+                  passed: false,
+                  message: 'Izin Kamera & Mikrofon belum diverifikasi. Klik tombol di bawah.',
+                },
+              }));
+            }
           });
+      } else if (hasSessionMediaGranted) {
+        setPreflightStatus((prev) => ({
+          ...prev,
+          media: {
+            checking: false,
+            passed: true,
+            message: 'Sensor Kamera & Mikrofon terverifikasi pada sesi ini',
+          },
+        }));
       } else {
         setPreflightStatus((prev) => ({
           ...prev,
@@ -1447,7 +1533,12 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
       }
     }
 
-    // 4. Check Notifications (Riil: Berdasarkan Notification.permission)
+    // 4. Check Notifications (Riil: Berdasarkan Notification.permission + Fallback Persisten)
+    const hasSessionNotifFallback = Boolean(
+      typeof window !== 'undefined' &&
+      currentUser?.id &&
+      sessionStorage.getItem(`examguard_notif_fallback_${currentUser.id}`) === 'true'
+    );
     if (perms.notifications === false || (isSimMode && appMode.bypass_notifications)) {
       setPreflightStatus((prev) => ({
         ...prev,
@@ -1469,13 +1560,22 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
             message: 'Izin Notifikasi peramban aktif (Granted)',
           },
         }));
+      } else if (hasSessionNotifFallback) {
+        setPreflightStatus((prev) => ({
+          ...prev,
+          notifications: {
+            checking: false,
+            passed: true,
+            message: 'Notifikasi Layar Penuh (Pop-up Alert & Suara Alarm) aktif pada sesi ini',
+          },
+        }));
       } else if (Notification.permission === 'denied') {
         setPreflightStatus((prev) => ({
           ...prev,
           notifications: {
             checking: false,
             passed: false,
-            message: 'Izin Notifikasi diblokir oleh peramban. Klik ikon gembok di URL bar untuk mengizinkan.',
+            message: 'Izin Notifikasi diblokir peramban. Klik tombol di bawah untuk mengaktifkan Notifikasi Layar & Alarm, atau ubah izin di ikon gembok URL.',
           },
         }));
       } else {
@@ -1490,7 +1590,6 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
       }
     } else {
       // Browser tidak mendukung Web Notification API (misal Safari iOS non-PWA, atau HTTP LAN)
-      // Gunakan fallback otomatis ke Notifikasi Suara & Getaran HP (In-App Haptic)
       const hasVibration = typeof navigator !== 'undefined' && Boolean(navigator.vibrate);
       setPreflightStatus((prev) => ({
         ...prev,
@@ -1499,7 +1598,7 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
           passed: true,
           message: hasVibration
             ? 'Notifikasi Suara & Getaran HP (In-App Haptic) Aktif'
-            : 'Peringatan Audio & Visual Layar HP Aktif (Fallback Seluler)',
+            : 'Peringatan Audio & Visual Layar HP Aktif (Mode iOS/Seluler)',
         },
       }));
     }
@@ -1636,60 +1735,88 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
         gps: { ...prev.gps, checking: true, message: 'Memeriksa sinyal GPS riil...' },
       }));
 
+      const processGpsPos = (pos, isRetrySample = false) => {
+        const studentLat = pos.coords.latitude;
+        const studentLng = pos.coords.longitude;
+        const accuracy = Math.round(pos.coords.accuracy || 0);
+        setStudentCoords({ lat: studentLat, lng: studentLng, accuracy });
+        const targetLat = institution?.center_lat || -6.2088;
+        const targetLng = institution?.center_lng || 106.8456;
+
+        const nextGps = evaluateGpsSample(
+          gpsStabilityRef.current,
+          { lat: studentLat, lng: studentLng, accuracy, timestamp: Date.now() },
+          { lat: targetLat, lng: targetLng }
+        );
+        gpsStabilityRef.current = nextGps;
+
+        const isDefaultJakarta = Math.abs(targetLat - (-6.2088)) < 0.001 && Math.abs(targetLng - 106.8456) < 0.001;
+        let msg = nextGps.message;
+        if (!nextGps.passed && isDefaultJakarta && (nextGps.distance || 0) > 5000) {
+          msg += ' (Catatan: Titik sekolah di admin masih default Monas Jakarta)';
+        }
+
+        setPreflightStatus((prev) => ({
+          ...prev,
+          gps: {
+            checking: false,
+            passed: nextGps.passed,
+            status: nextGps.status,
+            distance: nextGps.distance,
+            accuracy: nextGps.accuracy,
+            message: msg,
+          },
+        }));
+
+        // Jika hasil pertama masih inconclusive (butuh sampel konfirmasi ke-2), ambil 1 sampel otomatis setelah 1.5 detik
+        if (!isRetrySample && !nextGps.passed && nextGps.status === 'inconclusive' && navigator.geolocation) {
+          setTimeout(() => {
+            navigator.geolocation.getCurrentPosition(
+              (pos2) => processGpsPos(pos2, true),
+              () => { },
+              { enableHighAccuracy: false, timeout: 10000, maximumAge: 15000 }
+            );
+          }, 1500);
+        }
+      };
+
+      const processGpsErr = (err) => {
+        const nextGps = evaluateGpsError(gpsStabilityRef.current, err.code, err.message, Date.now());
+        gpsStabilityRef.current = nextGps;
+        let msg = nextGps.message;
+        if (err.code === 1 && isInsecureContext) {
+          msg = 'Akses GPS diblokir peramban karena halaman dibuka via HTTP. Gunakan alamat HTTPS (Cloudflare / Domain Sekolah).';
+        } else if (err.code === 1 && isIOS) {
+          msg = 'Izin lokasi iPhone ditolak. Buka Pengaturan > Privasi & Keamanan > Layanan Lokasi > Safari/Browser lalu izinkan.';
+        }
+        setPreflightStatus((prev) => ({
+          ...prev,
+          gps: {
+            checking: false,
+            passed: nextGps.passed,
+            status: nextGps.status,
+            distance: nextGps.distance,
+            accuracy: nextGps.accuracy,
+            message: msg,
+          },
+        }));
+      };
+
       navigator.geolocation.getCurrentPosition(
-        (pos) => {
-          const studentLat = pos.coords.latitude;
-          const studentLng = pos.coords.longitude;
-          const accuracy = Math.round(pos.coords.accuracy || 0);
-          setStudentCoords({ lat: studentLat, lng: studentLng, accuracy });
-          const targetLat = institution?.center_lat || -6.2088;
-          const targetLng = institution?.center_lng || 106.8456;
-
-          const nextGps = evaluateGpsSample(
-            gpsStabilityRef.current,
-            { lat: studentLat, lng: studentLng, accuracy, timestamp: Date.now() },
-            { lat: targetLat, lng: targetLng }
-          );
-          gpsStabilityRef.current = nextGps;
-
-          const isDefaultJakarta = Math.abs(targetLat - (-6.2088)) < 0.001 && Math.abs(targetLng - 106.8456) < 0.001;
-          let msg = nextGps.message;
-          if (!nextGps.passed && isDefaultJakarta && (nextGps.distance || 0) > 5000) {
-            msg += ' (Catatan: Titik sekolah di admin masih default Monas Jakarta)';
-          }
-
-          setPreflightStatus((prev) => ({
-            ...prev,
-            gps: {
-              checking: false,
-              passed: nextGps.passed,
-              status: nextGps.status,
-              distance: nextGps.distance,
-              accuracy: nextGps.accuracy,
-              message: msg,
-            },
-          }));
-        },
+        (pos) => processGpsPos(pos, false),
         (err) => {
-          const nextGps = evaluateGpsError(gpsStabilityRef.current, err.code, err.message, Date.now());
-          gpsStabilityRef.current = nextGps;
-          let msg = nextGps.message;
-          if (err.code === 1 && isInsecureContext && isLocalLan) {
-            msg = 'Akses GPS dibatasi peramban pada HTTP LAN non-HTTPS. Hubungkan ke Wi-Fi sekolah atau gunakan HTTPS.';
+          // Fallback otomatis ke lokasi jaringan/WiFi jika GPS satelit timeout/tidak tersedia di dalam ruangan
+          if (err.code === 3 || err.code === 2) {
+            navigator.geolocation.getCurrentPosition(
+              (pos) => processGpsPos(pos, false),
+              processGpsErr,
+              { enableHighAccuracy: false, timeout: 10000, maximumAge: 30000 }
+            );
+            return;
           }
-          setPreflightStatus((prev) => ({
-            ...prev,
-            gps: {
-              checking: false,
-              passed: nextGps.passed,
-              status: nextGps.status,
-              distance: nextGps.distance,
-              accuracy: nextGps.accuracy,
-              message: msg,
-            },
-          }));
+          processGpsErr(err);
         },
-        { enableHighAccuracy: true, timeout: 15000, maximumAge: 0 }
+        { enableHighAccuracy: true, timeout: 12000, maximumAge: 0 }
       );
     }
   }, [currentStage, institution, currentUser, recheckTrigger, audioTested]);
@@ -1719,11 +1846,44 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
 
     document.addEventListener('fullscreenchange', handleFullscreenChange);
     document.addEventListener('webkitfullscreenchange', handleFullscreenChange);
+    document.addEventListener('mozfullscreenchange', handleFullscreenChange);
     return () => {
       document.removeEventListener('fullscreenchange', handleFullscreenChange);
       document.removeEventListener('webkitfullscreenchange', handleFullscreenChange);
+      document.removeEventListener('mozfullscreenchange', handleFullscreenChange);
     };
   }, [institution]);
+
+  // Screen Wake Lock saat ujian berlangsung agar layar HP Android / iPhone tidak mati otomatis saat membaca soal
+  useEffect(() => {
+    if (currentStage !== 'exam') return;
+    if (typeof navigator === 'undefined' || !('wakeLock' in navigator)) return;
+    let wakeLockSentinel = null;
+    let cancelled = false;
+
+    const acquireWakeLock = async () => {
+      if (cancelled || document.visibilityState !== 'visible') return;
+      try {
+        wakeLockSentinel = await navigator.wakeLock.request('screen');
+      } catch { }
+    };
+
+    acquireWakeLock();
+    const handleVis = () => {
+      if (document.visibilityState === 'visible') {
+        acquireWakeLock();
+      }
+    };
+    document.addEventListener('visibilitychange', handleVis);
+
+    return () => {
+      cancelled = true;
+      document.removeEventListener('visibilitychange', handleVis);
+      if (wakeLockSentinel) {
+        wakeLockSentinel.release().catch(() => { });
+      }
+    };
+  }, [currentStage]);
 
   // ========================================================
   // HANDLER INTERAKTIF PERIZINAN RIIL BROWSER PESERTA
@@ -1836,7 +1996,7 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
     }
   };
 
-  // 1. Minta Izin & Periksa Lokasi GPS Riil
+  // 1. Minta Izin & Periksa Lokasi GPS Riil (dengan fallback indoor WiFi/Seluler)
   const handleRequestGps = () => {
     setPreflightStatus((prev) => ({
       ...prev,
@@ -1851,84 +2011,110 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
       return;
     }
 
+    const onGpsSuccess = (pos) => {
+      const studentLat = pos.coords.latitude;
+      const studentLng = pos.coords.longitude;
+      const accuracy = Math.round(pos.coords.accuracy || 0);
+      setStudentCoords({ lat: studentLat, lng: studentLng, accuracy });
+      const targetLat = institution?.center_lat || -6.2088;
+      const targetLng = institution?.center_lng || 106.8456;
+
+      const nextGps = evaluateGpsSample(
+        gpsStabilityRef.current,
+        { lat: studentLat, lng: studentLng, accuracy, timestamp: Date.now() },
+        { lat: targetLat, lng: targetLng }
+      );
+      gpsStabilityRef.current = nextGps;
+
+      const isDefaultJakarta = Math.abs(targetLat - (-6.2088)) < 0.001 && Math.abs(targetLng - 106.8456) < 0.001;
+      let msg = nextGps.message;
+      if (!nextGps.passed && isDefaultJakarta && (nextGps.distance || 0) > 5000) {
+        msg += ' (Catatan: Titik sekolah di admin masih default Monas Jakarta)';
+      }
+
+      setPreflightStatus((prev) => ({
+        ...prev,
+        gps: {
+          checking: false,
+          passed: nextGps.passed,
+          status: nextGps.status,
+          distance: nextGps.distance,
+          accuracy: nextGps.accuracy,
+          message: msg,
+        },
+      }));
+
+      if (nextGps.status === 'inside') {
+        showNotification(`Lokasi GPS terverifikasi (${nextGps.distance}m, akurasi ±${accuracy}m)!`, 'success');
+      } else if (nextGps.status === 'inconclusive') {
+        showNotification(msg, 'info');
+      } else {
+        showNotification(msg, 'error');
+      }
+    };
+
+    const onGpsError = (err) => {
+      const nextGps = evaluateGpsError(gpsStabilityRef.current, err.code, err.message, Date.now());
+      gpsStabilityRef.current = nextGps;
+      let msg = nextGps.message;
+      if (err.code === 1 && isInsecureContext) {
+        msg = 'Akses GPS diblokir karena halaman dibuka via HTTP. Wajib menggunakan alamat HTTPS.';
+      } else if (err.code === 1 && isIOS) {
+        msg = 'Izin lokasi iPhone ditolak. Buka Pengaturan > Privasi & Keamanan > Layanan Lokasi > Safari/Browser lalu izinkan.';
+      }
+      setPreflightStatus((prev) => ({
+        ...prev,
+        gps: {
+          checking: false,
+          passed: nextGps.passed,
+          status: nextGps.status,
+          distance: nextGps.distance,
+          accuracy: nextGps.accuracy,
+          message: msg,
+        },
+      }));
+      showNotification(msg, nextGps.passed ? 'info' : 'error');
+    };
+
     navigator.geolocation.getCurrentPosition(
-      (pos) => {
-        const studentLat = pos.coords.latitude;
-        const studentLng = pos.coords.longitude;
-        const accuracy = Math.round(pos.coords.accuracy || 0);
-        setStudentCoords({ lat: studentLat, lng: studentLng, accuracy });
-        const targetLat = institution?.center_lat || -6.2088;
-        const targetLng = institution?.center_lng || 106.8456;
-
-        const nextGps = evaluateGpsSample(
-          gpsStabilityRef.current,
-          { lat: studentLat, lng: studentLng, accuracy, timestamp: Date.now() },
-          { lat: targetLat, lng: targetLng }
-        );
-        gpsStabilityRef.current = nextGps;
-
-        const isDefaultJakarta = Math.abs(targetLat - (-6.2088)) < 0.001 && Math.abs(targetLng - 106.8456) < 0.001;
-        let msg = nextGps.message;
-        if (!nextGps.passed && isDefaultJakarta && (nextGps.distance || 0) > 5000) {
-          msg += ' (Catatan: Titik sekolah di admin masih default Monas Jakarta)';
-        }
-
-        setPreflightStatus((prev) => ({
-          ...prev,
-          gps: {
-            checking: false,
-            passed: nextGps.passed,
-            status: nextGps.status,
-            distance: nextGps.distance,
-            accuracy: nextGps.accuracy,
-            message: msg,
-          },
-        }));
-
-        if (nextGps.status === 'inside') {
-          showNotification(`Lokasi GPS terverifikasi (${nextGps.distance}m, akurasi ±${accuracy}m)!`, 'success');
-        } else if (nextGps.status === 'inconclusive') {
-          showNotification(msg, 'info');
-        } else {
-          showNotification(msg, 'error');
-        }
-      },
+      onGpsSuccess,
       (err) => {
-        const nextGps = evaluateGpsError(gpsStabilityRef.current, err.code, err.message, Date.now());
-        gpsStabilityRef.current = nextGps;
-        setPreflightStatus((prev) => ({
-          ...prev,
-          gps: {
-            checking: false,
-            passed: nextGps.passed,
-            status: nextGps.status,
-            distance: nextGps.distance,
-            accuracy: nextGps.accuracy,
-            message: nextGps.message,
-          },
-        }));
-        showNotification(nextGps.message, nextGps.passed ? 'info' : 'error');
+        if (err.code === 3 || err.code === 2) {
+          navigator.geolocation.getCurrentPosition(
+            onGpsSuccess,
+            onGpsError,
+            { enableHighAccuracy: false, timeout: 10000, maximumAge: 30000 }
+          );
+          return;
+        }
+        onGpsError(err);
       },
-      { enableHighAccuracy: true, timeout: 15000, maximumAge: 0 }
+      { enableHighAccuracy: true, timeout: 12000, maximumAge: 0 }
     );
   };
 
-  // 2. Minta Izin Notifikasi Langsung dari Peramban
+  // 2. Minta Izin Notifikasi Langsung dari Peramban (Kompatibel Android, iPhone Safari, Windows)
   const handleRequestNotificationPermission = async () => {
     if (typeof navigator !== 'undefined' && navigator.vibrate) {
       try { navigator.vibrate([100, 50, 100]); } catch { }
     }
 
     if (!('Notification' in window)) {
-      showNotification('Peramban tidak mendukung API Notifikasi.', 'error');
+      try {
+        if (currentUser?.id) sessionStorage.setItem(`examguard_notif_fallback_${currentUser.id}`, 'true');
+      } catch { }
+      const hasVibration = typeof navigator !== 'undefined' && Boolean(navigator.vibrate);
       setPreflightStatus((prev) => ({
         ...prev,
         notifications: {
           checking: false,
-          passed: false,
-          message: 'Peramban tidak mendukung API Notifikasi Peringatan.',
+          passed: true,
+          message: hasVibration
+            ? 'Notifikasi Suara & Getaran HP (In-App Haptic) Aktif'
+            : 'Peringatan Audio & Visual Layar HP Aktif (Mode iOS/Seluler)',
         },
       }));
+      showNotification('Notifikasi Layar & Audio peringatan diaktifkan (mode seluler/iOS).', 'success');
       return;
     }
 
@@ -1958,24 +2144,26 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
         }));
         showNotification('Izin Notifikasi berhasil diaktifkan!', 'success');
       } else {
-        // Fallback cerdas: Aktifkan notifikasi internal pop-up alert layar + getar HP + alarm suara
-        // Sehingga peserta pada jaringan lokal HTTP atau peramban HP tidak terkunci
+        // Fallback cerdas & persisten pada sesi ini: Aktifkan notifikasi internal pop-up alert layar + alarm suara
+        try {
+          if (currentUser?.id) sessionStorage.setItem(`examguard_notif_fallback_${currentUser.id}`, 'true');
+        } catch { }
         setPreflightStatus((prev) => ({
           ...prev,
           notifications: {
             checking: false,
             passed: true,
-            message: 'Notifikasi Layar Penuh (Pop-up Alert, Getar & Suara Alarm HP) diaktifkan',
+            message: 'Notifikasi Layar Penuh (Pop-up Alert & Suara Alarm) diaktifkan',
           },
         }));
-        showNotification('Notifikasi Layar & Getar HP berhasil diaktifkan!', 'success');
+        showNotification('Notifikasi Layar & Suara Alarm berhasil diaktifkan!', 'success');
       }
     } catch (err) {
       showNotification('Gagal meminta izin: ' + err.message, 'error');
     }
   };
 
-  // 3. Minta Izin Kamera & Mikrofon Langsung
+  // 3. Minta Izin Kamera & Mikrofon Langsung (dengan fallback PC Lab tanpa webcam/mic & persistensi Firefox/iOS)
   const handleRequestCameraMic = async () => {
     setPreflightStatus((prev) => ({
       ...prev,
@@ -1984,24 +2172,58 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
 
     try {
       if (!navigator.mediaDevices?.getUserMedia) {
-        throw new Error('Peramban tidak mendukung API Kamera/Mikrofon.');
+        throw new Error(
+          isInsecureContext
+            ? 'Akses Kamera/Mikrofon memerlukan halaman HTTPS.'
+            : 'Peramban tidak mendukung API Kamera/Mikrofon.'
+        );
       }
-      const stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: true });
-      stream.getTracks().forEach((t) => t.stop());
+
+      let stream = null;
+      let label = 'Sensor Kamera & Mikrofon aktif dan terverifikasi';
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: true });
+      } catch (firstErr) {
+        if (firstErr?.name === 'NotFoundError' || firstErr?.name === 'OverconstrainedError') {
+          try {
+            stream = await navigator.mediaDevices.getUserMedia({ video: true });
+            label = 'Sensor Kamera aktif (Mikrofon tidak terdeteksi pada perangkat)';
+          } catch (videoErr) {
+            if (videoErr?.name === 'NotFoundError' || videoErr?.name === 'OverconstrainedError') {
+              stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+              label = 'Sensor Mikrofon aktif (Kamera tidak terdeteksi pada perangkat)';
+            } else {
+              throw videoErr;
+            }
+          }
+        } else {
+          throw firstErr;
+        }
+      }
+
+      if (stream) {
+        stream.getTracks().forEach((t) => t.stop());
+      }
+      try {
+        if (currentUser?.id) sessionStorage.setItem(`examguard_media_granted_${currentUser.id}`, 'true');
+      } catch { }
       setPreflightStatus((prev) => ({
         ...prev,
         media: {
           checking: false,
           passed: true,
-          message: 'Sensor Kamera & Mikrofon aktif dan terverifikasi',
+          message: label,
         },
       }));
-      showNotification('Izin Kamera & Mikrofon berhasil diberikan!', 'success');
+      showNotification('Izin sensor media berhasil diberikan!', 'success');
     } catch (err) {
       const isDenied = err.name === 'NotAllowedError' || err.name === 'PermissionDeniedError';
+      const isNotFound = err.name === 'NotFoundError' || err.name === 'DevicesNotFoundError';
       const msg = isDenied
-        ? 'Izin Kamera/Mic ditolak atau diblokir peramban. Klik ikon gembok di URL bar.'
-        : `Gagal mengakses sensor media: ${err.message}`;
+        ? 'Izin Kamera/Mic ditolak atau diblokir peramban. Klik ikon gembok di URL bar untuk mengizinkan.'
+        : isNotFound
+          ? 'Perangkat ini tidak memiliki perangkat keras Kamera maupun Mikrofon.'
+          : `Gagal mengakses sensor media: ${err.message}`;
       setPreflightStatus((prev) => ({
         ...prev,
         media: {
@@ -2268,11 +2490,18 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
     }
   };
 
-  // 4. Uji & Aktifkan Suara Audio Alarm (Web Audio Synthesis)
-  const handleTestAudio = () => {
+  // 4. Uji & Aktifkan Suara Audio Alarm (Web Audio Synthesis + iOS WebKit Resume)
+  const handleTestAudio = async () => {
     try {
+      const ctx = getOrCreateAudioContext();
+      if (ctx && ctx.state === 'suspended') {
+        try { await ctx.resume(); } catch { }
+      }
       playHighVolumeAlarm('test');
       setAudioTested(true);
+      try {
+        if (currentUser?.id) sessionStorage.setItem(`examguard_audio_tested_${currentUser.id}`, 'true');
+      } catch { }
       setPreflightStatus((prev) => ({
         ...prev,
         sound: {
@@ -2295,6 +2524,10 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
         await el.requestFullscreen();
       } else if (el.webkitRequestFullscreen) {
         await el.webkitRequestFullscreen();
+      } else if (el.mozRequestFullScreen) {
+        await el.mozRequestFullScreen();
+      } else if (el.msRequestFullscreen) {
+        await el.msRequestFullscreen();
       } else {
         document.body.classList.add('ios-viewport-fullscreen');
         window.scrollTo(0, 1);
@@ -2368,11 +2601,13 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
     (browserPerms.cookies_iframe === false || (isSimMode && Boolean(appModeConfig?.bypass_cookies_check)) || preflightStatus.cookies.passed);
 
   // 2. Evaluasi apakah ada izin wajib yang SUDAH SELESAI diverifikasi namun GAGAL (!checking && !passed)
+  // Catatan: Saat peserta sudah berada di Beranda ('home') dan menekan F5, browser otomatis keluar dari fullscreen,
+  // sehingga fullscreen tidak boleh menendang balik dari 'home' (fullscreen akan dipaksa saat membuka soal ujian).
   const hasAnyRequiredFailed =
     (isGpsRequired && !effectiveGpsOverride && !preflightStatus.gps.checking && !preflightStatus.gps.passed) ||
     (browserPerms.notifications !== false && !(isSimMode && Boolean(appModeConfig?.bypass_notifications)) && !preflightStatus.notifications.checking && !preflightStatus.notifications.passed) ||
     (browserPerms.sound_audio !== false && !(isSimMode && Boolean(appModeConfig?.bypass_audio)) && !preflightStatus.sound.checking && !preflightStatus.sound.passed) ||
-    (browserPerms.fullscreen !== false && !(isSimMode && Boolean(appModeConfig?.bypass_fullscreen)) && !preflightStatus.fullscreen.checking && !preflightStatus.fullscreen.passed) ||
+    (currentStage !== 'home' && browserPerms.fullscreen !== false && !(isSimMode && Boolean(appModeConfig?.bypass_fullscreen)) && !preflightStatus.fullscreen.checking && !preflightStatus.fullscreen.passed) ||
     (isGoogleSsoRequired && !(isSimMode && Boolean(appModeConfig?.bypass_google_sso)) && !preflightStatus.google_sso.checking && !preflightStatus.google_sso.passed) ||
     (browserPerms.block_clipboard !== false && !preflightStatus.clipboard.checking && !preflightStatus.clipboard.passed) ||
     (browserPerms.camera_webcam !== false && !(isSimMode && Boolean(appModeConfig?.bypass_media)) && !preflightStatus.media.checking && !preflightStatus.media.passed) ||
@@ -2440,11 +2675,14 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
     return () => clearInterval(stepInterval);
   }, [showVerificationPopup, currentStage]);
 
-  // Evaluasi Hasil Kelayakan Setelah 8 Komponen Diperiksa
+  // Evaluasi Hasil Kelayakan Setelah 8 Komponen Diperiksa (tunggu pemeriksaan asinkron GPS/Kamera selesai dulu)
   useEffect(() => {
     if (verificationCurrentStep < 8 || !showVerificationPopup || currentStage === 'exam') return;
 
     const items = getVerificationItems();
+    const stillChecking = items.some((it) => it.isRequired && it.isChecking);
+    if (stillChecking) return;
+
     const failed = items.some((it) => it.isRequired && !it.passed);
 
     if (failed) {
@@ -2480,7 +2718,7 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
       }, 700);
       return () => clearTimeout(endTimer);
     }
-  }, [verificationCurrentStep, showVerificationPopup, currentStage, currentUser?.id]);
+  }, [verificationCurrentStep, showVerificationPopup, currentStage, currentUser?.id, preflightStatus]);
 
   // Helper: Format Jadwal Ujian (Tanggal & Waktu Mulai - Selesai)
   const formatExamSchedule = (startStr, endStr) => {
@@ -3104,21 +3342,16 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
 
     const handleFullscreenChange = () => {
       if (Date.now() - examEnterTimestampRef.current < 4000) return;
+      const appMode = storageService.getAppModeConfig();
+      if (browserPerms.fullscreen === false || (appMode.app_mode === 'simulation' && appMode.bypass_fullscreen)) return;
 
-      if (isIOS) {
-        const screenH = window.screen?.availHeight || window.screen?.height || window.innerHeight;
-        const ratio = screenH > 0 ? (window.innerHeight / screenH) : 1;
-        if (ratio < 0.88) {
-          handleViolation('Keluar dari mode Layar Penuh (Toolbar Safari/Tab lain muncul).');
-        }
+      // iOS Safari tidak memiliki Fullscreen API native; perubahan tinggi layar di iOS dipicu keyboard virtual
+      // saat mengetik jawaban Google Form, sehingga pelanggaran pindah aplikasi/tab ditangani oleh visibilitychange & pagehide.
+      if (isIOS || !hasNativeFullscreen) {
         return;
       }
 
-      if (!hasNativeFullscreen) {
-        return;
-      }
-
-      const isFullscreen = Boolean(document.fullscreenElement || document.webkitFullscreenElement);
+      const isFullscreen = Boolean(document.fullscreenElement || document.webkitFullscreenElement || document.mozFullScreenElement);
       setIsDomFullscreen(isFullscreen);
 
       if (!isFullscreen) {
@@ -3160,14 +3393,21 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
         return;
       }
 
-      // Blokir shortcut salin, inspeksi, cetak, reload, dan DevTools
+      // Blokir shortcut salin/tempel hanya jika block_clipboard aktif
+      const isClipboardShortcut =
+        browserPerms.block_clipboard !== false &&
+        (e.ctrlKey || e.metaKey) &&
+        ['c', 'v', 'x'].includes(e.key.toLowerCase());
+
+      // Blokir shortcut inspeksi, cetak, reload, dan DevTools
       const isDevTools =
         e.key === 'F12' ||
         (e.ctrlKey && e.shiftKey && ['i', 'j', 'c'].includes(e.key.toLowerCase())) ||
         (e.ctrlKey && ['u', 's', 'p'].includes(e.key.toLowerCase()));
 
       if (
-        (e.ctrlKey && ['c', 'v', 'u', 'p', 's', 'a', 'r'].includes(e.key.toLowerCase())) ||
+        isClipboardShortcut ||
+        (e.ctrlKey && ['u', 'p', 's', 'a', 'r'].includes(e.key.toLowerCase())) ||
         isDevTools ||
         (e.altKey && e.key === 'Tab')
       ) {
@@ -3186,10 +3426,11 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
     };
 
     const handleContextMenu = (e) => {
+      if (browserPerms.block_clipboard === false) return;
       e.preventDefault();
     };
 
-    // B1 & B4: Native pagehide/pageshow + resize untuk Safari iOS
+    // B1 & B4: Native pagehide/pageshow untuk Safari iOS & Mobile
     const handlePageHide = () => {
       const appMode = storageService.getAppModeConfig();
       if (appMode.app_mode === 'simulation' && appMode.bypass_fullscreen) return;
@@ -3212,17 +3453,8 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
       }
     };
 
-    const handleIosResize = () => {
-      if (!isIOS) return;
-      const appMode = storageService.getAppModeConfig();
-      if (appMode.app_mode === 'simulation' && appMode.bypass_fullscreen) return;
-      if (Date.now() - examEnterTimestampRef.current < 5000) return;
-      const screenH = window.screen?.availHeight || window.screen?.height || window.innerHeight;
-      const ratio = screenH > 0 ? (window.innerHeight / screenH) : 1;
-      if (ratio < 0.88) {
-        handleViolation('Keluar dari mode Layar Penuh (Toolbar Safari/Split-View terbuka).');
-      }
-    };
+    // Pada iOS, resize terjadi normal saat keyboard virtual muncul di Google Form — jangan picu pelanggaran palsu
+    const handleIosResize = () => { };
 
     // F7 — Adaptive 3-minute violation sync check with jitter & backoff (zero-interference on iframe)
     let syncTimer = null;
@@ -3288,17 +3520,11 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
     const fsCheckInterval = setInterval(() => {
       if (currentStage !== 'exam' || !activeExam || isLocked) return;
       const appMode = storageService.getAppModeConfig();
-      if (appMode.app_mode === 'simulation' && appMode.bypass_fullscreen) return;
+      if (browserPerms.fullscreen === false || (appMode.app_mode === 'simulation' && appMode.bypass_fullscreen)) return;
       if (Date.now() - examEnterTimestampRef.current < 5000) return;
 
-      if (isIOS) {
-        const screenH = window.screen?.availHeight || window.screen?.height || window.innerHeight;
-        const ratio = screenH > 0 ? (window.innerHeight / screenH) : 1;
-        if (ratio < 0.88) {
-          handleViolation('Pemeriksaan berkala: Peramban iOS tidak dalam mode Layar Penuh.');
-        }
-      } else if (hasNativeFullscreen) {
-        const isFs = Boolean(document.fullscreenElement || document.webkitFullscreenElement);
+      if (!isIOS && hasNativeFullscreen) {
+        const isFs = Boolean(document.fullscreenElement || document.webkitFullscreenElement || document.mozFullScreenElement);
         if (!isFs) {
           handleViolation('Pemeriksaan berkala: Peramban tidak dalam mode Layar Penuh.');
         }
@@ -4574,7 +4800,7 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
                       <button
                         type="button"
                         onClick={handleRequestGps}
-                        className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-semibold transition-colors shadow-2xs cursor-pointer active:scale-95"
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-amber-400 hover:bg-amber-500 text-amber-950 border border-amber-500 rounded-xl text-xs font-bold transition-colors shadow-sm animate-pulse cursor-pointer active:scale-95"
                       >
                         <Crosshair className="w-3.5 h-3.5" />
                         <span>Minta Izin GPS</span>
@@ -4680,7 +4906,7 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
                     <button
                       type="button"
                       onClick={handleRequestNotificationPermission}
-                      className="mt-2 inline-flex items-center gap-1.5 px-3 py-1 bg-purple-600 hover:bg-purple-700 text-white rounded-lg text-xs font-semibold transition-colors shadow-2xs cursor-pointer"
+                      className="mt-2 inline-flex items-center gap-1.5 px-3 py-1.5 bg-amber-400 hover:bg-amber-500 text-amber-950 border border-amber-500 rounded-lg text-xs font-bold transition-colors shadow-sm animate-pulse cursor-pointer active:scale-95"
                     >
                       <Bell className="w-3.5 h-3.5" />
                       <span>{isMobileDevice ? 'Aktifkan Notifikasi Layar HP (Suara & Getar)' : 'Izinkan Notifikasi Sekarang'}</span>
@@ -4738,7 +4964,7 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
                     <button
                       type="button"
                       onClick={handleTestAudio}
-                      className="mt-2 inline-flex items-center gap-1.5 px-3 py-1 bg-blue-600 hover:bg-blue-700 text-white rounded-lg text-xs font-semibold transition-colors shadow-2xs cursor-pointer"
+                      className="mt-2 inline-flex items-center gap-1.5 px-3 py-1.5 bg-amber-400 hover:bg-amber-500 text-amber-950 border border-amber-500 rounded-lg text-xs font-bold transition-colors shadow-sm animate-pulse cursor-pointer active:scale-95"
                     >
                       <Volume2 className="w-3.5 h-3.5" />
                       <span>Uji Bunyi Suara Alarm</span>
@@ -4798,7 +5024,7 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
                         <button
                           type="button"
                           onClick={handleOpenGoogleLoginModal}
-                          className="inline-flex items-center gap-1.5 px-3 py-1 bg-white hover:bg-blue-50 border border-blue-300 text-blue-700 rounded-lg text-xs font-semibold shadow-2xs transition-all cursor-pointer"
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-amber-400 hover:bg-amber-500 border border-amber-500 text-amber-950 rounded-lg text-xs font-bold shadow-sm animate-pulse transition-all cursor-pointer active:scale-95"
                         >
                           <GoogleBrandIcon className="w-3.5 h-3.5" />
                           <span>Login Akun Google Sesi Ini</span>
@@ -4919,7 +5145,7 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
                     <button
                       type="button"
                       onClick={handleRequestCameraMic}
-                      className="mt-2 inline-flex items-center gap-1.5 px-3 py-1 bg-amber-600 hover:bg-amber-700 text-white rounded-lg text-xs font-semibold transition-colors shadow-2xs cursor-pointer"
+                      className="mt-2 inline-flex items-center gap-1.5 px-3 py-1.5 bg-amber-400 hover:bg-amber-500 text-amber-950 border border-amber-500 rounded-lg text-xs font-bold transition-colors shadow-sm animate-pulse cursor-pointer active:scale-95"
                     >
                       <Camera className="w-3.5 h-3.5" />
                       <span>Izinkan Sensor Kamera & Mic</span>
@@ -5025,9 +5251,9 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
                     <button
                       type="button"
                       onClick={handleEnterFullscreen}
-                      className="mt-2 inline-flex items-center gap-1.5 px-3 py-1 bg-zinc-900 hover:bg-zinc-800 text-white rounded-lg text-xs font-semibold transition-colors shadow-2xs cursor-pointer"
+                      className="mt-2 inline-flex items-center gap-1.5 px-3 py-1.5 bg-amber-400 hover:bg-amber-500 text-amber-950 border border-amber-500 rounded-lg text-xs font-bold transition-colors shadow-sm animate-pulse cursor-pointer active:scale-95"
                     >
-                      <Maximize2 className="w-3.5 h-3.5 text-zinc-100" />
+                      <Maximize2 className="w-3.5 h-3.5" />
                       <span>Masuk Layar Penuh (Fullscreen)</span>
                     </button>
                   )}
@@ -5896,6 +6122,38 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
                   </ul>
                 </div>
 
+                {/* Konfirmasi Email SSO / Akun Google Terdaftar */}
+                {registeredStudentEmail && (
+                  <div className="p-3.5 rounded-xl bg-blue-50/80 border border-blue-200 space-y-2 text-xs text-blue-950">
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                      <span className="font-bold flex items-center gap-1.5 text-blue-900">
+                        <UserCheck className="w-4 h-4 text-blue-600 shrink-0" />
+                        <span>Konfirmasi Email SSO / Akun Google</span>
+                      </span>
+                      <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-blue-100 text-blue-800 border border-blue-200">
+                        {currentUser?.google_linked ? 'SSO Google Aktif' : 'Email Terdaftar'}
+                      </span>
+                    </div>
+                    <div className="font-mono font-bold text-xs bg-white px-3 py-2 rounded-lg border border-blue-200 text-blue-900 break-all select-all">
+                      {registeredStudentEmail}
+                    </div>
+                    <p className="text-[11px] text-blue-900/90 leading-relaxed">
+                      Pastikan akun Google yang terdeteksi di halaman <strong>Google Form</strong> sama persis dengan email di atas agar nilai ujian Anda tercatat otomatis. Jika berbeda di halaman soal, klik <em>&ldquo;Ganti akun&rdquo;</em> pada formulir.
+                    </p>
+                    <label className="flex items-start gap-2 pt-1 cursor-pointer select-none">
+                      <input
+                        type="checkbox"
+                        checked={confirmedEmailMatch}
+                        onChange={(e) => setConfirmedEmailMatch(e.target.checked)}
+                        className="w-4 h-4 rounded text-blue-600 mt-0.5 focus:ring-blue-600"
+                      />
+                      <span className="text-[11.5px] font-semibold text-blue-950">
+                        Saya memastikan email yang terdeteksi di Google Form sama dengan email terdaftar di atas.
+                      </span>
+                    </label>
+                  </div>
+                )}
+
                 {/* Checkbox Persetujuan */}
                 <label className="flex items-start gap-2.5 pt-1 cursor-pointer select-none">
                   <input
@@ -5918,6 +6176,7 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
                     setShowWarningModal(false);
                     setStartTokenInput('');
                     setStartTokenError('');
+                    setConfirmedEmailMatch(false);
                   }}
                   className="flex-1 py-2.5 rounded-xl border border-zinc-300 text-xs font-medium text-zinc-600 hover:bg-zinc-50 cursor-pointer transition-colors"
                 >
@@ -5925,9 +6184,9 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
                 </button>
                 <button
                   type="button"
-                  disabled={!agreedToRules || isStartingExam || ((selectedExam.has_exam_token || selectedExam.exam_token) && !startTokenInput.trim())}
+                  disabled={!agreedToRules || (Boolean(registeredStudentEmail) && !confirmedEmailMatch) || isStartingExam || ((selectedExam.has_exam_token || selectedExam.exam_token) && !startTokenInput.trim())}
                   onClick={handleConfirmStartExam}
-                  className={`flex-1 py-2.5 rounded-xl text-xs font-semibold shadow-xs transition-all ${agreedToRules && !isStartingExam && (!(selectedExam.has_exam_token || selectedExam.exam_token) || startTokenInput.trim())
+                  className={`flex-1 py-2.5 rounded-xl text-xs font-semibold shadow-xs transition-all ${agreedToRules && (!registeredStudentEmail || confirmedEmailMatch) && !isStartingExam && (!(selectedExam.has_exam_token || selectedExam.exam_token) || startTokenInput.trim())
                     ? 'bg-zinc-900 hover:bg-zinc-800 text-white cursor-pointer active:scale-[0.99]'
                     : 'bg-zinc-200 text-zinc-400 cursor-not-allowed'
                     }`}
@@ -6037,7 +6296,7 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
                           <button
                             type="button"
                             onClick={handleRequestGps}
-                            className="inline-flex items-center gap-1 px-2.5 py-1 bg-emerald-600 hover:bg-emerald-700 text-white rounded text-[10px] font-semibold cursor-pointer shadow-2xs active:scale-95"
+                            className="inline-flex items-center gap-1 px-2.5 py-1 bg-amber-400 hover:bg-amber-500 text-amber-950 border border-amber-500 rounded text-[10px] font-bold cursor-pointer shadow-sm animate-pulse active:scale-95"
                           >
                             <MapPin className="w-3 h-3" />
                             <span>Periksa GPS</span>
@@ -6081,7 +6340,7 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
                         <button
                           type="button"
                           onClick={handleRequestNotificationPermission}
-                          className="mt-1.5 inline-flex items-center gap-1 px-2 py-0.5 bg-purple-600 hover:bg-purple-700 text-white rounded text-[10px] font-semibold cursor-pointer"
+                          className="mt-1.5 inline-flex items-center gap-1 px-2.5 py-1 bg-amber-400 hover:bg-amber-500 text-amber-950 border border-amber-500 rounded text-[10px] font-bold cursor-pointer shadow-sm animate-pulse active:scale-95"
                         >
                           <Bell className="w-3 h-3" />
                           <span>Izinkan Notifikasi</span>
@@ -6122,7 +6381,7 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
                         <button
                           type="button"
                           onClick={handleTestAudio}
-                          className="mt-1.5 inline-flex items-center gap-1 px-2.5 py-0.5 bg-blue-600 hover:bg-blue-700 text-white rounded text-[10px] font-semibold cursor-pointer shadow-2xs"
+                          className="mt-1.5 inline-flex items-center gap-1 px-2.5 py-1 bg-amber-400 hover:bg-amber-500 text-amber-950 border border-amber-500 rounded text-[10px] font-bold cursor-pointer shadow-sm animate-pulse active:scale-95"
                         >
                           <Volume2 className="w-3 h-3" />
                           <span>Uji Bunyi Alarm</span>
@@ -6165,7 +6424,7 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
                             <button
                               type="button"
                               onClick={handleOpenGoogleLoginModal}
-                              className="inline-flex items-center gap-1.5 px-3 py-1 bg-white hover:bg-blue-50 border border-blue-300 text-blue-700 rounded-lg text-xs font-semibold shadow-2xs transition-all cursor-pointer"
+                              className="inline-flex items-center gap-1.5 px-3 py-1 bg-amber-400 hover:bg-amber-500 border border-amber-500 text-amber-950 rounded-lg text-xs font-bold shadow-sm animate-pulse transition-all cursor-pointer active:scale-95"
                             >
                               <GoogleBrandIcon className="w-3.5 h-3.5" />
                               <span>Login Akun Google Sesi Ini</span>
@@ -6254,7 +6513,7 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
                         <button
                           type="button"
                           onClick={handleRequestCameraMic}
-                          className="mt-1.5 inline-flex items-center gap-1 px-2.5 py-0.5 bg-amber-600 hover:bg-amber-700 text-white rounded text-[10px] font-semibold cursor-pointer shadow-2xs"
+                          className="mt-1.5 inline-flex items-center gap-1 px-2.5 py-1 bg-amber-400 hover:bg-amber-500 text-amber-950 border border-amber-500 rounded text-[10px] font-bold cursor-pointer shadow-sm animate-pulse active:scale-95"
                         >
                           <Camera className="w-3 h-3" />
                           <span>Izinkan Kamera & Mic</span>
@@ -6326,9 +6585,9 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
                         <button
                           type="button"
                           onClick={handleEnterFullscreen}
-                          className="mt-1.5 inline-flex items-center gap-1 px-2.5 py-0.5 bg-zinc-900 hover:bg-zinc-800 text-white rounded text-[10px] font-semibold cursor-pointer shadow-2xs"
+                          className="mt-1.5 inline-flex items-center gap-1 px-2.5 py-1 bg-amber-400 hover:bg-amber-500 text-amber-950 border border-amber-500 rounded text-[10px] font-bold cursor-pointer shadow-sm animate-pulse active:scale-95"
                         >
-                          <Maximize2 className="w-3 h-3 text-zinc-100" />
+                          <Maximize2 className="w-3 h-3" />
                           <span>Masuk Layar Penuh</span>
                         </button>
                       )}
@@ -6679,9 +6938,18 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
           </div>
         </div>
 
-        {/* Sisi Kanan: Badge Sesi Ujian Aktif */}
-        <div className="hidden xs:flex items-center gap-1.5 shrink-0">
-          <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-100 text-emerald-800 border border-emerald-200">
+        {/* Sisi Kanan: Email Terdaftar SSO + Badge Sesi Ujian Aktif */}
+        <div className="flex items-center gap-1.5 shrink-0 min-w-0">
+          {registeredStudentEmail && (
+            <span
+              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-mono font-semibold bg-blue-50 text-blue-800 border border-blue-200 max-w-[165px] sm:max-w-[260px] truncate"
+              title={`Email Terdaftar SSO Aplikasi: ${registeredStudentEmail} — Pastikan sama dengan akun Google di Google Form`}
+            >
+              <UserCheck className="w-3 h-3 text-blue-600 shrink-0" />
+              <span className="truncate">{registeredStudentEmail}</span>
+            </span>
+          )}
+          <span className="hidden sm:inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-100 text-emerald-800 border border-emerald-200 shrink-0">
             Sesi Aktif
           </span>
         </div>
@@ -6995,6 +7263,24 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
                 <X className="w-5 h-5" />
               </button>
             </div>
+
+            {/* EMAIL TERDAFTAR SSO APLIKASI (UNTUK DICOCOKKAN DENGAN GFORM) */}
+            {registeredStudentEmail && (
+              <div className="p-3 bg-blue-50/80 border border-blue-200 rounded-xl space-y-1">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[10.5px] font-bold text-blue-900 uppercase tracking-wider flex items-center gap-1.5">
+                    <UserCheck className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+                    <span>Email SSO Terdaftar</span>
+                  </span>
+                  <span className="text-[10px] font-semibold text-blue-700 bg-white px-2 py-0.5 rounded border border-blue-200">
+                    Samakan dgn GForm
+                  </span>
+                </div>
+                <div className="font-mono font-bold text-xs text-blue-950 bg-white px-2.5 py-1.5 rounded-lg border border-blue-200 break-all select-all">
+                  {registeredStudentEmail}
+                </div>
+              </div>
+            )}
 
             {/* 1. KOTAK TOKEN MULAI (HIJAU) */}
             <div className="p-3.5 bg-emerald-50/80 border border-emerald-300 rounded-xl space-y-2">

@@ -243,4 +243,13 @@
   }
 }
 
+/* Mode Viewport Fullscreen Khusus Safari iOS / iPadOS (tanpa Fullscreen API native) */
+body.ios-viewport-fullscreen {
+  min-height: 100dvh;
+  min-height: -webkit-fill-available;
+  overflow-x: hidden;
+  overscroll-behavior: none;
+  -webkit-touch-callout: none;
+}
+
 
