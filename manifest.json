@@ -1,0 +1,34 @@
+{
+  "name": "ExamGuard",
+  "version": "2.0.0",
+  "release_name": "ExamGuard v2.0.0 Production Release",
+  "build_timestamp": "2026-12-20T00:00:00.000Z",
+  "min_php_version": "8.0",
+  "author": "Fandi dari Jawa tech",
+  "required_files": [
+    "index.html",
+    "api/index.php",
+    "manifest.json"
+  ],
+  "protected_files": [
+    "api/examguard.db",
+    "api/examguard.db-wal",
+    "api/examguard.db-shm",
+    "examguard.db",
+    "examguard.db-wal",
+    "examguard.db-shm"
+  ],
+  "changelog": [
+    "Integrasi Privat Google Forms API v1 & Google Sheets API v4 menggunakan 1 file Service Account JSON (dengan tombol Cek Koneksi API Form & Sheets).",
+    "Validasi otomatis Google Form (jumlah soal valid, skor maksimal, mode Quiz, responderUri) serta verifikasi status submit nyata sebelum selesai ujian.",
+    "Tarik nilai otomatis langsung dari Google Form maupun Sheet Respon/Jawaban, konversi skor otomatis ke skala 100, kirim rekap lengkap ke Google Sheets, dan tampilkan nilai resmi ke Portal Peserta.",
+    "Rekap Nilai dengan kolom Jumlah (Nilai masuk / Total peserta) berkode warna merah/hijau dan menu Rekap Nilai otomatis aktif saat API Form & Sheets diaktifkan.",
+    "Hardening keamanan server-side RBAC default-deny (Node.js & PHP), sesi token server-side, validasi sesi saat boot, dan proteksi anti-tamper timer ujian.",
+    "Fitur Pengumuman Login Peserta (popup akses pertama, default OFF, maksimal 250 karakter mendukung paragraf, emoji & daftar nomor).",
+    "PIN Pengawas 10 menit berlaku lintas mapel khusus untuk buka gembok & reset pelanggaran ujian (bypass GPS via PIN dinonaktifkan).",
+    "Perbaikan kompatibilitas Google Form iframe (scroll mulus, toleransi 15 detik dialog konfirmasi Chrome Android, auto-fullscreen & cek ulang kelayakan).",
+    "Fitur Download Log Audit Error JSON pada Penjelajah Database (system_error_logs) dan Akun Administrator -> Histori Error.",
+    "Dukungan 1-Klik Pembaruan dari GitHub Releases & Upload ZIP Manual yang terlindungi autentikasi Super Admin, whitelist host GitHub, dan anti-timpa SQLite."
+  ],
+  "cpanel_update_note": "Khusus pembaruan di server cPanel, gunakan tombol 1-Klik Pembaruan dari GitHub Releases atau unggah berkas rilis kompilasi examguard-v2.0.0-cpanel.zip."
+}
