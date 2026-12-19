@@ -5739,6 +5739,7 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
         onLogout={handleConfirmLogout}
         isCollapsed={sidebarCollapsed}
         onToggleCollapse={toggleSidebar}
+        isGoogleApiActive={Boolean(institution?.google_sa_enabled && institution?.google_sa_verified)}
       />
 
       {/* Main Content Area */}
@@ -11773,7 +11774,7 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                         onClick={handleCopyErrorLogs}
                         disabled={systemErrorLogs.length === 0}
                         className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-zinc-100 hover:bg-zinc-200 disabled:opacity-40 text-zinc-700 rounded-xl text-xs font-semibold transition-colors cursor-pointer"
-                        title="Salin seluruh log dalam format JSON"
+                        title="Salin seluruh log dalam format JSON untuk audit"
                       >
                         {copiedLogFeedback ? (
                           <>
@@ -11783,9 +11784,45 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                         ) : (
                           <>
                             <Copy className="w-3.5 h-3.5 text-zinc-500" />
-                            <span>Salin JSON</span>
+                            <span>Salin Log Audit</span>
                           </>
                         )}
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          try {
+                            const auditData = {
+                              report: 'ExamGuard Histori Error & Audit Trail',
+                              exported_at: new Date().toISOString(),
+                              app_version: APP_VERSION,
+                              app_mode: appModeConfig?.app_mode || 'production',
+                              institution: institution?.name || '',
+                              total_logs: systemErrorLogs.length,
+                              logs: systemErrorLogs,
+                            };
+                            const blob = new Blob([JSON.stringify(auditData, null, 2)], { type: 'application/json;charset=utf-8' });
+                            const url = URL.createObjectURL(blob);
+                            const a = document.createElement('a');
+                            const stamp = new Date().toISOString().replace(/[:T]/g, '-').slice(0, 16);
+                            a.href = url;
+                            a.download = `examguard-error-audit-${stamp}.json`;
+                            document.body.appendChild(a);
+                            a.click();
+                            document.body.removeChild(a);
+                            URL.revokeObjectURL(url);
+                            showNotification(`Berhasil mengunduh ${systemErrorLogs.length} catatan log audit.`, 'success');
+                          } catch (err) {
+                            showNotification('Gagal mengunduh file log audit.', 'error');
+                          }
+                        }}
+                        disabled={systemErrorLogs.length === 0}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-blue-600 hover:bg-blue-700 disabled:opacity-40 text-white rounded-xl text-xs font-semibold transition-colors cursor-pointer shadow-2xs"
+                        title="Unduh file log error JSON untuk audit & investigasi"
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                        <span>Download Log Audit</span>
                       </button>
 
                       <button
@@ -12099,9 +12136,169 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                   </>
                 )}
 
-                {/* === BAGIAN PENGATURAN: SESI IDLE, DEFAULT TOKEN SELESAI, KUNCI PERANGKAT & TUNNEL === */}
+                {/* === BAGIAN PENGATURAN: PENGUMUMAN LOGIN, SESI IDLE, KUNCI PERANGKAT, GPS & TUNNEL === */}
                 {activeTab === 'settings' && (
                   <>
+                {/* FITUR 1: PENGUMUMAN LOGIN PESERTA (POPUP AKSES PERTAMA — PALING ATAS) */}
+                {(() => {
+                  const defaultAnnText = 'Pastikan gunakan aplikasi browser resmi dari playstore atau app store dan jangan gunakan atau non-aktifkan VPN.';
+                  const annEnabled = Boolean(institution.login_announcement_enabled);
+                  const annText = institution.login_announcement_text !== undefined && institution.login_announcement_text !== null
+                    ? String(institution.login_announcement_text)
+                    : defaultAnnText;
+                  const charCount = Array.from(annText).length;
+                  const appendAnnSnippet = (snippet) => {
+                    isInstitutionDirtyRef.current = true;
+                    const next = Array.from(`${annText}${snippet}`).slice(0, 150).join('');
+                    setInstitution({ ...institution, login_announcement_text: next });
+                  };
+
+                  return (
+                    <div className="bg-white border border-zinc-200/80 rounded-2xl p-6 shadow-2xs space-y-5">
+                      <div className={`flex flex-col sm:flex-row sm:items-center justify-between gap-4 transition-all ${isLoginAnnouncementCardOpen ? 'pb-4 border-b border-zinc-100' : ''}`}>
+                        <div
+                          onClick={() => setIsLoginAnnouncementCardOpen((prev) => !prev)}
+                          className="flex items-center gap-3.5 cursor-pointer select-none group"
+                          title={isLoginAnnouncementCardOpen ? 'Klik untuk menciutkan pengaturan' : 'Klik untuk membuka pengaturan Pengumuman Login Peserta'}
+                        >
+                          <div className="p-2 rounded-xl bg-amber-50 text-amber-700">
+                            <Megaphone className="w-5 h-5" />
+                          </div>
+                          <div>
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <h3 className="text-sm font-semibold text-zinc-900 group-hover:text-amber-700 transition-colors">
+                                Pengumuman Login Peserta
+                              </h3>
+                              <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${annEnabled
+                                  ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                  : 'bg-zinc-100 text-zinc-500 border-zinc-200'
+                                }`}>
+                                {annEnabled ? 'Aktif' : 'Nonaktif'}
+                              </span>
+                            </div>
+                            <p className="text-xs text-zinc-500">
+                              Popup pengumuman kustom yang muncul 1x saat pertama kali membuka halaman login peserta (maks. 150 karakter)
+                            </p>
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-2.5 self-start sm:self-auto">
+                          <button
+                            type="button"
+                            role="switch"
+                            aria-checked={annEnabled}
+                            onClick={() => {
+                              isInstitutionDirtyRef.current = true;
+                              setInstitution({ ...institution, login_announcement_enabled: !annEnabled });
+                            }}
+                            className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none ${annEnabled ? 'bg-emerald-600' : 'bg-zinc-300'}`}
+                            title={annEnabled ? 'Nonaktifkan popup pengumuman login' : 'Aktifkan popup pengumuman login'}
+                          >
+                            <span
+                              className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow-xs transition duration-200 ease-in-out ${annEnabled ? 'translate-x-5' : 'translate-x-0'}`}
+                            />
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() => setIsLoginAnnouncementCardOpen((prev) => !prev)}
+                            className="p-2 rounded-xl border border-zinc-200 bg-white hover:bg-zinc-100 active:bg-zinc-200 text-zinc-600 hover:text-zinc-900 shadow-2xs transition-all cursor-pointer flex items-center justify-center"
+                            title={isLoginAnnouncementCardOpen ? 'Tutup Pengumuman Login' : 'Buka Pengumuman Login'}
+                            aria-label={isLoginAnnouncementCardOpen ? 'Tutup Pengumuman Login' : 'Buka Pengumuman Login'}
+                          >
+                            {isLoginAnnouncementCardOpen ? <ChevronUp className="w-4 h-4 text-zinc-600" /> : <ChevronDown className="w-4 h-4 text-zinc-600" />}
+                          </button>
+                        </div>
+                      </div>
+
+                      {isLoginAnnouncementCardOpen && (
+                        <div className="pt-2 space-y-4 animate-in fade-in slide-in-from-top-2 duration-200">
+                          <div className="space-y-2">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <label className="text-xs font-semibold text-zinc-800">
+                                Isi Pengumuman (mendukung paragraf, emoji &amp; daftar nomor)
+                              </label>
+                              <span className={`text-[11px] font-mono font-semibold px-2 py-0.5 rounded-md border ${charCount >= 150
+                                  ? 'bg-rose-50 text-rose-700 border-rose-200'
+                                  : 'bg-zinc-50 text-zinc-600 border-zinc-200'
+                                }`}>
+                                {charCount} / 150 karakter
+                              </span>
+                            </div>
+
+                            {/* Tombol Bantu Format Cepat & Emoji */}
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              {[
+                                { label: '1. Daftar', val: (annText && !annText.endsWith('\n') ? '\n' : '') + '1. ' },
+                                { label: '• Poin', val: (annText && !annText.endsWith('\n') ? '\n' : '') + '• ' },
+                                { label: '📢', val: '📢 ' },
+                                { label: '⚠️', val: '⚠️ ' },
+                                { label: '✅', val: '✅ ' },
+                                { label: '📱', val: '📱 ' },
+                                { label: '🔒', val: '🔒 ' },
+                              ].map((item) => (
+                                <button
+                                  key={item.label}
+                                  type="button"
+                                  disabled={charCount >= 150}
+                                  onClick={() => appendAnnSnippet(item.val)}
+                                  className="px-2 py-1 text-[11px] font-medium bg-zinc-50 hover:bg-zinc-100 border border-zinc-200 rounded-lg text-zinc-700 disabled:opacity-40 cursor-pointer transition-colors"
+                                >
+                                  {item.label}
+                                </button>
+                              ))}
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  isInstitutionDirtyRef.current = true;
+                                  setInstitution({ ...institution, login_announcement_text: defaultAnnText });
+                                }}
+                                className="ml-auto px-2.5 py-1 text-[11px] font-medium bg-amber-50 hover:bg-amber-100 border border-amber-200 rounded-lg text-amber-800 cursor-pointer transition-colors"
+                              >
+                                Kembalikan Teks Default
+                              </button>
+                            </div>
+
+                            <textarea
+                              rows={4}
+                              maxLength={150}
+                              value={annText}
+                              onChange={(e) => {
+                                isInstitutionDirtyRef.current = true;
+                                const clamped = Array.from(e.target.value).slice(0, 150).join('');
+                                setInstitution({ ...institution, login_announcement_text: clamped });
+                              }}
+                              placeholder={defaultAnnText}
+                              className="w-full px-3.5 py-2.5 rounded-xl border border-zinc-300 text-xs text-zinc-800 leading-relaxed focus:outline-none focus:ring-2 focus:ring-amber-500/20 focus:border-amber-500 bg-white resize-none"
+                            />
+                          </div>
+
+                          {/* Pratinjau Langsung Popup */}
+                          <div className="p-3.5 rounded-xl bg-amber-50/70 border border-amber-200/80 space-y-1.5">
+                            <div className="text-[11px] font-bold text-amber-900 flex items-center gap-1.5">
+                              <Megaphone className="w-3.5 h-3.5 text-amber-600" />
+                              <span>Pratinjau Tampilan Popup Login Peserta:</span>
+                            </div>
+                            <p className="text-xs text-amber-950 whitespace-pre-line leading-relaxed bg-white/90 p-3 rounded-lg border border-amber-200/60">
+                              {annText.trim() || '(Teks pengumuman masih kosong)'}
+                            </p>
+                          </div>
+
+                          <div className="flex justify-end pt-3 border-t border-zinc-100">
+                            <button
+                              type="submit"
+                              className="px-5 py-2.5 bg-zinc-900 hover:bg-zinc-800 text-white rounded-xl text-xs font-semibold shadow-2xs flex items-center gap-2 cursor-pointer transition-all active:scale-[0.98]"
+                            >
+                              <Save className="w-4 h-4 text-emerald-400" />
+                              <span>Simpan Pengumuman Login</span>
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
+
                 {/* FITUR 2a: PENGATURAN DURASI SESI IDLE & DEFAULT TOKEN SELESAI (ACCORDION SERAGAM) */}
                 <div className="bg-white border border-zinc-200/80 rounded-2xl p-6 shadow-2xs space-y-5">
                   <div className={`flex flex-col sm:flex-row sm:items-center justify-between gap-4 transition-all ${isSessionIdleCardOpen ? 'pb-4 border-b border-zinc-100' : ''}`}>
@@ -14756,166 +14953,6 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                     </div>
                   )}
                 </div>
-                  );
-                })()}
-
-                {/* FITUR 5B: PENGUMUMAN LOGIN PESERTA (POPUP AKSES PERTAMA) */}
-                {(() => {
-                  const defaultAnnText = 'Pastikan gunakan aplikasi browser resmi dari playstore atau app store dan jangan gunakan atau non-aktifkan VPN.';
-                  const annEnabled = Boolean(institution.login_announcement_enabled);
-                  const annText = institution.login_announcement_text !== undefined && institution.login_announcement_text !== null
-                    ? String(institution.login_announcement_text)
-                    : defaultAnnText;
-                  const charCount = Array.from(annText).length;
-                  const appendAnnSnippet = (snippet) => {
-                    isInstitutionDirtyRef.current = true;
-                    const next = Array.from(`${annText}${snippet}`).slice(0, 150).join('');
-                    setInstitution({ ...institution, login_announcement_text: next });
-                  };
-
-                  return (
-                    <div className="bg-white border border-zinc-200/80 rounded-2xl p-6 shadow-2xs space-y-5">
-                      <div className={`flex flex-col sm:flex-row sm:items-center justify-between gap-4 transition-all ${isLoginAnnouncementCardOpen ? 'pb-4 border-b border-zinc-100' : ''}`}>
-                        <div
-                          onClick={() => setIsLoginAnnouncementCardOpen((prev) => !prev)}
-                          className="flex items-center gap-3.5 cursor-pointer select-none group"
-                          title={isLoginAnnouncementCardOpen ? 'Klik untuk menciutkan pengaturan' : 'Klik untuk membuka pengaturan Pengumuman Login Peserta'}
-                        >
-                          <div className="p-2 rounded-xl bg-amber-50 text-amber-700">
-                            <Megaphone className="w-5 h-5" />
-                          </div>
-                          <div>
-                            <div className="flex items-center gap-2 flex-wrap">
-                              <h3 className="text-sm font-semibold text-zinc-900 group-hover:text-amber-700 transition-colors">
-                                Pengumuman Login Peserta
-                              </h3>
-                              <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${annEnabled
-                                  ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
-                                  : 'bg-zinc-100 text-zinc-500 border-zinc-200'
-                                }`}>
-                                {annEnabled ? 'Aktif' : 'Nonaktif'}
-                              </span>
-                            </div>
-                            <p className="text-xs text-zinc-500">
-                              Popup pengumuman kustom yang muncul 1x saat pertama kali membuka halaman login peserta (maks. 150 karakter)
-                            </p>
-                          </div>
-                        </div>
-
-                        <div className="flex items-center gap-2.5 self-start sm:self-auto">
-                          <button
-                            type="button"
-                            role="switch"
-                            aria-checked={annEnabled}
-                            onClick={() => {
-                              isInstitutionDirtyRef.current = true;
-                              setInstitution({ ...institution, login_announcement_enabled: !annEnabled });
-                            }}
-                            className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none ${annEnabled ? 'bg-emerald-600' : 'bg-zinc-300'}`}
-                            title={annEnabled ? 'Nonaktifkan popup pengumuman login' : 'Aktifkan popup pengumuman login'}
-                          >
-                            <span
-                              className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow-xs transition duration-200 ease-in-out ${annEnabled ? 'translate-x-5' : 'translate-x-0'}`}
-                            />
-                          </button>
-
-                          <button
-                            type="button"
-                            onClick={() => setIsLoginAnnouncementCardOpen((prev) => !prev)}
-                            className="p-2 rounded-xl border border-zinc-200 bg-white hover:bg-zinc-100 active:bg-zinc-200 text-zinc-600 hover:text-zinc-900 shadow-2xs transition-all cursor-pointer flex items-center justify-center"
-                            title={isLoginAnnouncementCardOpen ? 'Tutup Pengumuman Login' : 'Buka Pengumuman Login'}
-                            aria-label={isLoginAnnouncementCardOpen ? 'Tutup Pengumuman Login' : 'Buka Pengumuman Login'}
-                          >
-                            {isLoginAnnouncementCardOpen ? <ChevronUp className="w-4 h-4 text-zinc-600" /> : <ChevronDown className="w-4 h-4 text-zinc-600" />}
-                          </button>
-                        </div>
-                      </div>
-
-                      {isLoginAnnouncementCardOpen && (
-                        <div className="pt-2 space-y-4 animate-in fade-in slide-in-from-top-2 duration-200">
-                          <div className="space-y-2">
-                            <div className="flex flex-wrap items-center justify-between gap-2">
-                              <label className="text-xs font-semibold text-zinc-800">
-                                Isi Pengumuman (mendukung paragraf, emoji &amp; daftar nomor)
-                              </label>
-                              <span className={`text-[11px] font-mono font-semibold px-2 py-0.5 rounded-md border ${charCount >= 150
-                                  ? 'bg-rose-50 text-rose-700 border-rose-200'
-                                  : 'bg-zinc-50 text-zinc-600 border-zinc-200'
-                                }`}>
-                                {charCount} / 150 karakter
-                              </span>
-                            </div>
-
-                            {/* Tombol Bantu Format Cepat & Emoji */}
-                            <div className="flex flex-wrap items-center gap-1.5">
-                              {[
-                                { label: '1. Daftar', val: (annText && !annText.endsWith('\n') ? '\n' : '') + '1. ' },
-                                { label: '• Poin', val: (annText && !annText.endsWith('\n') ? '\n' : '') + '• ' },
-                                { label: '📢', val: '📢 ' },
-                                { label: '⚠️', val: '⚠️ ' },
-                                { label: '✅', val: '✅ ' },
-                                { label: '📱', val: '📱 ' },
-                                { label: '🔒', val: '🔒 ' },
-                              ].map((item) => (
-                                <button
-                                  key={item.label}
-                                  type="button"
-                                  disabled={charCount >= 150}
-                                  onClick={() => appendAnnSnippet(item.val)}
-                                  className="px-2 py-1 text-[11px] font-medium bg-zinc-50 hover:bg-zinc-100 border border-zinc-200 rounded-lg text-zinc-700 disabled:opacity-40 cursor-pointer transition-colors"
-                                >
-                                  {item.label}
-                                </button>
-                              ))}
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  isInstitutionDirtyRef.current = true;
-                                  setInstitution({ ...institution, login_announcement_text: defaultAnnText });
-                                }}
-                                className="ml-auto px-2.5 py-1 text-[11px] font-medium bg-amber-50 hover:bg-amber-100 border border-amber-200 rounded-lg text-amber-800 cursor-pointer transition-colors"
-                              >
-                                Kembalikan Teks Default
-                              </button>
-                            </div>
-
-                            <textarea
-                              rows={4}
-                              maxLength={150}
-                              value={annText}
-                              onChange={(e) => {
-                                isInstitutionDirtyRef.current = true;
-                                const clamped = Array.from(e.target.value).slice(0, 150).join('');
-                                setInstitution({ ...institution, login_announcement_text: clamped });
-                              }}
-                              placeholder={defaultAnnText}
-                              className="w-full px-3.5 py-2.5 rounded-xl border border-zinc-300 text-xs text-zinc-800 leading-relaxed focus:outline-none focus:ring-2 focus:ring-amber-500/20 focus:border-amber-500 bg-white resize-none"
-                            />
-                          </div>
-
-                          {/* Pratinjau Langsung Popup */}
-                          <div className="p-3.5 rounded-xl bg-amber-50/70 border border-amber-200/80 space-y-1.5">
-                            <div className="text-[11px] font-bold text-amber-900 flex items-center gap-1.5">
-                              <Megaphone className="w-3.5 h-3.5 text-amber-600" />
-                              <span>Pratinjau Tampilan Popup Login Peserta:</span>
-                            </div>
-                            <p className="text-xs text-amber-950 whitespace-pre-line leading-relaxed bg-white/90 p-3 rounded-lg border border-amber-200/60">
-                              {annText.trim() || '(Teks pengumuman masih kosong)'}
-                            </p>
-                          </div>
-
-                          <div className="flex justify-end pt-3 border-t border-zinc-100">
-                            <button
-                              type="submit"
-                              className="px-5 py-2.5 bg-zinc-900 hover:bg-zinc-800 text-white rounded-xl text-xs font-semibold shadow-2xs flex items-center gap-2 cursor-pointer transition-all active:scale-[0.98]"
-                            >
-                              <Save className="w-4 h-4 text-emerald-400" />
-                              <span>Simpan Pengumuman Login</span>
-                            </button>
-                          </div>
-                        </div>
-                      )}
-                    </div>
                   );
                 })()}
 

@@ -31,6 +31,7 @@ export default function AdminSidebar({
   onLogout,
   isCollapsed = false,
   onToggleCollapse,
+  isGoogleApiActive = false,
 }) {
   const isSuperAdmin = currentUser?.role === 'admin';
 
@@ -59,10 +60,10 @@ export default function AdminSidebar({
       id: 'grades',
       label: 'Rekap Nilai',
       icon: Award,
-      badge: APP_VERSION,
-      badgeColor: 'bg-emerald-100 text-emerald-800 border-emerald-300',
       description: 'Rekapitulasi Nilai & Tarik Data GForm',
       superAdminOnly: false,
+      disabled: !isGoogleApiActive,
+      disabledTooltip: 'Fitur aktif jika mengaktifkan API Form & Sheet pada Pengaturan Admin.',
     },
     {
       id: 'users',
@@ -206,59 +207,75 @@ export default function AdminSidebar({
         {menuItems.map((item) => {
           const Icon = item.icon;
           const isActive = activeTab === item.id;
+          const isDisabled = Boolean(item.disabled);
 
           if (isCollapsed) {
             return (
               <button
                 key={item.id}
-                onClick={() => setActiveTab(item.id)}
-                title={item.label}
-                className={`w-full flex items-center justify-center p-2.5 rounded-xl transition-all duration-200 relative group cursor-pointer ${
-                  isActive
-                    ? 'bg-zinc-900 text-white shadow-xs'
-                    : 'text-zinc-500 hover:text-zinc-900 hover:bg-zinc-100/80'
+                type="button"
+                disabled={isDisabled}
+                onClick={() => !isDisabled && setActiveTab(item.id)}
+                title={isDisabled ? item.disabledTooltip : item.label}
+                className={`w-full flex items-center justify-center p-2.5 rounded-xl transition-all duration-200 relative group ${
+                  isDisabled
+                    ? 'text-zinc-300 bg-zinc-50/70 cursor-not-allowed opacity-60'
+                    : isActive
+                      ? 'bg-zinc-900 text-white shadow-xs cursor-pointer'
+                      : 'text-zinc-500 hover:text-zinc-900 hover:bg-zinc-100/80 cursor-pointer'
                 }`}
               >
                 <Icon className="w-4 h-4 shrink-0" />
-                {item.badge && (
+                {item.badge && !isDisabled && (
                   <span className="absolute top-1.5 right-1.5 w-2 h-2 rounded-full bg-rose-500 ring-2 ring-white"></span>
                 )}
                 {/* Floating Tooltip */}
                 <span className="absolute left-full ml-3 px-2.5 py-1 bg-zinc-900 text-white text-xs font-medium rounded-lg whitespace-nowrap opacity-0 pointer-events-none group-hover:opacity-100 transition-opacity z-50 shadow-md">
-                  {item.label}
+                  {isDisabled ? item.disabledTooltip : item.label}
                 </span>
               </button>
             );
           }
 
           return (
-            <button
-              key={item.id}
-              onClick={() => setActiveTab(item.id)}
-              className={`w-full flex items-center justify-between px-3 py-2.5 rounded-lg text-sm font-medium transition-all duration-200 text-left cursor-pointer ${
-                isActive
-                  ? 'bg-zinc-900 text-white shadow-xs'
-                  : 'text-zinc-600 hover:text-zinc-900 hover:bg-zinc-100/70'
-              }`}
-            >
-              <div className="flex items-center gap-3 min-w-0">
-                <Icon className={`w-4 h-4 shrink-0 ${isActive ? 'text-white' : 'text-zinc-500'}`} />
-                <span className="truncate">{item.label}</span>
-              </div>
-              {item.badge ? (
-                <span
-                  className={`text-[10px] font-semibold px-1.5 py-0.5 rounded-full ${
-                    isActive
-                      ? 'bg-rose-600 text-white border border-rose-500 shadow-xs'
-                      : 'bg-rose-50 text-rose-600 border border-rose-200/60'
-                  }`}
-                >
-                  {item.badge}
-                </span>
-              ) : (
-                isActive && <ChevronRight className="w-3.5 h-3.5 opacity-60" />
+            <div key={item.id} className="relative group">
+              <button
+                type="button"
+                disabled={isDisabled}
+                onClick={() => !isDisabled && setActiveTab(item.id)}
+                title={isDisabled ? item.disabledTooltip : item.description}
+                className={`w-full flex items-center justify-between px-3 py-2.5 rounded-lg text-sm font-medium transition-all duration-200 text-left ${
+                  isDisabled
+                    ? 'text-zinc-400 bg-zinc-50/80 cursor-not-allowed opacity-65'
+                    : isActive
+                      ? 'bg-zinc-900 text-white shadow-xs cursor-pointer'
+                      : 'text-zinc-600 hover:text-zinc-900 hover:bg-zinc-100/70 cursor-pointer'
+                }`}
+              >
+                <div className="flex items-center gap-3 min-w-0">
+                  <Icon className={`w-4 h-4 shrink-0 ${isDisabled ? 'text-zinc-300' : isActive ? 'text-white' : 'text-zinc-500'}`} />
+                  <span className="truncate">{item.label}</span>
+                </div>
+                {item.badge && !isDisabled ? (
+                  <span
+                    className={`text-[10px] font-semibold px-1.5 py-0.5 rounded-full ${
+                      isActive
+                        ? 'bg-rose-600 text-white border border-rose-500 shadow-xs'
+                        : 'bg-rose-50 text-rose-600 border border-rose-200/60'
+                    }`}
+                  >
+                    {item.badge}
+                  </span>
+                ) : (
+                  isActive && !isDisabled && <ChevronRight className="w-3.5 h-3.5 opacity-60" />
+                )}
+              </button>
+              {isDisabled && item.disabledTooltip && (
+                <div className="pointer-events-none opacity-0 group-hover:opacity-100 transition-opacity absolute left-2 right-2 -top-1 -translate-y-full z-50 px-2.5 py-1.5 rounded-lg bg-zinc-900 text-white text-[11px] leading-snug shadow-lg border border-zinc-700">
+                  {item.disabledTooltip}
+                </div>
               )}
-            </button>
+            </div>
           );
         })}
       </nav>

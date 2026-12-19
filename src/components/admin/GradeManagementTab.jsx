@@ -45,6 +45,38 @@ export default function GradeManagementTab({
   // Level 1 State
   const [examSearch, setExamSearch] = useState('');
   const [examGradeFilter, setExamGradeFilter] = useState('ALL');
+  const [allScoresSummary, setAllScoresSummary] = useState([]);
+
+  // Muat ringkasan seluruh nilai saat di Level 1 untuk menampilkan kolom Jumlah (Nilai masuk / Total peserta)
+  useEffect(() => {
+    if (selectedExam) return;
+    let cancelled = false;
+    dbService.getScores()
+      .then((res) => {
+        if (cancelled) return;
+        const list = Array.isArray(res) ? res : (Array.isArray(res?.scores) ? res.scores : []);
+        setAllScoresSummary(list);
+      })
+      .catch(() => {});
+    return () => { cancelled = true; };
+  }, [selectedExam, exams]);
+
+  const scoreCountByExamId = useMemo(() => {
+    const map = new Map();
+    for (const sc of allScoresSummary) {
+      const k = String(sc.exam_session_id || '');
+      if (!k) continue;
+      map.set(k, (map.get(k) || 0) + 1);
+    }
+    return map;
+  }, [allScoresSummary]);
+
+  const getActiveStudentCountForGrade = (gradeLevel) => {
+    const targetGrade = Number(gradeLevel || 0);
+    return (users || []).filter(
+      (u) => u.role === 'student' && u.is_active !== false && (targetGrade === 0 || Number(u.tingkat) === targetGrade)
+    ).length;
+  };
 
   // Level 2 State (Scores)
   const [scores, setScores] = useState([]);
@@ -701,6 +733,7 @@ export default function GradeManagementTab({
                     <th className="px-4 py-3 w-28">Jenjang</th>
                     <th className="px-4 py-3">Mata Pelajaran</th>
                     <th className="px-4 py-3">Judul Sesi Ujian</th>
+                    <th className="px-4 py-3 w-32 text-center">Jumlah</th>
                     <th className="px-4 py-3 w-32 text-center">Status Rekap</th>
                     <th className="px-4 py-3 w-36 text-center">Aksi</th>
                   </tr>
@@ -708,7 +741,7 @@ export default function GradeManagementTab({
                 <tbody className="divide-y divide-zinc-100">
                   {filteredExams.length === 0 ? (
                     <tr>
-                      <td colSpan={6} className="px-4 py-12 text-center text-zinc-400">
+                      <td colSpan={7} className="px-4 py-12 text-center text-zinc-400">
                         <FileSpreadsheet className="w-8 h-8 mx-auto mb-2 text-zinc-300" />
                         <p className="font-semibold text-zinc-600">Tidak ada sesi ujian yang cocok</p>
                         <p className="text-[11px] text-zinc-400 mt-0.5">
@@ -719,6 +752,9 @@ export default function GradeManagementTab({
                   ) : (
                     filteredExams.map((ex, idx) => {
                       const status = ex.score_status || 'draft';
+                      const enteredCount = scoreCountByExamId.get(String(ex.id)) || 0;
+                      const totalGradeStudents = getActiveStudentCountForGrade(ex.grade_level);
+                      const isComplete = totalGradeStudents > 0 && enteredCount >= totalGradeStudents;
                       return (
                         <tr key={ex.id} className="hover:bg-zinc-50/80 transition-colors">
                           <td className="px-4 py-3 text-center font-mono text-zinc-400">
@@ -745,6 +781,18 @@ export default function GradeManagementTab({
                             )}
                           </td>
                           <td className="px-4 py-3 text-center">
+                            <span
+                              className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-[11px] font-mono font-bold border ${
+                                isComplete
+                                  ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                  : 'bg-rose-50 text-rose-700 border-rose-200'
+                              }`}
+                              title={`Nilai masuk: ${enteredCount} dari ${totalGradeStudents} peserta aktif`}
+                            >
+                              {enteredCount} / {totalGradeStudents}
+                            </span>
+                          </td>
+                          <td className="px-4 py-3 text-center">
                             {status === 'draft' ? (
                               <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-amber-50 text-amber-700 border border-amber-200">
                                 <Clock className="w-2.5 h-2.5" /> Draf
@@ -761,17 +809,6 @@ export default function GradeManagementTab({
                           </td>
                           <td className="px-4 py-3 text-center">
                             <div className="flex items-center justify-center gap-1.5">
-                              {onShowDetail && (
-                                <button
-                                  type="button"
-                                  onClick={() => onShowDetail(ex)}
-                                  className="p-1.5 rounded-lg border border-zinc-200 bg-white hover:bg-zinc-100 text-zinc-600 text-xs transition-colors cursor-pointer"
-                                  title="Lihat Detail Sesi Ujian"
-                                >
-                                  <Info className="w-3.5 h-3.5" />
-                                </button>
-                              )}
-
                               <button
                                 type="button"
                                 onClick={() => setSelectedExam(ex)}
@@ -819,16 +856,31 @@ export default function GradeManagementTab({
 
             <div>
               <div className="flex items-center gap-2 flex-wrap">
-                <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-blue-100 text-blue-700">
-                  {selectedExam.subject || 'Mapel'}
-                </span>
                 <h2 className="text-base font-bold text-zinc-900 tracking-tight">
-                  {selectedExam.title}
+                  {selectedExam.subject || 'Mata Pelajaran'}
                 </h2>
+                <span className="px-2.5 py-0.5 rounded-md text-[11px] font-bold bg-blue-100 text-blue-700 border border-blue-200">
+                  {selectedExam.title}
+                </span>
               </div>
-              <p className="text-[11px] text-zinc-500 mt-0.5">
-                Jenjang: <strong>{getGradeLabel(selectedExam.grade_level)}</strong> • Total Respon Tersimpan: <strong>{scores.length}</strong> peserta
-              </p>
+              {(() => {
+                const totalGradeStudents = getActiveStudentCountForGrade(selectedExam.grade_level);
+                const isAllSubmitted = totalGradeStudents > 0 && scores.length >= totalGradeStudents;
+                return (
+                  <p className="text-[11px] text-zinc-500 mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                    <span>Jenjang: <strong className="text-zinc-800">{getGradeLabel(selectedExam.grade_level)}</strong></span>
+                    <span>&bull;</span>
+                    <span>Peserta Ujian: <strong className="text-zinc-800 font-mono">{totalGradeStudents}</strong></span>
+                    <span>&bull;</span>
+                    <span>
+                      Sudah Kirim Jawaban:{' '}
+                      <strong className={`font-mono ${isAllSubmitted ? 'text-emerald-700' : 'text-rose-600'}`}>
+                        {scores.length} / {totalGradeStudents}
+                      </strong>
+                    </span>
+                  </p>
+                );
+              })()}
             </div>
           </div>
 

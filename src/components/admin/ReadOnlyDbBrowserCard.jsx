@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useCallback } from 'react';
-import { Database, ChevronDown, ChevronUp, RefreshCw, ShieldCheck, Lock, ChevronLeft, ChevronRight, Table2 } from 'lucide-react';
+import { Database, ChevronDown, ChevronUp, RefreshCw, ShieldCheck, Lock, ChevronLeft, ChevronRight, Table2, Download } from 'lucide-react';
 import { dbService } from '../../services/dbService';
 
 /**
@@ -18,7 +18,42 @@ export default function ReadOnlyDbBrowserCard() {
   const [pagination, setPagination] = useState({ page: 1, limit: 25, total: 0, totalPages: 1 });
   const [loadingTables, setLoadingTables] = useState(false);
   const [loadingRows, setLoadingRows] = useState(false);
+  const [downloadingLogs, setDownloadingLogs] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
+
+  const handleDownloadSystemErrorLogs = async () => {
+    if (downloadingLogs) return;
+    setDownloadingLogs(true);
+    try {
+      const res = await dbService.getAdminDbBrowserRows({
+        table: 'system_error_logs',
+        page: 1,
+        limit: 500,
+      });
+      const allLogs = Array.isArray(res?.rows) ? res.rows : rows;
+      const auditPayload = {
+        report: 'ExamGuard System Error Audit Log',
+        exported_at: new Date().toISOString(),
+        total_records: allLogs.length,
+        table: 'system_error_logs',
+        logs: allLogs,
+      };
+      const blob = new Blob([JSON.stringify(auditPayload, null, 2)], { type: 'application/json;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      const stamp = new Date().toISOString().replace(/[:T]/g, '-').slice(0, 16);
+      a.href = url;
+      a.download = `examguard-system-error-audit-${stamp}.json`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      setErrorMsg(err?.message || 'Gagal mengunduh log error untuk audit.');
+    } finally {
+      setDownloadingLogs(false);
+    }
+  };
 
   const loadTables = useCallback(async () => {
     setLoadingTables(true);
@@ -150,18 +185,33 @@ export default function ReadOnlyDbBrowserCard() {
               })}
             </div>
 
-            <button
-              type="button"
-              onClick={() => {
-                loadTables();
-                if (selectedTable) loadRows(selectedTable, pagination.page, pagination.limit);
-              }}
-              disabled={loadingTables || loadingRows}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-white border border-zinc-300 text-zinc-700 hover:bg-zinc-50 cursor-pointer disabled:opacity-50"
-            >
-              <RefreshCw className={`w-3.5 h-3.5 ${(loadingTables || loadingRows) ? 'animate-spin' : ''}`} />
-              <span>Segarkan</span>
-            </button>
+            <div className="flex items-center gap-2">
+              {selectedTable === 'system_error_logs' && (
+                <button
+                  type="button"
+                  onClick={handleDownloadSystemErrorLogs}
+                  disabled={downloadingLogs || pagination.total === 0}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-rose-600 hover:bg-rose-700 text-white shadow-2xs cursor-pointer disabled:opacity-50 transition-colors"
+                  title="Unduh seluruh log error dalam format JSON untuk audit & investigasi"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>{downloadingLogs ? 'Mengunduh...' : 'Download Log Error'}</span>
+                </button>
+              )}
+
+              <button
+                type="button"
+                onClick={() => {
+                  loadTables();
+                  if (selectedTable) loadRows(selectedTable, pagination.page, pagination.limit);
+                }}
+                disabled={loadingTables || loadingRows}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-white border border-zinc-300 text-zinc-700 hover:bg-zinc-50 cursor-pointer disabled:opacity-50"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${(loadingTables || loadingRows) ? 'animate-spin' : ''}`} />
+                <span>Segarkan</span>
+              </button>
+            </div>
           </div>
 
           {errorMsg && (
