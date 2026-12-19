@@ -107,6 +107,12 @@ async function main() {
   const importRes = dbApi.bulkImportStudents(synthStudents);
   const allStudents = dbApi.getUsers().filter((u) => u.role === 'student');
   assert.strictEqual(allStudents.length, 1000, 'Harus ada tepat 1.000 peserta sintetis');
+  const adminUser = dbApi.getUsers().find((u) => u.role === 'admin');
+  const adminToken = dbApi.createAuthSession(adminUser.id);
+  const studentTokenMap = new Map();
+  for (const stu of allStudents) {
+    studentTokenMap.set(stu.id, dbApi.createAuthSession(stu.id));
+  }
 
   const exam = dbApi.saveExamSession({
     id: 'exam-load-stage7',
@@ -153,12 +159,15 @@ async function main() {
 
       // A. Mulai ujian serentak + presence ping
       const startResults = await runPooled(cohort, MAX_CONCURRENT_SOCKETS, async (stu, idx) => {
+        const stuToken = studentTokenMap.get(stu.id);
         const r1 = await timedFetch(`/api/db/attempts/${encodeURIComponent(stu.id)}/${encodeURIComponent(exam.id)}/start`, {
           method: 'POST',
+          headers: { 'X-Auth-Token': stuToken },
           body: JSON.stringify({ examToken: 'UJIANTUJUH' }),
         });
         const r2 = await timedFetch('/api/db/presence/ping', {
           method: 'POST',
+          headers: { 'X-Auth-Token': stuToken },
           body: JSON.stringify({
             sessionKey: `load-tab-${stageCount}-${idx}`,
             userId: stu.id,
@@ -177,16 +186,20 @@ async function main() {
 
       // B. Heartbeat serentak + student-state ringan + pembacaan dashboard pengawas paralel
       const proctorReadPromise = Promise.all([
-        timedFetch('/api/db/presence'),
-        timedFetch('/api/db/attempts'),
+        timedFetch('/api/db/presence', { headers: { 'X-Auth-Token': adminToken } }),
+        timedFetch('/api/db/attempts', { headers: { 'X-Auth-Token': adminToken } }),
       ]);
 
       const hbResults = await runPooled(cohort, MAX_CONCURRENT_SOCKETS, async (stu) => {
+        const stuToken = studentTokenMap.get(stu.id);
         const r1 = await timedFetch(`/api/db/attempts/${encodeURIComponent(stu.id)}/${encodeURIComponent(exam.id)}/heartbeat`, {
           method: 'PUT',
+          headers: { 'X-Auth-Token': stuToken },
           body: JSON.stringify({ timeSpentSeconds: 120, latencyMs: 25, attemptRevision: 1 }),
         });
-        const r2 = await timedFetch(`/api/db/student-state/${encodeURIComponent(stu.id)}`);
+        const r2 = await timedFetch(`/api/db/student-state/${encodeURIComponent(stu.id)}`, {
+          headers: { 'X-Auth-Token': stuToken },
+        });
         return [r1, r2];
       });
       const proctorReads = await proctorReadPromise;
@@ -213,13 +226,14 @@ async function main() {
         runPooled(finishCohort, MAX_CONCURRENT_SOCKETS, async (stu) =>
           timedFetch(`/api/db/attempts/${encodeURIComponent(stu.id)}/${encodeURIComponent(exam.id)}/finish`, {
             method: 'POST',
+            headers: { 'X-Auth-Token': studentTokenMap.get(stu.id) },
             body: JSON.stringify({ timeSpentSeconds: 300, attemptRevision: 1 }),
           })
         ),
         runPooled(resetCohort, Math.min(20, MAX_CONCURRENT_SOCKETS), async (stu) =>
           timedFetch(`/api/db/attempts/${encodeURIComponent(stu.id)}/${encodeURIComponent(exam.id)}/reset-work`, {
             method: 'PUT',
-            headers: { 'X-ExamGuard-Role': 'admin' },
+            headers: { 'X-Auth-Token': adminToken },
             body: JSON.stringify({}),
           })
         ),

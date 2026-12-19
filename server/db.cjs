@@ -18,8 +18,9 @@
 
 'use strict';
 
-const path = require('path');
-const fs   = require('fs');
+const path   = require('path');
+const fs     = require('fs');
+const crypto = require('crypto');
 const { validateParticipants } = require('./participant-validation.cjs');
 const { verifyGoogleCredential, setCustomGoogleVerifier } = require('./google-sso.cjs');
 
@@ -216,6 +217,13 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS idx_users_role     ON users(role);
   CREATE INDEX IF NOT EXISTS idx_users_nisn     ON users(nisn);
   CREATE INDEX IF NOT EXISTS idx_users_username ON users(username);
+
+  CREATE TABLE IF NOT EXISTS auth_sessions (
+    token_hash      TEXT PRIMARY KEY,
+    user_id         TEXT NOT NULL,
+    expires_at      INTEGER NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_auth_sessions_expires ON auth_sessions(expires_at);
 
   CREATE TABLE IF NOT EXISTS exam_sessions (
     id              TEXT PRIMARY KEY,
@@ -487,7 +495,7 @@ try {
 try {
   rawDb.exec(`ALTER TABLE institution ADD COLUMN student_idle_timeout_minutes INTEGER NOT NULL DEFAULT 15;`);
 } catch (_) {}
-// Migration Fraud Defense (Google Cloud): project_id & file verifikasi domain
+// Migration Google Cloud Fraud Defense: project_id & file verifikasi domain
 try {
   rawDb.exec(`ALTER TABLE institution ADD COLUMN recaptcha_project_id TEXT DEFAULT '';`);
 } catch (_) {}
@@ -496,6 +504,14 @@ try {
 } catch (_) {}
 try {
   rawDb.exec(`ALTER TABLE institution ADD COLUMN recaptcha_verify_content TEXT DEFAULT '';`);
+} catch (_) {}
+// Migration Pengumuman Login Peserta (default OFF + teks standar maks 150 karakter)
+const DEFAULT_LOGIN_ANNOUNCEMENT_TEXT = 'Pastikan gunakan aplikasi browser resmi dari playstore atau app store dan jangan gunakan atau non-aktifkan VPN.';
+try {
+  rawDb.exec(`ALTER TABLE institution ADD COLUMN login_announcement_enabled INTEGER NOT NULL DEFAULT 0;`);
+} catch (_) {}
+try {
+  rawDb.exec(`ALTER TABLE institution ADD COLUMN login_announcement_text TEXT NOT NULL DEFAULT 'Pastikan gunakan aplikasi browser resmi dari playstore atau app store dan jangan gunakan atau non-aktifkan VPN.';`);
 } catch (_) {}
 try {
   rawDb.exec(`
@@ -631,7 +647,11 @@ function rowToInstitution(r) {
     recaptcha_project_id: r.recaptcha_project_id || '',
     recaptcha_verify_filename: r.recaptcha_verify_filename || '',
     recaptcha_verify_content: r.recaptcha_verify_content || '',
-    max_violations: Number(r.max_violations) || 3,
+    login_announcement_enabled: intToBool(r.login_announcement_enabled),
+    login_announcement_text: (r.login_announcement_text !== undefined && r.login_announcement_text !== null)
+      ? String(r.login_announcement_text)
+      : DEFAULT_LOGIN_ANNOUNCEMENT_TEXT,
+    max_violations: (r.max_violations !== undefined && r.max_violations !== null && r.max_violations !== '') ? Math.max(0, Number(r.max_violations)) : 3,
     updated_at: r.updated_at,
   };
 }
@@ -863,12 +883,12 @@ const stmts = {
   getExamSessionById:   db.prepare('SELECT * FROM exam_sessions WHERE id=?'),
   insertExamSession: db.prepare(`
     INSERT INTO exam_sessions (id,subject,title,session_group,description,grade_level,
-      is_active,is_archived,gform_base_url,respon_base_url,exam_token,finish_token,
-      start_time,end_time,duration_minutes,auto_show_start_token,finish_token_lead_minutes,
+      is_active,is_archived,gform_base_url,respon_base_url,gform_api_id,require_gform_submit_verify,valid_question_count,
+      exam_token,finish_token,start_time,end_time,duration_minutes,auto_show_start_token,finish_token_lead_minutes,
       score_max,score_weight,score_formula,score_status,created_at,updated_at)
     VALUES (@id,@subject,@title,@session_group,@description,@grade_level,
-      @is_active,@is_archived,@gform_base_url,@respon_base_url,@exam_token,@finish_token,
-      @start_time,@end_time,@duration_minutes,@auto_show_start_token,@finish_token_lead_minutes,
+      @is_active,@is_archived,@gform_base_url,@respon_base_url,@gform_api_id,@require_gform_submit_verify,@valid_question_count,
+      @exam_token,@finish_token,@start_time,@end_time,@duration_minutes,@auto_show_start_token,@finish_token_lead_minutes,
       @score_max,@score_weight,@score_formula,@score_status,@created_at,@updated_at)
   `),
   updateExamSession: db.prepare(`
@@ -876,6 +896,7 @@ const stmts = {
       subject=@subject,title=@title,session_group=@session_group,description=@description,
       grade_level=@grade_level,is_active=@is_active,is_archived=@is_archived,
       gform_base_url=@gform_base_url,respon_base_url=@respon_base_url,
+      gform_api_id=@gform_api_id,require_gform_submit_verify=@require_gform_submit_verify,valid_question_count=@valid_question_count,
       exam_token=@exam_token,finish_token=@finish_token,
       start_time=@start_time,end_time=@end_time,duration_minutes=@duration_minutes,
       auto_show_start_token=@auto_show_start_token,finish_token_lead_minutes=@finish_token_lead_minutes,
@@ -1136,6 +1157,13 @@ const dbApi = {
     }
     if (data.recaptcha_verified_origin !== undefined) {
       db.prepare("UPDATE institution SET recaptcha_verified_origin = ? WHERE id = 'singleton'").run(String(data.recaptcha_verified_origin || '').trim());
+    }
+    if (data.login_announcement_enabled !== undefined) {
+      db.prepare("UPDATE institution SET login_announcement_enabled = ? WHERE id = 'singleton'").run(boolToInt(data.login_announcement_enabled));
+    }
+    if (data.login_announcement_text !== undefined) {
+      const clampedText = Array.from(String(data.login_announcement_text ?? '')).slice(0, 150).join('');
+      db.prepare("UPDATE institution SET login_announcement_text = ? WHERE id = 'singleton'").run(clampedText);
     }
     return this.getInstitution();
   },
@@ -1504,6 +1532,9 @@ const dbApi = {
     if (!stu.is_active) {
       return { success: false, statusCode: 403, message: 'Akun peserta dinonaktifkan.' };
     }
+    if (!stu.is_verified) {
+      return { success: false, statusCode: 403, message: 'Akun peserta belum diverifikasi oleh panitia ujian sekolah.' };
+    }
 
     const inst = this.getInstitution() || {};
     const verified = await verifyGoogleCredential({
@@ -1786,17 +1817,37 @@ const dbApi = {
       ? Boolean(data.auto_show_start_token)
       : (existing ? existing.auto_show_start_token !== false : true);
 
+    const parsedGrade = parseInt(data.grade_level, 10);
+    const safeGradeLevel = Number.isNaN(parsedGrade)
+      ? (existing ? Number(existing.grade_level) : 12)
+      : parsedGrade;
+
+    const nextApiId = data.gform_api_id !== undefined
+      ? safeStr(data.gform_api_id, '').trim()
+      : (existing?.gform_api_id || '');
+    const nextRequireVerify = nextApiId
+      ? (data.require_gform_submit_verify !== undefined
+          ? boolToInt(data.require_gform_submit_verify)
+          : boolToInt(existing?.require_gform_submit_verify || false))
+      : 0;
+    const nextValidQ = data.valid_question_count !== undefined
+      ? Math.max(0, parseInt(data.valid_question_count, 10) || 0)
+      : Math.max(0, Number(existing?.valid_question_count) || 0);
+
     const payload = {
       id,
       subject: safeStr(data.subject, 'Mata Pelajaran Umum').trim(),
       title: safeStr(data.title, '').trim(),
       session_group: safeStr(data.session_group, 'Asesmen Tengah Semester (ATS)').trim(),
       description: safeStr(data.description, '').trim(),
-      grade_level: parseInt(data.grade_level, 10) || 12,
+      grade_level: safeGradeLevel,
       is_active: boolToInt(data.is_active !== undefined ? data.is_active : true),
       is_archived: boolToInt(data.is_archived || false),
       gform_base_url: safeStr(data.gform_base_url, '').trim(),
       respon_base_url: safeStr(data.respon_base_url, '').trim(),
+      gform_api_id: nextApiId,
+      require_gform_submit_verify: nextRequireVerify,
+      valid_question_count: nextValidQ,
       exam_token: rawExamToken,
       finish_token: rawFinishToken,
       start_time: safeStr(data.start_time, '').trim(),
@@ -1817,17 +1868,6 @@ const dbApi = {
     } else {
       stmts.insertExamSession.run(payload);
     }
-    const nextApiId = data.gform_api_id !== undefined
-      ? safeStr(data.gform_api_id, '').trim()
-      : (existing?.gform_api_id || '');
-    const nextRequireVerify = data.require_gform_submit_verify !== undefined
-      ? boolToInt(data.require_gform_submit_verify)
-      : boolToInt(existing?.require_gform_submit_verify || false);
-    const nextValidQ = data.valid_question_count !== undefined
-      ? Math.max(0, parseInt(data.valid_question_count, 10) || 0)
-      : Math.max(0, Number(existing?.valid_question_count) || 0);
-    db.prepare('UPDATE exam_sessions SET gform_api_id = ?, require_gform_submit_verify = ?, valid_question_count = ? WHERE id = ?')
-      .run(nextApiId, nextRequireVerify, nextValidQ, id);
     // Hitung ulang score_final seluruh skor sesi (jika masih draft) agar selalu sinkron dengan Skor Max & Bobot terbaru
     if ((payload.score_status || 'draft') === 'draft') {
       this.recalculateExamScores(id);
@@ -2022,7 +2062,10 @@ const dbApi = {
     ) {
       return { stale: true, attempt, message: 'Sesi ujian telah diperbarui atau direset oleh pengawas.' };
     }
-    stmts.updateAttemptTime.run({ id: attempt.id, time_spent_seconds: timeSpentSeconds, updated_at: new Date().toISOString() });
+    const prevSpent = Number(attempt.time_spent_seconds) || 0;
+    const elapsedServer = attempt.started_at ? Math.max(0, Math.floor((Date.now() - new Date(attempt.started_at).getTime()) / 1000)) : 0;
+    const safeSpent = Math.max(prevSpent, elapsedServer, Math.max(0, Number(timeSpentSeconds) || 0));
+    stmts.updateAttemptTime.run({ id: attempt.id, time_spent_seconds: safeSpent, updated_at: new Date().toISOString() });
     return this.getAttempt(studentId, examSessionId);
   },
 
@@ -2043,7 +2086,10 @@ const dbApi = {
       return { stale: true, attempt, message: 'Heartbeat ditolak karena sesi ujian telah selesai atau direset oleh pengawas.' };
     }
     const now = new Date().toISOString();
-    const timeSpent = timeSpentSeconds !== undefined && timeSpentSeconds !== null ? Number(timeSpentSeconds) : attempt.time_spent_seconds;
+    const prevSpent = Number(attempt.time_spent_seconds) || 0;
+    const elapsedServer = attempt.started_at ? Math.max(0, Math.floor((Date.now() - new Date(attempt.started_at).getTime()) / 1000)) : 0;
+    const reqSpent = timeSpentSeconds !== undefined && timeSpentSeconds !== null ? Math.max(0, Number(timeSpentSeconds) || 0) : prevSpent;
+    const timeSpent = Math.max(prevSpent, elapsedServer, reqSpent);
     const ping = latencyMs !== undefined && latencyMs !== null ? Math.round(Number(latencyMs)) : attempt.ping_latency_ms;
     db.prepare(`
       UPDATE student_attempts
@@ -2216,6 +2262,15 @@ const dbApi = {
           stale: true,
           attempt: existing,
           message: 'Pekerjaan telah direset pengawas sebelum selesai disimpan.',
+        };
+      }
+
+      if (existing.status === 'LOCKED') {
+        return {
+          success: false,
+          statusCode: 403,
+          attempt: existing,
+          message: 'Layar ujian sedang terkunci. Minta pengawas membuka kunci terlebih dahulu sebelum menyelesaikan ujian.',
         };
       }
 
@@ -2779,7 +2834,7 @@ const dbApi = {
   // ── Presence & Server Idle Expiry (Tahap 4) ───────────────────────────────
   // Heartbeat otomatis (~20s ber-jitter) terpisah dari last_activity_at (interaksi nyata).
   // Offline threshold = 75 detik; tab ganda dideduplikasi berdasarkan user_id.
-  pingPresence({ userId, role = 'student', sessionKey, currentView = 'portal', examSessionId = null, lastActivityAt = null, nowMs = Date.now() }) {
+  pingPresence({ userId, role = 'student', sessionKey, currentView = 'portal', examSessionId = null, lastActivityAt = null, idleElapsedMs = null, nowMs = Date.now() }) {
     if (!userId || !sessionKey) {
       return { success: false, message: 'userId dan sessionKey wajib diisi.' };
     }
@@ -2800,10 +2855,13 @@ const dbApi = {
     }
     const activityTs = parsedActivity > 0 ? parsedActivity : nowMs;
     const view = String(currentView || 'portal');
+    const parsedIdleElapsed = idleElapsedMs !== null && idleElapsedMs !== undefined && Number.isFinite(Number(idleElapsedMs)) && Number(idleElapsedMs) >= 0
+      ? Number(idleElapsedMs)
+      : Math.max(0, nowMs - activityTs);
 
     // Kebijakan idle terpisah pada halaman soal (iframe Google Form lintas-domain):
     // jangan tandai idle saat peserta sedang membuka halaman soal ('exam').
-    if (view !== 'exam' && (nowMs - activityTs) >= limitMs) {
+    if (view !== 'exam' && parsedIdleElapsed >= limitMs) {
       db.prepare('DELETE FROM user_presence WHERE session_key = ?').run(String(sessionKey));
       return {
         success: false,
@@ -3224,14 +3282,17 @@ const dbApi = {
         markAttemptStmt.run(subTime, matchedUser.id, examSessionId);
       }
 
-      if (canWriteScores && resp.totalScore !== null && resp.totalScore !== undefined && !Number.isNaN(Number(resp.totalScore))) {
+      if (canWriteScores) {
         const scoreEmail = email || matchedUser?.google_email || matchedUser?.email || matchedUser?.nisn || resp.responseId || '';
+        const rawScoreVal = (resp.totalScore !== null && resp.totalScore !== undefined && !Number.isNaN(Number(resp.totalScore)))
+          ? Number(resp.totalScore)
+          : 0;
         if (scoreEmail) {
           this.saveScore({
             exam_session_id: examSessionId,
             student_id: matchedUser ? matchedUser.id : null,
             student_email: scoreEmail,
-            score_raw: Number(resp.totalScore),
+            score_raw: rawScoreVal,
             score_max: exam.score_max || 100,
             submission_time: subTime,
             source: 'gform',
@@ -3330,6 +3391,169 @@ const dbApi = {
       exam,
       defaultSheetTitle: `Rekap_${(exam.subject || exam.title || 'Ujian').slice(0, 40)}`,
       rows,
+    };
+  },
+
+  // ── Autentikasi Sesi & Sanitasi Berbasis Peran (Step 2 Security Hardening) ──
+  createAuthSession(userId) {
+    if (!userId) return '';
+    const rawToken = crypto.randomBytes(32).toString('hex');
+    const tokenHash = crypto.createHash('sha256').update(rawToken).digest('hex');
+    const nowSec = Math.floor(Date.now() / 1000);
+    const expiresAt = nowSec + 12 * 3600;
+    try {
+      db.prepare('DELETE FROM auth_sessions WHERE expires_at <= ?').run(nowSec);
+      db.prepare('INSERT OR REPLACE INTO auth_sessions (token_hash, user_id, expires_at) VALUES (?, ?, ?)').run(tokenHash, String(userId), expiresAt);
+    } catch { }
+    return rawToken;
+  },
+
+  resolveAuthSession(rawToken) {
+    const clean = String(rawToken || '').trim();
+    if (!clean) return null;
+    try {
+      const tokenHash = crypto.createHash('sha256').update(clean).digest('hex');
+      const nowSec = Math.floor(Date.now() / 1000);
+      const row = db.prepare('SELECT user_id, expires_at FROM auth_sessions WHERE token_hash = ? AND expires_at > ? LIMIT 1').get(tokenHash, nowSec);
+      if (!row || !row.user_id) return null;
+      const user = this.getUserById(row.user_id);
+      if (!user || !user.is_active) return null;
+      return { userId: user.id, role: user.role, user };
+    } catch {
+      return null;
+    }
+  },
+
+  revokeAuthSession(rawToken) {
+    const clean = String(rawToken || '').trim();
+    if (!clean) return true;
+    try {
+      const tokenHash = crypto.createHash('sha256').update(clean).digest('hex');
+      db.prepare('DELETE FROM auth_sessions WHERE token_hash = ?').run(tokenHash);
+    } catch { }
+    return true;
+  },
+
+  sanitizeUserForCaller(user, callerRole = null) {
+    if (!user) return null;
+    if (callerRole === 'admin' || callerRole === 'proctor') {
+      return user;
+    }
+    return {
+      ...user,
+      password: '',
+      login_token: '',
+    };
+  },
+
+  authenticateCredentials(username, password, deviceId = '') {
+    const trimmed = String(username || '').trim();
+    const rawPass = String(password || '');
+    if (!trimmed || !rawPass) {
+      return { ok: false, statusCode: 400, error: 'Nama pengguna dan kata sandi wajib diisi.' };
+    }
+    const row = db.prepare(
+      "SELECT * FROM users WHERE LOWER(username) = LOWER(?) OR (role = 'student' AND ? <> '' AND (nisn = ? OR nomor_ujian = ?)) ORDER BY LOWER(username) = LOWER(?) DESC LIMIT 1"
+    ).get(trimmed, trimmed, trimmed, trimmed, trimmed);
+    const user = rowToUser(row);
+    if (!user) {
+      return { ok: false, statusCode: 401, error: 'Nama pengguna atau password salah.' };
+    }
+    const expectedPw = user.password || (user.role === 'admin' ? 'admin' : user.role === 'proctor' ? 'proktor' : (user.nis || user.nisn || '123456'));
+    if (rawPass !== String(expectedPw)) {
+      return { ok: false, statusCode: 401, error: 'Nama pengguna atau password salah.' };
+    }
+    if (!user.is_active) {
+      return { ok: false, statusCode: 403, error: 'Akun Anda dinonaktifkan oleh pihak sekolah. Hubungi proctor/admin.' };
+    }
+    if (user.role === 'student' && !user.is_verified) {
+      return { ok: false, statusCode: 403, error: 'Akun Anda belum diverifikasi oleh panitia ujian sekolah.' };
+    }
+
+    const inst = this.getInstitution() || {};
+    const cleanDeviceId = String(deviceId || '').trim();
+    if (user.role === 'student' && inst.lock_device_enabled !== false && cleanDeviceId) {
+      if (user.active_device_id && user.active_device_id !== cleanDeviceId) {
+        return {
+          ok: false,
+          statusCode: 403,
+          code: 'DEVICE_LOCKED',
+          error: `Akun terkunci di perangkat lain (${user.active_device_id}). Sesuai kebijakan sekolah, akun Anda terikat pada 1 perangkat. Silakan temui pengawas ujian untuk "Reset Login Perangkat".`,
+        };
+      }
+    }
+
+    const token = this.createAuthSession(user.id);
+    return {
+      ok: true,
+      success: true,
+      statusCode: 200,
+      token,
+      role: user.role,
+      user: this.sanitizeUserForCaller(user, user.role),
+    };
+  },
+
+  authenticateQrToken(loginToken, deviceId = '') {
+    const cleanToken = String(loginToken || '').trim();
+    if (!cleanToken) {
+      return { ok: false, statusCode: 400, error: 'Token QR Code tidak valid.' };
+    }
+    const row = db.prepare("SELECT * FROM users WHERE login_token = ? AND role = 'student' LIMIT 1").get(cleanToken);
+    const user = rowToUser(row);
+    if (!user) {
+      return { ok: false, statusCode: 401, error: 'QR Code / Token kartu ujian tidak dikenali oleh sistem.' };
+    }
+    if (!user.is_active) {
+      return { ok: false, statusCode: 403, error: 'Akun peserta Anda dinonaktifkan oleh pihak sekolah.' };
+    }
+    if (!user.is_verified) {
+      return { ok: false, statusCode: 403, error: 'Akun peserta Anda belum diverifikasi oleh panitia ujian sekolah.' };
+    }
+    const inst = this.getInstitution() || {};
+    const cleanDeviceId = String(deviceId || '').trim();
+    if (inst.lock_device_enabled !== false && cleanDeviceId) {
+      if (user.active_device_id && user.active_device_id !== cleanDeviceId) {
+        return {
+          ok: false,
+          statusCode: 403,
+          code: 'DEVICE_LOCKED',
+          error: `Akun terkunci di perangkat lain (${user.active_device_id}). Silakan lapor pengawas ujian untuk "Reset Login Perangkat".`,
+        };
+      }
+    }
+    const token = this.createAuthSession(user.id);
+    return {
+      ok: true,
+      success: true,
+      statusCode: 200,
+      token,
+      role: user.role,
+      user: this.sanitizeUserForCaller(user, user.role),
+    };
+  },
+
+  changeStudentPasswordServer(studentId, oldPassword, newPassword) {
+    const user = this.getUserById(studentId);
+    if (!user || user.role !== 'student') {
+      return { success: false, statusCode: 404, message: 'Data peserta tidak ditemukan.' };
+    }
+    const expected = String(user.password || user.nis || user.nisn || '123456');
+    if (String(oldPassword || '') !== expected) {
+      return { success: false, statusCode: 400, message: 'Kata sandi saat ini tidak cocok. Silakan periksa kembali.' };
+    }
+    const cleanNew = String(newPassword || '').trim();
+    if (cleanNew.length < 6) {
+      return { success: false, statusCode: 400, message: 'Kata sandi baru minimal 6 karakter.' };
+    }
+    const nowIso = new Date().toISOString();
+    db.prepare('UPDATE users SET password = ?, updated_at = ? WHERE id = ?').run(cleanNew, nowIso, studentId);
+    const updated = this.getUserById(studentId);
+    return {
+      success: true,
+      statusCode: 200,
+      message: 'Kata sandi berhasil diperbarui.',
+      user: this.sanitizeUserForCaller(updated, 'student'),
     };
   },
 

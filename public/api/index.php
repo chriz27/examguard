@@ -378,6 +378,9 @@ function initDatabaseSchema(PDO $pdo) {
     try { $pdo->exec("ALTER TABLE institution ADD COLUMN recaptcha_project_id TEXT DEFAULT ''"); } catch (Exception $e) {}
     try { $pdo->exec("ALTER TABLE institution ADD COLUMN recaptcha_verify_filename TEXT DEFAULT ''"); } catch (Exception $e) {}
     try { $pdo->exec("ALTER TABLE institution ADD COLUMN recaptcha_verify_content TEXT DEFAULT ''"); } catch (Exception $e) {}
+    // Migration Pengumuman Login Peserta (default OFF + teks standar maks 150 karakter)
+    try { $pdo->exec("ALTER TABLE institution ADD COLUMN login_announcement_enabled INTEGER NOT NULL DEFAULT 0"); } catch (Exception $e) {}
+    try { $pdo->exec("ALTER TABLE institution ADD COLUMN login_announcement_text TEXT NOT NULL DEFAULT 'Pastikan gunakan aplikasi browser resmi dari playstore atau app store dan jangan gunakan atau non-aktifkan VPN.'"); } catch (Exception $e) {}
     try {
         $pdo->exec("
             CREATE TABLE IF NOT EXISTS user_presence (
@@ -472,6 +475,10 @@ function rowToInstitution($r) {
         'recaptcha_project_id' => $r['recaptcha_project_id'] ?? '',
         'recaptcha_verify_filename' => $r['recaptcha_verify_filename'] ?? '',
         'recaptcha_verify_content' => $r['recaptcha_verify_content'] ?? '',
+        'login_announcement_enabled' => intToBool($r['login_announcement_enabled'] ?? 0),
+        'login_announcement_text' => array_key_exists('login_announcement_text', $r) && $r['login_announcement_text'] !== null
+            ? (string)$r['login_announcement_text']
+            : 'Pastikan gunakan aplikasi browser resmi dari playstore atau app store dan jangan gunakan atau non-aktifkan VPN.',
         'max_violations' => (int)($r['max_violations'] ?? 3),
         'updated_at' => $r['updated_at']
     ];
@@ -792,7 +799,7 @@ $body = json_decode(file_get_contents('php://input'), true) ?: [];
 
 // ── Autentikasi: role HANYA berasal dari sesi di server ─────
 $pdo->exec("CREATE TABLE IF NOT EXISTS auth_sessions (token_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL, expires_at INTEGER NOT NULL)");
-$authToken = $_SERVER['HTTP_X_AUTH_TOKEN'] ?? '';
+$authToken = $_SERVER['HTTP_X_AUTH_TOKEN'] ?? (($endpoint === 'presence/logout' && !empty($body['authToken'])) ? (string)$body['authToken'] : '');
 $callerRole = null;
 if ($authToken !== '') {
     $st = $pdo->prepare("SELECT u.id, u.role FROM auth_sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ? AND s.expires_at > ? AND u.is_active = 1");
@@ -837,6 +844,7 @@ try {
     if ($endpoint === 'auth/login' && $method === 'POST') {
         $username = trim((string)($body['username'] ?? ''));
         $password = (string)($body['password'] ?? '');
+        $deviceId = trim((string)($body['deviceId'] ?? ($body['device_id'] ?? '')));
         $st = $pdo->prepare("SELECT * FROM users WHERE LOWER(username) = LOWER(?) OR (role = 'student' AND ? <> '' AND (nisn = ? OR nomor_ujian = ?)) ORDER BY LOWER(username) = LOWER(?) DESC LIMIT 1");
         $st->execute([$username, $username, $username, $username, $username]);
         $u = $st->fetch();
@@ -847,6 +855,16 @@ try {
             sleep(1);
             sendJson(['error' => 'Nama pengguna atau password salah, atau akun nonaktif.'], 401);
         }
+        if ($u['role'] === 'student' && !intToBool($u['is_verified'])) {
+            sendJson(['error' => 'Akun Anda belum diverifikasi oleh panitia ujian sekolah.'], 403);
+        }
+        if ($u['role'] === 'student' && $deviceId !== '') {
+            $instRow = $pdo->query("SELECT lock_device_enabled FROM institution WHERE id = 'singleton'")->fetch();
+            $lockEnabled = !$instRow || !isset($instRow['lock_device_enabled']) || intToBool($instRow['lock_device_enabled']);
+            if ($lockEnabled && !empty($u['active_device_id']) && (string)$u['active_device_id'] !== $deviceId) {
+                sendJson(['code' => 'DEVICE_LOCKED', 'error' => "Akun terkunci di perangkat lain ({$u['active_device_id']}). Sesuai kebijakan sekolah, akun Anda terikat pada 1 perangkat. Silakan temui pengawas ujian untuk \"Reset Login Perangkat\"."], 403);
+            }
+        }
         // Password staf lama (teks polos) otomatis di-hash saat login pertama
         if (!$isHash && $u['role'] !== 'student') {
             $pdo->prepare("UPDATE users SET password = ? WHERE id = ?")->execute([password_hash($password, PASSWORD_DEFAULT), $u['id']]);
@@ -854,7 +872,44 @@ try {
         $token = bin2hex(random_bytes(32));
         $pdo->prepare("DELETE FROM auth_sessions WHERE expires_at <= ?")->execute([time()]);
         $pdo->prepare("INSERT INTO auth_sessions (token_hash, user_id, expires_at) VALUES (?, ?, ?)")->execute([hash('sha256', $token), $u['id'], time() + 12 * 3600]);
-        sendJson(['success' => true, 'token' => $token, 'role' => $u['role']]);
+        $safeUser = rowToUser($u);
+        $safeUser['password'] = '';
+        if ($u['role'] === 'student') $safeUser['login_token'] = '';
+        sendJson(['success' => true, 'ok' => true, 'token' => $token, 'role' => $u['role'], 'user' => $safeUser]);
+    }
+    if ($endpoint === 'auth/qr-login' && $method === 'POST') {
+        $loginToken = trim((string)($body['loginToken'] ?? ($body['token'] ?? '')));
+        $deviceId = trim((string)($body['deviceId'] ?? ($body['device_id'] ?? '')));
+        if ($loginToken === '') {
+            sendJson(['ok' => false, 'error' => 'Token QR Code tidak valid.'], 400);
+        }
+        $st = $pdo->prepare("SELECT * FROM users WHERE login_token = ? AND role = 'student' LIMIT 1");
+        $st->execute([$loginToken]);
+        $u = $st->fetch();
+        if (!$u) {
+            sleep(1);
+            sendJson(['ok' => false, 'error' => 'QR Code / Token kartu ujian tidak dikenali oleh sistem.'], 401);
+        }
+        if (!intToBool($u['is_active'])) {
+            sendJson(['ok' => false, 'error' => 'Akun peserta Anda dinonaktifkan oleh pihak sekolah.'], 403);
+        }
+        if (!intToBool($u['is_verified'])) {
+            sendJson(['ok' => false, 'error' => 'Akun peserta Anda belum diverifikasi oleh panitia ujian sekolah.'], 403);
+        }
+        if ($deviceId !== '') {
+            $instRow = $pdo->query("SELECT lock_device_enabled FROM institution WHERE id = 'singleton'")->fetch();
+            $lockEnabled = !$instRow || !isset($instRow['lock_device_enabled']) || intToBool($instRow['lock_device_enabled']);
+            if ($lockEnabled && !empty($u['active_device_id']) && (string)$u['active_device_id'] !== $deviceId) {
+                sendJson(['ok' => false, 'code' => 'DEVICE_LOCKED', 'error' => "Akun terkunci di perangkat lain ({$u['active_device_id']}). Silakan lapor pengawas ujian untuk \"Reset Login Perangkat\"."], 403);
+            }
+        }
+        $token = bin2hex(random_bytes(32));
+        $pdo->prepare("DELETE FROM auth_sessions WHERE expires_at <= ?")->execute([time()]);
+        $pdo->prepare("INSERT INTO auth_sessions (token_hash, user_id, expires_at) VALUES (?, ?, ?)")->execute([hash('sha256', $token), $u['id'], time() + 12 * 3600]);
+        $safeUser = rowToUser($u);
+        $safeUser['password'] = '';
+        $safeUser['login_token'] = '';
+        sendJson(['success' => true, 'ok' => true, 'token' => $token, 'role' => $u['role'], 'user' => $safeUser]);
     }
     if ($endpoint === 'auth/logout' && $method === 'POST') {
         $pdo->prepare("DELETE FROM auth_sessions WHERE token_hash = ?")->execute([hash('sha256', $authToken)]);
@@ -1020,9 +1075,12 @@ try {
     }
 
     if ($endpoint === 'auth/google-link' && $method === 'POST') {
+        if (!$callerRole) {
+            sendJson(['success' => false, 'message' => 'Autentikasi diperlukan untuk menautkan akun Google.'], 401);
+        }
         $targetUserId = trim((string)($body['userId'] ?? $body['user_id'] ?? ''));
-        if ($callerRole === 'student' && $callerUserId) {
-            $targetUserId = (string)$callerUserId;
+        if ($callerRole === 'student' && $callerId) {
+            $targetUserId = (string)$callerId;
         }
         if ($targetUserId === '') {
             sendJson(['success' => false, 'message' => 'ID peserta wajib disertakan.'], 400);
@@ -1032,6 +1090,7 @@ try {
         $stuRow = $st->fetch();
         if (!$stuRow) sendJson(['success' => false, 'message' => 'Data peserta tidak ditemukan.'], 404);
         if (!intToBool($stuRow['is_active'])) sendJson(['success' => false, 'message' => 'Akun peserta dinonaktifkan.'], 403);
+        if (!intToBool($stuRow['is_verified'])) sendJson(['success' => false, 'message' => 'Akun peserta belum diverifikasi oleh panitia ujian sekolah.'], 403);
 
         $instRow = $pdo->query("SELECT * FROM institution WHERE id = 'singleton'")->fetch();
         $inst = $instRow ? rowToInstitution($instRow) : [];
@@ -1063,13 +1122,7 @@ try {
         $pdo->prepare("UPDATE users SET google_linked = 1, google_id = ?, google_email = ?, google_linked_at = datetime('now'), updated_at = datetime('now') WHERE id = ?")
             ->execute([$sub, $email, $stuRow['id']]);
         $updated = $pdo->query("SELECT * FROM users WHERE id = " . $pdo->quote($stuRow['id']))->fetch();
-        $token = null;
-        if (!$callerRole) {
-            $token = bin2hex(random_bytes(32));
-            $pdo->prepare("DELETE FROM auth_sessions WHERE expires_at <= ?")->execute([time()]);
-            $pdo->prepare("INSERT INTO auth_sessions (token_hash, user_id, expires_at) VALUES (?, ?, ?)")->execute([hash('sha256', $token), $stuRow['id'], time() + 12 * 3600]);
-        }
-        sendJson(['success' => true, 'user' => rowToUser($updated), 'token' => $token, 'verifiedEmail' => $email]);
+        sendJson(['success' => true, 'user' => rowToUser($updated), 'verifiedEmail' => $email]);
     }
 
     if ($endpoint === 'auth/google-admin-verify' && $method === 'POST') {
@@ -1102,6 +1155,26 @@ try {
             'institution' => $freshInst,
             'verifiedEmail' => $verified['profile']['email'],
             'verifiedName' => $verified['profile']['name'],
+        ]);
+    }
+
+    if ($endpoint === 'auth/me' && $method === 'GET') {
+        if ($callerRole === null || !$callerId) {
+            sendJson(['authenticated' => false, 'message' => 'Sesi tidak valid atau telah berakhir.'], 401);
+        }
+        $stMe = $pdo->prepare("SELECT * FROM users WHERE id = ? LIMIT 1");
+        $stMe->execute([$callerId]);
+        $uMe = $stMe->fetch();
+        if (!$uMe) {
+            sendJson(['authenticated' => false, 'message' => 'Akun pengguna tidak ditemukan.'], 401);
+        }
+        $userOut = rowToUser($uMe);
+        if ($callerRole === 'student') unset($userOut['password']);
+        sendJson([
+            'authenticated' => true,
+            'role' => $callerRole,
+            'userId' => $callerId,
+            'user' => $userOut,
         ]);
     }
 
@@ -1159,9 +1232,13 @@ try {
         } elseif ($method === 'PUT' && $s0 === 'attempts') {
             $allowed = $self && in_array($sub, ['heartbeat', 'update-time'], true);
         } elseif ($method === 'PUT' && $s0 === 'users') {
-            $allowed = $self && $s2 === '';
-            // Hanya kolom perangkat dan akun Google; kolom lain dibuang
-            $body = array_intersect_key($body ?? [], array_flip(['active_device_id', 'google_email', 'google_name', 'google_picture']));
+            if ($self && $s2 === 'change-password') {
+                $allowed = true;
+            } else {
+                $allowed = $self && $s2 === '';
+                // Hanya kolom perangkat dan akun Google; kolom lain dibuang
+                $body = array_intersect_key($body ?? [], array_flip(['active_device_id', 'google_email', 'google_name', 'google_picture']));
+            }
         } elseif ($method === 'POST' && $endpoint === 'bypass-pin/validate') {
             $allowed = true;
             $body['studentId'] = $callerId;
@@ -1380,6 +1457,16 @@ try {
             if (isset($body['student_idle_timeout_minutes'])) {
                 $pdo->prepare("UPDATE institution SET student_idle_timeout_minutes = ? WHERE id = 'singleton'")
                     ->execute([max(1, (int)$body['student_idle_timeout_minutes'])]);
+            }
+            if (array_key_exists('login_announcement_enabled', $body)) {
+                $pdo->prepare("UPDATE institution SET login_announcement_enabled = ? WHERE id = 'singleton'")
+                    ->execute([$body['login_announcement_enabled'] ? 1 : 0]);
+            }
+            if (array_key_exists('login_announcement_text', $body)) {
+                $rawAnn = (string)($body['login_announcement_text'] ?? '');
+                $clampedAnn = function_exists('mb_substr') ? mb_substr($rawAnn, 0, 150, 'UTF-8') : substr($rawAnn, 0, 150);
+                $pdo->prepare("UPDATE institution SET login_announcement_text = ? WHERE id = 'singleton'")
+                    ->execute([$clampedAnn]);
             }
 
             $row = $pdo->query("SELECT * FROM institution WHERE id = 'singleton'")->fetch();
@@ -1648,6 +1735,30 @@ try {
                 $stmt->execute([$userId]);
                 $u = $pdo->query("SELECT * FROM users WHERE id = " . $pdo->quote($userId))->fetch();
                 sendJson(['success' => true, 'user' => rowToUser($u)]);
+            }
+
+            if ($sub === 'change-password') {
+                $stU = $pdo->prepare("SELECT * FROM users WHERE id = ? AND role = 'student' LIMIT 1");
+                $stU->execute([$userId]);
+                $uRow = $stU->fetch();
+                if (!$uRow) sendJson(['success' => false, 'message' => 'Data peserta tidak ditemukan.'], 404);
+                $oldPw = (string)($body['oldPassword'] ?? ($body['old_password'] ?? ''));
+                $newPw = trim((string)($body['newPassword'] ?? ($body['new_password'] ?? '')));
+                $stored = (string)($uRow['password'] ?: ($uRow['nis'] ?: ($uRow['nisn'] ?: '123456')));
+                $isHash = !empty(password_get_info($stored)['algo']);
+                $oldOk = $oldPw !== '' && ($isHash ? password_verify($oldPw, $stored) : hash_equals($stored, $oldPw));
+                if (!$oldOk) {
+                    sendJson(['success' => false, 'message' => 'Kata sandi saat ini tidak cocok. Silakan periksa kembali.'], 400);
+                }
+                if (strlen($newPw) < 6) {
+                    sendJson(['success' => false, 'message' => 'Kata sandi baru minimal 6 karakter.'], 400);
+                }
+                $pdo->prepare("UPDATE users SET password = ?, updated_at = datetime('now') WHERE id = ?")->execute([$newPw, $userId]);
+                $uFresh = $pdo->query("SELECT * FROM users WHERE id = " . $pdo->quote($userId))->fetch();
+                $safeU = rowToUser($uFresh);
+                $safeU['password'] = '';
+                $safeU['login_token'] = '';
+                sendJson(['success' => true, 'message' => 'Kata sandi berhasil diperbarui.', 'user' => $safeU]);
             }
 
             if ($sub === 'reset-password') {
@@ -1960,14 +2071,14 @@ try {
 
         if ($method === 'PUT') {
             if ($sub === 'archive') {
-                $stmt = $pdo->prepare("UPDATE exam_sessions SET is_archived = 1, updated_at = datetime('now') WHERE id = ?");
+                $stmt = $pdo->prepare("UPDATE exam_sessions SET is_archived = 1, is_active = 0, updated_at = datetime('now') WHERE id = ?");
                 $stmt->execute([$examId]);
                 $ex = $pdo->query("SELECT * FROM exam_sessions WHERE id = " . $pdo->quote($examId))->fetch();
                 sendJson(['success' => true, 'exam' => rowToExamSession($ex)]);
             }
 
             if ($sub === 'restore') {
-                $stmt = $pdo->prepare("UPDATE exam_sessions SET is_archived = 0, updated_at = datetime('now') WHERE id = ?");
+                $stmt = $pdo->prepare("UPDATE exam_sessions SET is_archived = 0, is_active = 1, updated_at = datetime('now') WHERE id = ?");
                 $stmt->execute([$examId]);
                 $ex = $pdo->query("SELECT * FROM exam_sessions WHERE id = " . $pdo->quote($examId))->fetch();
                 sendJson(['success' => true, 'exam' => rowToExamSession($ex)]);
@@ -1990,10 +2101,10 @@ try {
 
                 $newExamToken = array_key_exists('exam_token', $body) ? strtoupper(trim((string)$body['exam_token'])) : ($cur['exam_token'] ?? '');
                 $newFinishToken = array_key_exists('finish_token', $body) ? strtoupper(trim((string)$body['finish_token'])) : ($cur['finish_token'] ?? '');
-                if ($newExamToken !== '' && $newExamToken !== (string)($cur['exam_token'] ?? '') && !preg_match('/^[A-Z]{1,10}$/', $newExamToken)) {
+                if ($newExamToken !== '' && $newExamToken !== strtoupper(trim((string)($cur['exam_token'] ?? ''))) && !preg_match('/^[A-Z]{1,10}$/', $newExamToken)) {
                     sendJson(['success' => false, 'error' => 'Token mulai wajib berupa huruf besar (A-Z) maksimal 10 karakter tanpa angka/simbol.', 'message' => 'Token mulai wajib berupa huruf besar (A-Z) maksimal 10 karakter tanpa angka/simbol.'], 422);
                 }
-                if ($newFinishToken !== '' && $newFinishToken !== (string)($cur['finish_token'] ?? '') && !preg_match('/^[A-Z]{1,10}$/', $newFinishToken)) {
+                if ($newFinishToken !== '' && $newFinishToken !== strtoupper(trim((string)($cur['finish_token'] ?? ''))) && !preg_match('/^[A-Z]{1,10}$/', $newFinishToken)) {
                     sendJson(['success' => false, 'error' => 'Token selesai wajib berupa huruf besar (A-Z) maksimal 10 karakter tanpa angka/simbol.', 'message' => 'Token selesai wajib berupa huruf besar (A-Z) maksimal 10 karakter tanpa angka/simbol.'], 422);
                 }
 
@@ -2010,6 +2121,16 @@ try {
                     }
                 }
 
+                $nextApiId = array_key_exists('gform_api_id', $body) ? trim((string)$body['gform_api_id']) : ($cur['gform_api_id'] ?? '');
+                $nextReqVerify = $nextApiId !== ''
+                    ? (array_key_exists('require_gform_submit_verify', $body) ? ($body['require_gform_submit_verify'] ? 1 : 0) : (int)($cur['require_gform_submit_verify'] ?? 0))
+                    : 0;
+                $nextValidQ = array_key_exists('valid_question_count', $body) ? max(0, (int)$body['valid_question_count']) : max(0, (int)($cur['valid_question_count'] ?? 0));
+                $nextScoreMax = array_key_exists('score_max', $body) ? max(1, (float)$body['score_max']) : max(1, (float)($cur['score_max'] ?? 100));
+                $nextScoreWeight = array_key_exists('score_weight', $body) ? max(1, min(100, (float)$body['score_weight'])) : max(1, min(100, (float)($cur['score_weight'] ?? 100)));
+                $nextScoreFormula = array_key_exists('score_formula', $body) ? trim((string)$body['score_formula']) : ($cur['score_formula'] ?? 'linear');
+                $nextScoreStatus = array_key_exists('score_status', $body) ? trim((string)$body['score_status']) : ($cur['score_status'] ?? 'draft');
+
                 $stmt = $pdo->prepare("UPDATE exam_sessions SET 
                     subject = :subject,
                     title = :title,
@@ -2020,6 +2141,9 @@ try {
                     is_archived = :is_archived,
                     gform_base_url = :gform_base_url,
                     respon_base_url = :respon_base_url,
+                    gform_api_id = :gform_api_id,
+                    require_gform_submit_verify = :require_gform_submit_verify,
+                    valid_question_count = :valid_question_count,
                     exam_token = :exam_token,
                     finish_token = :finish_token,
                     start_time = :start_time,
@@ -2027,6 +2151,10 @@ try {
                     duration_minutes = :duration_minutes,
                     auto_show_start_token = :auto_show_start_token,
                     finish_token_lead_minutes = :finish_token_lead_minutes,
+                    score_max = :score_max,
+                    score_weight = :score_weight,
+                    score_formula = :score_formula,
+                    score_status = :score_status,
                     updated_at = datetime('now')
                 WHERE id = :id");
 
@@ -2041,6 +2169,9 @@ try {
                     ':is_archived' => array_key_exists('is_archived', $body) ? ($body['is_archived'] ? 1 : 0) : (int)$cur['is_archived'],
                     ':gform_base_url' => array_key_exists('gform_base_url', $body) ? trim((string)$body['gform_base_url']) : ($cur['gform_base_url'] ?? ''),
                     ':respon_base_url' => array_key_exists('respon_base_url', $body) ? trim((string)$body['respon_base_url']) : ($cur['respon_base_url'] ?? ''),
+                    ':gform_api_id' => $nextApiId,
+                    ':require_gform_submit_verify' => $nextReqVerify,
+                    ':valid_question_count' => $nextValidQ,
                     ':exam_token' => $newExamToken,
                     ':finish_token' => $newFinishToken,
                     ':start_time' => array_key_exists('start_time', $body) ? trim((string)$body['start_time']) : ($cur['start_time'] ?? ''),
@@ -2048,11 +2179,25 @@ try {
                     ':duration_minutes' => array_key_exists('duration_minutes', $body) ? (int)$body['duration_minutes'] : (int)$cur['duration_minutes'],
                     ':auto_show_start_token' => $autoShowStart,
                     ':finish_token_lead_minutes' => $leadOverride,
+                    ':score_max' => $nextScoreMax,
+                    ':score_weight' => $nextScoreWeight,
+                    ':score_formula' => $nextScoreFormula,
+                    ':score_status' => $nextScoreStatus,
                 ]);
-                $nextApiId = array_key_exists('gform_api_id', $body) ? trim((string)$body['gform_api_id']) : ($cur['gform_api_id'] ?? '');
-                $nextReqVerify = array_key_exists('require_gform_submit_verify', $body) ? ($body['require_gform_submit_verify'] ? 1 : 0) : (int)($cur['require_gform_submit_verify'] ?? 0);
-                $nextValidQ = array_key_exists('valid_question_count', $body) ? max(0, (int)$body['valid_question_count']) : max(0, (int)($cur['valid_question_count'] ?? 0));
-                $pdo->prepare("UPDATE exam_sessions SET gform_api_id = ?, require_gform_submit_verify = ?, valid_question_count = ? WHERE id = ?")->execute([$nextApiId, $nextReqVerify, $nextValidQ, $examId]);
+
+                // Hitung ulang score_final untuk sesi yang masih berstatus draft
+                if ($nextScoreStatus === 'draft') {
+                    $scRows = $pdo->prepare("SELECT id, score_raw FROM exam_scores WHERE exam_session_id = ?");
+                    $scRows->execute([$examId]);
+                    $updSc = $pdo->prepare("UPDATE exam_scores SET score_final = ?, score_max = ?, updated_at = datetime('now') WHERE id = ?");
+                    foreach ($scRows->fetchAll() as $sr) {
+                        $raw = (float)($sr['score_raw'] ?? 0);
+                        $final = $nextScoreFormula === 'raw'
+                            ? min(100, round($raw, 2))
+                            : round(($raw / max(1, $nextScoreMax)) * $nextScoreWeight, 2);
+                        $updSc->execute([$final, $nextScoreMax, $sr['id']]);
+                    }
+                }
 
                 $ex = $pdo->query("SELECT * FROM exam_sessions WHERE id = " . $pdo->quote($examId))->fetch();
                 sendJson(['success' => true, 'exam' => rowToExamSession($ex)]);
@@ -2192,7 +2337,10 @@ try {
                 sendJson(['success' => false, 'message' => 'Sesi ujian ini bukan untuk tingkat kelas Anda.'], 403);
             }
 
-            if (empty($body['bypassSchedule'])) {
+            $modeRow = $pdo->query("SELECT app_mode FROM app_mode_config WHERE id = 'singleton'")->fetch();
+            $isServerSimMode = $modeRow && ($modeRow['app_mode'] ?? 'production') === 'simulation';
+
+            if (!$isServerSimMode) {
                 $nowTs = time();
                 if (!empty($exam['start_time'])) {
                     $startTs = strtotime($exam['start_time']);
@@ -2209,7 +2357,7 @@ try {
             }
 
             $expectedToken = trim((string)($exam['exam_token'] ?? ''));
-            if ($expectedToken !== '' && empty($body['skipTokenCheck'])) {
+            if ($expectedToken !== '') {
                 $reqToken = trim((string)($body['examToken'] ?? ($body['exam_token'] ?? '')));
                 if ($reqToken === '') {
                     sendJson(['success' => false, 'message' => 'Token mulai ujian wajib dimasukkan sebelum membuka soal.'], 403);
@@ -2292,6 +2440,10 @@ try {
             if ($existing['status'] === 'RESET_BY_PROCTOR') {
                 $pdo->rollBack();
                 sendJson(['success' => false, 'stale' => true, 'attempt' => rowToAttempt($existing), 'message' => 'Pekerjaan telah direset pengawas sebelum selesai disimpan.'], 409);
+            }
+            if ($existing['status'] === 'LOCKED') {
+                $pdo->rollBack();
+                sendJson(['success' => false, 'attempt' => rowToAttempt($existing), 'message' => 'Layar ujian sedang terkunci. Minta pengawas membuka kunci terlebih dahulu sebelum menyelesaikan ujian.'], 403);
             }
 
             $stAtt = $pdo->prepare("SELECT * FROM exam_attendance WHERE exam_session_id = ? AND student_id = ?");
@@ -2399,7 +2551,10 @@ try {
                     if (($clientRev !== null && $clientRev !== $expectedRev) || in_array($curA['status'], ['COMPLETED', 'RESET_BY_PROCTOR'], true)) {
                         sendJson(['success' => false, 'stale' => true, 'attempt' => rowToAttempt($curA), 'message' => 'Heartbeat ditolak karena sesi ujian telah selesai atau direset oleh pengawas.'], 409);
                     }
-                    $timeVal = isset($body['timeSpentSeconds']) ? (int)$body['timeSpentSeconds'] : (isset($body['time_spent_seconds']) ? (int)$body['time_spent_seconds'] : (int)$curA['time_spent_seconds']);
+                    $curSpent = (int)($curA['time_spent_seconds'] ?? 0);
+                    $elapsedSrv = !empty($curA['started_at']) ? max(0, time() - (int)strtotime($curA['started_at'])) : 0;
+                    $reqSpent = isset($body['timeSpentSeconds']) ? max(0, (int)$body['timeSpentSeconds']) : (isset($body['time_spent_seconds']) ? max(0, (int)$body['time_spent_seconds']) : $curSpent);
+                    $timeVal = max($curSpent, $elapsedSrv, $reqSpent);
                     if ($sub === 'update-time') {
                         $pdo->prepare("UPDATE student_attempts SET time_spent_seconds = ?, updated_at = datetime('now') WHERE id = ?")->execute([$timeVal, $curA['id']]);
                     } else {
@@ -2687,7 +2842,7 @@ try {
         $stPres->execute([$targetStudentId]);
         $attendanceList = array_map('rowToAttendance', $stPres->fetchAll());
 
-        $bcRow = $pdo->query("SELECT * FROM broadcasts WHERE is_active = 1 ORDER BY created_at DESC LIMIT 1")->fetch();
+        $bcRow = $pdo->query("SELECT * FROM active_broadcast WHERE id = 'singleton' LIMIT 1")->fetch();
         sendJson([
             'studentId' => $targetStudentId,
             'attempts' => $attemptsList,
@@ -2806,9 +2961,12 @@ try {
         $limitMin = $role === 'student' ? $studentIdle : $staffIdle;
         $actTs = (int)($body['lastActivityAt'] ?? ($body['last_activity_at'] ?? $nowMs));
         if ($actTs <= 0) $actTs = $nowMs;
+        $hasIdleElapsed = array_key_exists('idleElapsedMs', $body) || array_key_exists('idle_elapsed_ms', $body);
+        $rawIdleElapsed = $hasIdleElapsed ? (float)($body['idleElapsedMs'] ?? ($body['idle_elapsed_ms'] ?? -1)) : -1;
+        $elapsedIdleMs = ($hasIdleElapsed && $rawIdleElapsed >= 0) ? $rawIdleElapsed : max(0, $nowMs - $actTs);
 
         // Pisahkan kebijakan idle halaman soal (iframe Google Form lintas-domain)
-        if ($view !== 'exam' && ($nowMs - $actTs) >= ($limitMin * 60 * 1000)) {
+        if ($view !== 'exam' && $elapsedIdleMs >= ($limitMin * 60 * 1000)) {
             $pdo->prepare("DELETE FROM user_presence WHERE session_key = ?")->execute([$sKey]);
             if ($authToken !== '') {
                 $pdo->prepare("DELETE FROM auth_sessions WHERE token_hash = ?")->execute([hash('sha256', $authToken)]);
@@ -2953,9 +3111,9 @@ try {
         // Increment usage count
         $pdo->exec("UPDATE admin_bypass_pin SET usage_count = usage_count + 1 WHERE id = 'singleton'");
 
-        // Jika unlock ujian, update status attempt
+        // Jika unlock ujian, reset pelanggaran & aktifkan IN_PROGRESS (paritas dengan Node)
         if ($purpose === 'unlock' && $studentId && $examSessionId) {
-            $stmtUnlock = $pdo->prepare("UPDATE student_attempts SET status = 'UNLOCKED', unlocked_at = datetime('now'), updated_at = datetime('now'), is_proctor_action = 1 WHERE student_id = ? AND exam_session_id = ?");
+            $stmtUnlock = $pdo->prepare("UPDATE student_attempts SET status = 'IN_PROGRESS', violation_count = 0, last_violation_reason = '', unlocked_at = datetime('now'), updated_at = datetime('now'), is_proctor_action = 1, is_reset_violations = 1 WHERE student_id = ? AND exam_session_id = ?");
             $stmtUnlock->execute([$studentId, $examSessionId]);
         }
 
@@ -2967,8 +3125,13 @@ try {
         ]);
     }
 
-    // ── /scores (v1.4 Rekap Nilai Ujian Siswa) ─────────────────
-    if (strpos($endpoint, 'scores') === 0) {
+    // ── /scores & Google API (Forms / Sheets / Service Account) ──
+    if (
+        strpos($endpoint, 'scores') === 0 ||
+        strpos($endpoint, 'google-sa/') === 0 ||
+        strpos($endpoint, 'google-forms/') === 0 ||
+        strpos($endpoint, 'google-sheets/') === 0
+    ) {
         // GET /scores/student/:studentId
         if (preg_match('#^scores/student/([^/]+)$#', $endpoint, $sm)) {
             $studentId = urldecode($sm[1]);
@@ -3145,6 +3308,53 @@ try {
             $stmtSa->execute([$nowIso, $nowIso]);
             $updated = $pdo->query("SELECT * FROM institution WHERE id = 'singleton'")->fetch();
             sendJson(['success' => true, 'verified_at' => $nowIso, 'institution' => rowToInstitution($updated)]);
+        }
+
+        // POST /google-sa/check-apis (Cek status Enable/Disable Google Forms API & Google Sheets API)
+        if ($endpoint === 'google-sa/check-apis' && $method === 'POST') {
+            if (($GLOBALS['callerRole'] ?? null) !== 'admin') {
+                sendJson(['error' => 'Akses Ditolak: Hanya Super Admin yang dapat mengecek status Google API.'], 403);
+            }
+            $instRow = $pdo->query("SELECT * FROM institution WHERE id = 'singleton'")->fetch();
+            $tok = $egGetGoogleSAToken($instRow, [
+                'https://www.googleapis.com/auth/forms.body.readonly',
+                'https://www.googleapis.com/auth/spreadsheets',
+            ]);
+            if (!$tok['ok']) {
+                sendJson(['success' => false, 'error' => $tok['error']], 400);
+            }
+            $projectId = trim((string)($instRow['google_sa_project_id'] ?? ''));
+            $probeFn = function($name, $serviceId, $probeUrl) use ($egHttpGetBearer, $tok, $projectId) {
+                $enableUrl = $projectId !== ''
+                    ? 'https://console.cloud.google.com/apis/library/' . $serviceId . '?project=' . rawurlencode($projectId)
+                    : 'https://console.cloud.google.com/apis/library/' . $serviceId;
+                $res = $egHttpGetBearer($probeUrl, $tok['access_token']);
+                if ($res['raw'] === false) {
+                    return ['name' => $name, 'serviceId' => $serviceId, 'enabled' => false, 'status' => 'error', 'message' => "Gagal menghubungi {$name}.", 'detail' => '', 'enableUrl' => $enableUrl];
+                }
+                $data = json_decode($res['raw'], true) ?: [];
+                $code = (int)($data['error']['code'] ?? $res['code'] ?? 0);
+                $rawMsg = trim((string)($data['error']['message'] ?? ''));
+                $lower = strtolower($rawMsg);
+                $isDisabled = $code === 403 && (strpos($lower, 'has not been used') !== false || strpos($lower, 'is disabled') !== false || strpos($lower, 'service_disabled') !== false || strpos($lower, 'accessnotconfigured') !== false);
+                if ($isDisabled) {
+                    return ['name' => $name, 'serviceId' => $serviceId, 'enabled' => false, 'status' => 'disabled', 'message' => "{$name} belum diaktifkan (Disabled) di Google Cloud Console.", 'detail' => $rawMsg, 'enableUrl' => $enableUrl];
+                }
+                if ($code === 404 || $code === 400 || ($code >= 200 && $code < 300)) {
+                    return ['name' => $name, 'serviceId' => $serviceId, 'enabled' => true, 'status' => 'enabled', 'message' => "{$name} aktif dan merespons normal.", 'detail' => '', 'enableUrl' => $enableUrl];
+                }
+                return ['name' => $name, 'serviceId' => $serviceId, 'enabled' => false, 'status' => 'error', 'message' => "{$name} mengembalikan HTTP {$code}: " . ($rawMsg !== '' ? $rawMsg : 'Tidak dapat diverifikasi.'), 'detail' => $rawMsg, 'enableUrl' => $enableUrl];
+            };
+            $formsApi = $probeFn('Google Forms API', 'forms.googleapis.com', 'https://forms.googleapis.com/v1/forms/__examguard_api_probe__');
+            $sheetsApi = $probeFn('Google Sheets API', 'sheets.googleapis.com', 'https://sheets.googleapis.com/v4/spreadsheets/__examguard_api_probe__?fields=spreadsheetId');
+            sendJson([
+                'success' => true,
+                'projectId' => $projectId,
+                'formsApi' => $formsApi,
+                'sheetsApi' => $sheetsApi,
+                'allEnabled' => (bool)($formsApi['enabled'] && $sheetsApi['enabled']),
+                'checkedAt' => gmdate('c'),
+            ]);
         }
 
         // DELETE /google-sa (Hapus Kredensial Service Account)
@@ -3461,10 +3671,15 @@ try {
             $data = json_decode($res['raw'], true) ?: [];
             if ($res['code'] >= 400 || !empty($data['error'])) {
                 $code = (int)($data['error']['code'] ?? $res['code'] ?? 400);
-                if ($code === 403 || $code === 404) {
-                    return ['ok' => false, 'error' => 'Akses Spreadsheet ditolak (HTTP ' . $code . '). Pastikan file Spreadsheet sudah dibagikan (Share) ke email bot: ' . ($instRow['google_sa_client_email'] ?? '')];
+                $rawMsg = trim((string)($data['error']['message'] ?? ''));
+                $lowerMsg = strtolower($rawMsg);
+                if (strpos($lowerMsg, 'has not been used') !== false || strpos($lowerMsg, 'is disabled') !== false || strpos($lowerMsg, 'service_disabled') !== false) {
+                    return ['ok' => false, 'error' => 'Google Sheets API belum diaktifkan di Google Cloud Console! Buka APIs & Services → Library → cari "Google Sheets API" → klik Enable, lalu coba lagi dalam 1–2 menit. (Detail Google: ' . $rawMsg . ')'];
                 }
-                return ['ok' => false, 'error' => 'Google Sheets API: ' . ($data['error']['message'] ?? ('HTTP ' . $code))];
+                if ($code === 403 || $code === 404) {
+                    return ['ok' => false, 'error' => 'Akses Spreadsheet ditolak (HTTP ' . $code . '). Pastikan file Spreadsheet sudah dibagikan (Share) ke email bot: ' . ($instRow['google_sa_client_email'] ?? '') . ($rawMsg !== '' ? ' — Detail Google: ' . $rawMsg : '')];
+                }
+                return ['ok' => false, 'error' => 'Google Sheets API: ' . ($rawMsg !== '' ? $rawMsg : ('HTTP ' . $code))];
             }
             $sheets = [];
             foreach (($data['sheets'] ?? []) as $s) {
@@ -4345,13 +4560,27 @@ try {
             $pdo->exec("DELETE FROM exam_sessions");
             $eStmt = $pdo->prepare("INSERT INTO exam_sessions (
                 id, subject, title, session_group, description, grade_level, is_active, is_archived,
-                gform_base_url, respon_base_url, exam_token, finish_token, start_time, end_time, duration_minutes
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
+                gform_base_url, respon_base_url, gform_api_id, require_gform_submit_verify, valid_question_count,
+                exam_token, finish_token, auto_show_start_token, finish_token_lead_minutes,
+                score_max, score_weight, score_formula, score_status,
+                start_time, end_time, duration_minutes
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
             foreach ($body['examSessions'] as $e) {
+                $leadVal = (array_key_exists('finish_token_lead_minutes', $e) && $e['finish_token_lead_minutes'] !== null && trim((string)$e['finish_token_lead_minutes']) !== '')
+                    ? max(0, (int)$e['finish_token_lead_minutes'])
+                    : null;
                 $eStmt->execute([
                     $e['id'], $e['subject'], $e['title'], $e['session_group'] ?? 'ATS', $e['description'] ?? '',
-                    (int)($e['grade_level'] ?? 12), !empty($e['is_active']) ? 1 : 0, !empty($e['is_archived']) ? 1 : 0,
-                    $e['gform_base_url'] ?? '', $e['respon_base_url'] ?? '', $e['exam_token'] ?? '', $e['finish_token'] ?? '',
+                    isset($e['grade_level']) ? (int)$e['grade_level'] : 12, !empty($e['is_active']) ? 1 : 0, !empty($e['is_archived']) ? 1 : 0,
+                    $e['gform_base_url'] ?? '', $e['respon_base_url'] ?? '', $e['gform_api_id'] ?? '',
+                    !empty($e['require_gform_submit_verify']) ? 1 : 0, max(0, (int)($e['valid_question_count'] ?? 0)),
+                    $e['exam_token'] ?? '', $e['finish_token'] ?? '',
+                    array_key_exists('auto_show_start_token', $e) ? (!empty($e['auto_show_start_token']) ? 1 : 0) : 1,
+                    $leadVal,
+                    max(1, (float)($e['score_max'] ?? 100)),
+                    max(1, min(100, (float)($e['score_weight'] ?? 100))),
+                    $e['score_formula'] ?? 'linear',
+                    $e['score_status'] ?? 'draft',
                     $e['start_time'] ?? '', $e['end_time'] ?? '', (int)($e['duration_minutes'] ?? 60)
                 ]);
             }

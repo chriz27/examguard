@@ -451,6 +451,18 @@ function escapeCsvCell(val) {
   return s;
 }
 
+function formatSheetsApiError(code, rawMsg, botEmail = '') {
+  const msg = String(rawMsg || '').trim();
+  const lower = msg.toLowerCase();
+  if (lower.includes('has not been used') || lower.includes('is disabled') || lower.includes('service_disabled')) {
+    return `Google Sheets API belum diaktifkan di Google Cloud Console! Buka APIs & Services → Library → cari "Google Sheets API" → klik Enable, lalu coba lagi dalam 1–2 menit. (Detail Google: ${msg})`;
+  }
+  if (Number(code) === 403 || Number(code) === 404) {
+    return `Akses Spreadsheet ditolak (HTTP ${code}). Pastikan file Spreadsheet sudah dibagikan (Share) ke email bot: ${botEmail}${msg ? ` — Detail Google: ${msg}` : ''}`;
+  }
+  return `Google Sheets API: ${msg || `HTTP ${code}`}`;
+}
+
 async function getSpreadsheetMetadata(saConfig, spreadsheetUrlOrId, options = {}) {
   const extracted = extractSpreadsheetId(spreadsheetUrlOrId);
   if (!extracted.ok) throw new Error(extracted.error);
@@ -470,10 +482,7 @@ async function getSpreadsheetMetadata(saConfig, spreadsheetUrlOrId, options = {}
   if (!resp.ok || data.error) {
     const code = Number(data?.error?.code || resp.status || 400);
     const botEmail = saConfig?.google_sa_client_email || saConfig?.client_email || '';
-    if (code === 403 || code === 404) {
-      throw new Error(`Akses Spreadsheet ditolak (HTTP ${code}). Pastikan file Spreadsheet sudah dibagikan (Share) ke email bot: ${botEmail}`);
-    }
-    throw new Error(`Google Sheets API: ${data?.error?.message || `HTTP ${code}`}`);
+    throw new Error(formatSheetsApiError(code, data?.error?.message, botEmail));
   }
 
   const sheets = (Array.isArray(data.sheets) ? data.sheets : []).map((s) => ({
@@ -675,6 +684,100 @@ async function validateGoogleSpreadsheet(saConfig, spreadsheetUrlOrId, options =
   };
 }
 
+/**
+ * Cek status aktivasi (Enable/Disable) Google Forms API v1 & Google Sheets API v4
+ * pada Google Cloud Project milik Service Account tanpa memerlukan ID Form/Sheet tertentu.
+ */
+async function checkGoogleApisStatus(saConfig, options = {}) {
+  const fetchImpl = options.fetchImpl || global.fetch;
+  const projectId = String(saConfig?.google_sa_project_id || saConfig?.project_id || '').trim();
+  const accessToken = await getServiceAccountAccessToken(saConfig, {
+    fetchImpl,
+    forceRefresh: true,
+    scopes: [
+      'https://www.googleapis.com/auth/forms.body.readonly',
+      'https://www.googleapis.com/auth/spreadsheets',
+    ],
+  });
+
+  const probeApi = async (name, serviceId, probeUrl) => {
+    const enableUrl = projectId
+      ? `https://console.cloud.google.com/apis/library/${serviceId}?project=${encodeURIComponent(projectId)}`
+      : `https://console.cloud.google.com/apis/library/${serviceId}`;
+    try {
+      const resp = await fetchImpl(probeUrl, {
+        method: 'GET',
+        headers: { Authorization: `Bearer ${accessToken}` },
+      });
+      const data = await resp.json().catch(() => ({}));
+      const code = Number(data?.error?.code || resp.status || 0);
+      const rawMsg = String(data?.error?.message || '').trim();
+      const lower = rawMsg.toLowerCase();
+      const isDisabled =
+        code === 403 &&
+        (lower.includes('has not been used') ||
+          lower.includes('is disabled') ||
+          lower.includes('service_disabled') ||
+          lower.includes('accessnotconfigured'));
+
+      if (isDisabled) {
+        return {
+          name,
+          serviceId,
+          enabled: false,
+          status: 'disabled',
+          message: `${name} belum diaktifkan (Disabled) di Google Cloud Console.`,
+          detail: rawMsg,
+          enableUrl,
+        };
+      }
+      if (code === 404 || code === 400 || resp.ok) {
+        return {
+          name,
+          serviceId,
+          enabled: true,
+          status: 'enabled',
+          message: `${name} aktif dan merespons normal.`,
+          detail: '',
+          enableUrl,
+        };
+      }
+      return {
+        name,
+        serviceId,
+        enabled: false,
+        status: 'error',
+        message: `${name} mengembalikan HTTP ${code}: ${rawMsg || 'Tidak dapat diverifikasi.'}`,
+        detail: rawMsg,
+        enableUrl,
+      };
+    } catch (err) {
+      return {
+        name,
+        serviceId,
+        enabled: false,
+        status: 'error',
+        message: `Gagal menghubungi ${name}: ${err?.message || 'Koneksi bermasalah'}`,
+        detail: '',
+        enableUrl,
+      };
+    }
+  };
+
+  const [formsApi, sheetsApi] = await Promise.all([
+    probeApi('Google Forms API', 'forms.googleapis.com', 'https://forms.googleapis.com/v1/forms/__examguard_api_probe__'),
+    probeApi('Google Sheets API', 'sheets.googleapis.com', 'https://sheets.googleapis.com/v4/spreadsheets/__examguard_api_probe__?fields=spreadsheetId'),
+  ]);
+
+  return {
+    projectId,
+    formsApi,
+    sheetsApi,
+    allEnabled: Boolean(formsApi.enabled && sheetsApi.enabled),
+    checkedAt: new Date().toISOString(),
+  };
+}
+
 module.exports = {
   GOOGLE_OAUTH_TOKEN_URL,
   DEFAULT_GOOGLE_SA_SCOPES,
@@ -687,9 +790,11 @@ module.exports = {
   fetchGoogleFormResponses,
   clearFormResponseCache,
   extractSpreadsheetId,
+  formatSheetsApiError,
   sanitizeSheetTitle,
   getSpreadsheetMetadata,
   pushRecapToGoogleSheet,
   fetchStudentsFromGoogleSheet,
   validateGoogleSpreadsheet,
+  checkGoogleApisStatus,
 };

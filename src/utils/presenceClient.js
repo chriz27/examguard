@@ -6,6 +6,8 @@
  * - Cleans up presence on logout and tab close (sendBeacon).
  */
 
+import { getAuthToken } from './auth';
+
 const TAB_KEY_STORAGE = 'examguard_tab_session_key';
 
 export function getOrCreateTabSessionKey() {
@@ -76,7 +78,9 @@ export function startPresenceLoop({ user, getContext, onExpired }) {
 
   const handlePageHide = () => {
     try {
-      const blob = new Blob([JSON.stringify({ userId: user.id, sessionKey })], { type: 'application/json' });
+      let authToken = '';
+      try { authToken = localStorage.getItem('examguard_auth_token') || ''; } catch { }
+      const blob = new Blob([JSON.stringify({ userId: user.id, sessionKey, authToken })], { type: 'application/json' });
       if (navigator.sendBeacon) {
         navigator.sendBeacon('/api/db/presence/logout', blob);
       }
@@ -87,20 +91,29 @@ export function startPresenceLoop({ user, getContext, onExpired }) {
   const sendPing = async () => {
     if (stopped) return;
     const ctx = typeof getContext === 'function' ? (getContext() || {}) : {};
+    const currentView = ctx.currentView || (user.role === 'student' ? 'portal' : 'admin');
+    // Saat peserta di halaman soal (iframe lintas-domain), segarkan aktivitas agar kebal false-logout
+    if (currentView === 'exam') {
+      lastActivityAt = Date.now();
+    }
+    const idleElapsedMs = Math.max(0, Date.now() - lastActivityAt);
+    const authToken = getAuthToken();
     try {
       const res = await fetch('/api/db/presence/ping', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           ...(user.role ? { 'X-User-Role': user.role } : {}),
+          ...(authToken ? { 'X-Auth-Token': authToken } : {}),
         },
         body: JSON.stringify({
           userId: user.id,
           role: user.role || 'student',
           sessionKey,
-          currentView: ctx.currentView || (user.role === 'student' ? 'portal' : 'admin'),
+          currentView,
           examSessionId: ctx.examSessionId || null,
           lastActivityAt,
+          idleElapsedMs,
         }),
       });
       const data = await res.json().catch(() => null);

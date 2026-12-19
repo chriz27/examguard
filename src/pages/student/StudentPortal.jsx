@@ -45,6 +45,7 @@ import {
   Wifi,
   Monitor,
   User,
+  UserCheck,
   Eye,
   EyeOff,
   Zap,
@@ -271,7 +272,7 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
 
     setIsChangingPassword(true);
     try {
-      const res = storageService.changeStudentPassword(currentUser.id, oldPasswordInput, newPasswordInput);
+      const res = await storageService.changeStudentPassword(currentUser.id, oldPasswordInput, newPasswordInput);
       if (!res.success) {
         setChangePasswordError(res.message || 'Gagal mengubah password. Pastikan password lama sesuai.');
         setIsChangingPassword(false);
@@ -279,10 +280,8 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
       }
 
       if (res.user) {
+        storageService.setCurrentUser(res.user);
         setCurrentUser(res.user);
-        try {
-          sessionStorage.setItem('examguard_student_session', JSON.stringify(res.user));
-        } catch { }
       }
 
       setChangePasswordSuccess('Password berhasil diubah! Gunakan password baru Anda untuk login berikutnya.');
@@ -310,24 +309,25 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
 
   useEffect(() => {
     let batteryObj = null;
-    const syncBattery = (b) => {
-      setBatteryLevel(Math.round(b.level * 100));
-      setIsCharging(Boolean(b.charging));
+    const onBatteryChange = () => {
+      if (!batteryObj) return;
+      setBatteryLevel(Math.round(batteryObj.level * 100));
+      setIsCharging(Boolean(batteryObj.charging));
     };
     if (typeof navigator !== 'undefined' && typeof navigator.getBattery === 'function') {
       navigator.getBattery()
         .then((b) => {
           batteryObj = b;
-          syncBattery(b);
-          b.addEventListener('levelchange', () => syncBattery(b));
-          b.addEventListener('chargingchange', () => syncBattery(b));
+          onBatteryChange();
+          b.addEventListener('levelchange', onBatteryChange);
+          b.addEventListener('chargingchange', onBatteryChange);
         })
         .catch(() => { });
     }
     return () => {
       if (batteryObj) {
-        batteryObj.removeEventListener('levelchange', () => syncBattery(batteryObj));
-        batteryObj.removeEventListener('chargingchange', () => syncBattery(batteryObj));
+        batteryObj.removeEventListener('levelchange', onBatteryChange);
+        batteryObj.removeEventListener('chargingchange', onBatteryChange);
       }
     };
   }, []);
@@ -335,6 +335,7 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
   useEffect(() => {
     let isMounted = true;
     const measureGooglePing = async () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
       const tStart = performance.now();
       try {
         const controller = new AbortController();
@@ -366,27 +367,46 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
     };
 
     measureGooglePing();
-    const interval = setInterval(measureGooglePing, 8000);
+    const interval = setInterval(measureGooglePing, 15000);
     return () => {
       isMounted = false;
       clearInterval(interval);
     };
   }, []);
 
+  // Sinkronisasi ringan khusus peserta (anti thundering-herd 1.000 peserta — tidak menarik full-DB snapshot)
+  const syncStudentLightweight = async () => {
+    if (!currentUser?.id) return null;
+    try {
+      dbService.invalidateCache('examSessions');
+      const [lightState, examList] = await Promise.all([
+        dbService.getStudentLightweightState(currentUser.id).catch(() => null),
+        dbService.getExamSessions().catch(() => null),
+      ]);
+      const merged = {
+        examSessions: Array.isArray(examList) ? examList : storageService.getExamSessions(),
+        attempts: Array.isArray(lightState?.attempts) ? lightState.attempts : storageService.getAttempts(),
+        attendance: Array.isArray(lightState?.attendance) ? lightState.attendance : storageService.getAttendance(),
+      };
+      reloadData(merged);
+      return merged;
+    } catch {
+      return null;
+    }
+  };
+
   const handleRefreshExams = async () => {
     setIsRefreshingExams(true);
     setCurrentTime(new Date());
     try {
-      // Tarik data snapshot paling segar langsung dari SQLite server
-      const fresh = await storageService.syncWithServer();
-      reloadData(fresh);
+      await syncStudentLightweight();
     } catch {
       reloadData();
     }
     setTimeout(() => {
       setIsRefreshingExams(false);
       showNotification('Daftar sesi soal ujian berhasil diperbarui dari server.', 'success');
-    }, 400);
+    }, 350);
   };
 
   // Dialog Notifikasi & Konfirmasi Modern (Pengganti alert & confirm bawaan browser)
@@ -450,12 +470,15 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
     setConfirmDialog((prev) => ({ ...prev, isOpen: false }));
   };
 
-  // Toast Notification State untuk Peserta
+  // Toast Notification State untuk Peserta (dengan timeout cleanup agar toast baru tidak hilang dini)
   const [toast, setToast] = useState({ show: false, message: '', type: 'info' });
+  const toastTimerRef = useRef(null);
 
   const showNotification = (message, type = 'info') => {
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
     setToast({ show: true, message, type });
-    setTimeout(() => {
+    toastTimerRef.current = setTimeout(() => {
+      toastTimerRef.current = null;
       setToast({ show: false, message: '', type: 'info' });
     }, 3500);
   };
@@ -960,14 +983,16 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
         id: 'fullscreen',
         name: 'Cek Izin Fullscreen (Layar Penuh)',
         icon: Maximize2,
-        isRequired: browserPerms.fullscreen !== false && !isFullscreenBypassed,
-        isChecking: browserPerms.fullscreen !== false && !isFullscreenBypassed && preflightStatus.fullscreen.checking,
-        passed: browserPerms.fullscreen === false || isFullscreenBypassed || preflightStatus.fullscreen.passed,
+        isRequired: currentStage !== 'home' && browserPerms.fullscreen !== false && !isFullscreenBypassed,
+        isChecking: currentStage !== 'home' && browserPerms.fullscreen !== false && !isFullscreenBypassed && preflightStatus.fullscreen.checking,
+        passed: currentStage === 'home' || browserPerms.fullscreen === false || isFullscreenBypassed || preflightStatus.fullscreen.passed,
         detail: browserPerms.fullscreen === false
           ? 'Mode layar penuh tidak diwajibkan oleh sekolah'
           : isFullscreenBypassed
             ? 'Mode Simulasi: Mode Layar Penuh di-bypass'
-            : preflightStatus.fullscreen.message,
+            : currentStage === 'home'
+              ? 'Layar penuh akan diaktifkan otomatis saat soal ujian dibuka'
+              : preflightStatus.fullscreen.message,
       },
     ];
   };
@@ -1059,6 +1084,64 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
   const [isTimeExpired, setIsTimeExpired] = useState(false);
   const [gformKey, setGformKey] = useState(0);
   const [isGformLoading, setIsGformLoading] = useState(false);
+  const [isHardRefreshingHome, setIsHardRefreshingHome] = useState(false);
+  const [dismissedExamEmailBanner, setDismissedExamEmailBanner] = useState(() => {
+    try {
+      return sessionStorage.getItem('examguard_dismissed_email_banner_v1') === '1';
+    } catch {
+      return false;
+    }
+  });
+
+  const handleDismissExamEmailBanner = () => {
+    setDismissedExamEmailBanner(true);
+    try {
+      sessionStorage.setItem('examguard_dismissed_email_banner_v1', '1');
+    } catch { }
+  };
+
+  // Hard Refresh Beranda Peserta tanpa logout (bersihkan Cache API & muat ulang halaman)
+  const handleHardRefreshHome = async () => {
+    if (isHardRefreshingHome) return;
+    setIsHardRefreshingHome(true);
+    try {
+      if (typeof caches !== 'undefined' && caches.keys) {
+        const keys = await caches.keys();
+        await Promise.all(keys.map((k) => caches.delete(k).catch(() => {})));
+      }
+      if (currentUser?.id && typeof storageService.syncStudentLightweight === 'function') {
+        await storageService.syncStudentLightweight(currentUser.id).catch(() => {});
+      }
+    } catch { }
+    window.location.reload();
+  };
+
+  // Keluar tanpa mengirim jawaban: tampilkan konfirmasi keras lalu tandai SELESAI permanen di sistem (tidak bisa diulangi)
+  const handleExitExamWithoutSubmitting = () => {
+    openConfirm({
+      title: 'Keluar Tanpa Mengirim Jawaban?',
+      message: (
+        <div className="space-y-2 text-left">
+          <p className="font-bold text-rose-700">
+            PERINGATAN KERAS: Anda tidak dapat mengulangi soal ujian ini lagi!
+          </p>
+          <p className="text-zinc-600">
+            Sesi ujian Anda akan tetap dinyatakan <strong>SELESAI</strong> di sistem ExamGuard walaupun tidak ada jawaban atau nilai yang terkirim ke Google Form.
+          </p>
+          <p className="text-zinc-600">
+            Apakah Anda benar-benar yakin ingin keluar sekarang tanpa mengirim jawaban?
+          </p>
+        </div>
+      ),
+      confirmText: 'Ya, Tetap Keluar & Selesaikan',
+      cancelText: 'Batal',
+      variant: 'danger',
+      icon: AlertTriangle,
+      onConfirm: () => {
+        handleFinishExam(false, true);
+      },
+    });
+  };
 
   // Modal Popover Token Ujian & Panduan Balon
   const [showTokenPopup, setShowTokenPopup] = useState(false);
@@ -1084,10 +1167,7 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
     if (activeExam.has_finish_token === false) return;
     const check = async () => {
       try {
-        const res = await fetch(
-          `/api/db/exam-sessions/${encodeURIComponent(activeExam.id)}/finish-token?student_id=${encodeURIComponent(currentUser.id)}`
-        );
-        const data = res.ok ? await res.json() : null;
+        const data = await dbService.getFinishTokenForStudent(activeExam.id, currentUser.id);
         if (data?.token) setActiveExam((prev) => (prev ? { ...prev, finish_token: data.token } : prev));
       } catch { /* coba lagi */ }
     };
@@ -1095,6 +1175,18 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
     const timer = setInterval(check, 30000);
     return () => clearInterval(timer);
   }, [currentStage, activeExam?.id, activeExam?.finish_token, activeExam?.has_finish_token, currentUser?.id]);
+
+  // Pemicu cepat 1x saat sisa waktu menembus jendela rilis agar tidak menunggu siklus polling 30 detik
+  const finishLeadSec = getEffectiveFinishLeadMinutes(activeExam, institution) * 60;
+  const crossedFinishWindow = currentStage === 'exam' && remainingSeconds <= finishLeadSec;
+  useEffect(() => {
+    if (!crossedFinishWindow || !activeExam?.id || activeExam.finish_token || activeExam.has_finish_token === false || !currentUser?.id) return;
+    dbService.getFinishTokenForStudent(activeExam.id, currentUser.id)
+      .then((data) => {
+        if (data?.token) setActiveExam((prev) => (prev ? { ...prev, finish_token: data.token } : prev));
+      })
+      .catch(() => {});
+  }, [crossedFinishWindow, activeExam?.id, activeExam?.finish_token, activeExam?.has_finish_token, currentUser?.id]);
 
   // Auto-dismiss balon panduan token setelah 20 detik agar tidak menghalangi jika diabaikan peserta
   useEffect(() => {
@@ -1108,8 +1200,8 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
 
   useEffect(() => {
     if (currentStage === 'exam' && !hasOpenedFinishTokenHint) {
-      const leadMinutes = getEffectiveFinishLeadMinutes(activeExam, institution);
-      const isFinishTokenActive = Boolean(activeExam?.finish_token) && remainingSeconds <= leadMinutes * 60;
+      // Server bersifat otoritatif: begitu finish_token dikirim oleh server, tampilkan langsung
+      const isFinishTokenActive = Boolean(activeExam?.finish_token);
       if (isFinishTokenActive) {
         const timer = setTimeout(() => {
           setHasOpenedFinishTokenHint(true);
@@ -1117,12 +1209,58 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
         return () => clearTimeout(timer);
       }
     }
-  }, [currentStage, hasOpenedFinishTokenHint, remainingSeconds, activeExam, institution]);
+  }, [currentStage, hasOpenedFinishTokenHint, activeExam?.finish_token]);
 
   // Proctoring Violation & Lockout States
   const [isDomFullscreen, setIsDomFullscreen] = useState(
     typeof document !== 'undefined' ? Boolean(document.fullscreenElement || document.webkitFullscreenElement) : true
   );
+  const [showFullscreenGraceBanner, setShowFullscreenGraceBanner] = useState(false);
+  const [fsGraceCountdown, setFsGraceCountdown] = useState(15);
+  const fsGraceTimerRef = useRef(null);
+  const fsGraceIntervalRef = useRef(null);
+
+  const clearFsGraceTimers = () => {
+    if (fsGraceTimerRef.current) {
+      clearTimeout(fsGraceTimerRef.current);
+      fsGraceTimerRef.current = null;
+    }
+    if (fsGraceIntervalRef.current) {
+      clearInterval(fsGraceIntervalRef.current);
+      fsGraceIntervalRef.current = null;
+    }
+  };
+
+  // Setelah konfirmasi dialog Google Form selesai (klik "Oke"), cek ulang kelayakan ringan & coba auto-fullscreen
+  const tryAutoRestoreFullscreenAndRecheck = async () => {
+    if (currentStage !== 'exam' || isLocked) return;
+    try {
+      // 1. Coba auto-fullscreen (best-effort; sebagian browser mensyaratkan sentuhan tombol fisik)
+      const isFsNow = Boolean(document.fullscreenElement || document.webkitFullscreenElement || document.mozFullScreenElement);
+      if (!isFsNow && !isIOS && hasNativeFullscreen) {
+        const el = document.documentElement;
+        if (el.requestFullscreen) {
+          await el.requestFullscreen().catch(() => {});
+        } else if (el.webkitRequestFullscreen) {
+          await el.webkitRequestFullscreen().catch(() => {});
+        }
+      }
+      // 2. Cek ulang status kelayakan (Fullscreen & GPS bila aktif) di latar belakang tanpa mengganggu lembar hasil GForm
+      const afterFs = Boolean(document.fullscreenElement || document.webkitFullscreenElement || document.mozFullScreenElement);
+      setIsDomFullscreen(afterFs);
+      if (afterFs) {
+        clearFsGraceTimers();
+        setShowFullscreenGraceBanner(false);
+      }
+      if (typeof navigator !== 'undefined' && navigator.permissions && institution?.gps_enabled && !(isSimMode && appModeConfig?.bypass_gps)) {
+        navigator.permissions.query({ name: 'geolocation' }).then((p) => {
+          if (p.state === 'denied') {
+            showNotification('Peringatan kelayakan: Izin lokasi (GPS) terdeteksi dimatikan.', 'warning');
+          }
+        }).catch(() => {});
+      }
+    } catch { }
+  };
   const [showViolationWarningModal, setShowViolationWarningModal] = useState(false);
   const [violationWarningReason, setViolationWarningReason] = useState('');
   const [violationWarningCount, setViolationWarningCount] = useState(1);
@@ -1142,17 +1280,38 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
     return () => clearInterval(clockTimer);
   }, []);
 
-  // Alarm Darurat 3 Detik saat Layar Terkunci
+  // Alarm Darurat 3 Detik saat Layar Terkunci (dipicu terpusat 1x saat isLocked menjadi true; dibersihkan saat unlock/unmount)
   useEffect(() => {
     if (isLocked && currentStage === 'exam') {
       stopContinuousWarningAlarm();
       playLockedAlarmFor3Seconds();
+    } else if (!isLocked) {
+      if (lockAlarmTimerRef.current) {
+        clearTimeout(lockAlarmTimerRef.current);
+        lockAlarmTimerRef.current = null;
+      }
     }
   }, [isLocked, currentStage]);
+
+  // Pastikan seluruh alarm & AudioContext bersih saat StudentPortal unmount
+  useEffect(() => {
+    return () => {
+      stopContinuousWarningAlarm();
+      if (lockAlarmTimerRef.current) {
+        clearTimeout(lockAlarmTimerRef.current);
+        lockAlarmTimerRef.current = null;
+      }
+      if (audioContextRef.current) {
+        try { audioContextRef.current.close().catch(() => { }); } catch { }
+        audioContextRef.current = null;
+      }
+    };
+  }, []);
 
   // 2. Presence Heartbeat & Idle Timeout Monitor (Tahap 4: default 15 menit peserta, bebas false-logout saat sedang ujian iframe)
   const currentStageRef = useRef(currentStage);
   const activeExamRef = useRef(activeExam);
+  const activeAttemptRef = useRef(activeAttempt);
   const idleLogoutTriggeredRef = useRef(false);
 
   useEffect(() => {
@@ -1162,6 +1321,10 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
   useEffect(() => {
     activeExamRef.current = activeExam;
   }, [activeExam]);
+
+  useEffect(() => {
+    activeAttemptRef.current = activeAttempt;
+  }, [activeAttempt]);
 
   const performImmediateIdleLogout = React.useCallback(() => {
     if (idleLogoutTriggeredRef.current) return;
@@ -1180,7 +1343,12 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
       }
     } catch { }
     try {
+      sessionStorage.removeItem(`examguard_preflight_passed_${currentUser?.id}`);
+      localStorage.removeItem(`examguard_preflight_passed_${currentUser?.id}`);
       sessionStorage.removeItem(`examguard_gps_bypassed_${currentUser?.id}`);
+      sessionStorage.removeItem(`examguard_audio_tested_${currentUser?.id}`);
+      sessionStorage.removeItem(`examguard_notif_fallback_${currentUser?.id}`);
+      sessionStorage.removeItem(`examguard_media_granted_${currentUser?.id}`);
       setGpsPinBypassed(false);
     } catch { }
     onLogout();
@@ -1237,22 +1405,26 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
     };
   }, [institution?.student_idle_timeout_minutes, performImmediateIdleLogout]);
 
-  // 3. Load Exams, Attempts & Attendance for this Student (Sinkron dari Cache Memori & Server)
+  // 3. Load Exams, Attempts & Attendance khusus milik peserta ini (Step 5: filter per student_id agar O(1) lookup)
   const reloadData = (freshData = null) => {
     const allExams = freshData?.examSessions || freshData?.exam_sessions || storageService.getExamSessions();
-    const allAttempts = freshData?.attempts || freshData?.student_attempts || storageService.getAttempts();
-    const allAttendance = freshData?.attendance || freshData?.exam_attendance || storageService.getAttendance();
+    const rawAttempts = freshData?.attempts || freshData?.student_attempts || storageService.getAttempts();
+    const rawAttendance = freshData?.attendance || freshData?.exam_attendance || storageService.getAttendance();
+    const myId = currentUser?.id;
+    const myAttempts = myId ? rawAttempts.filter((a) => String(a.student_id) === String(myId)) : rawAttempts;
+    const myAttendance = myId ? rawAttendance.filter((a) => String(a.student_id) === String(myId)) : rawAttendance;
+
     setExams([...allExams]);
-    setAttempts([...allAttempts]);
-    setAttendance([...allAttendance]);
+    setAttempts([...myAttempts]);
+    setAttendance([...myAttendance]);
     if (freshData?.institution) setInstitution(freshData.institution);
     else setInstitution(storageService.getInstitution());
     if (freshData?.appModeConfig || freshData?.app_mode_config) setAppModeConfig(freshData.appModeConfig || freshData.app_mode_config);
     else setAppModeConfig(storageService.getAppModeConfig());
 
-    if (currentUser?.id) {
-      const freshUser = (Array.isArray(freshData?.users) && freshData.users.find((x) => x.id === currentUser.id)) ||
-        storageService.getUserById(currentUser.id);
+    if (myId) {
+      const freshUser = (Array.isArray(freshData?.users) && freshData.users.find((x) => x.id === myId)) ||
+        storageService.getUserById(myId);
       if (freshUser) {
         setCurrentUser((prev) => ({ ...prev, ...freshUser }));
       }
@@ -1261,24 +1433,24 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
 
   useEffect(() => {
     reloadData();
-    // Tarik snapshot terkini dari SQLite sekali saat portal dibuka
-    storageService.syncWithServer().then((fresh) => {
-      if (fresh) reloadData(fresh);
-    }).catch(() => { });
+    // Sinkronisasi ringan 1x saat portal dibuka (hanya state milik peserta sendiri + daftar soal)
+    syncStudentLightweight();
 
-    // Selalu pastikan status mode produksi/simulasi sinkron dari database SQLite
-    storageService.fetchAppModeFromServer().then((conf) => {
-      if (conf) setAppModeConfig(conf);
-    }).catch(() => { });
-
-    // Perbarui waktu real-time & status soal secara otomatis setiap 10 detik
-    const timerInterval = setInterval(() => {
-      setCurrentTime(new Date());
-    }, 10000);
+    let jitterTimer = null;
 
     const handleStorageUpdate = (e) => {
-      if (e?.detail?.event === 'snapshot') {
+      const ev = e?.detail?.event;
+      if (ev === 'presence_updated') return; // Abaikan event presence sekolah agar peserta tidak re-render sia-sia
+      if (ev === 'snapshot') {
         reloadData(e?.detail?.data);
+        return;
+      }
+      if (ev === 'sessions_updated' || ev === 'session_deleted') {
+        if (jitterTimer) clearTimeout(jitterTimer);
+        // Jitter acak 200-1200ms agar 1.000 peserta tidak menembak server bersamaan saat admin ubah soal
+        jitterTimer = setTimeout(() => {
+          syncStudentLightweight();
+        }, 200 + Math.floor(Math.random() * 1000));
         return;
       }
       reloadData();
@@ -1286,37 +1458,19 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
 
     const handleWindowFocus = () => {
       setCurrentTime(new Date());
-      storageService.syncWithServer().then((fresh) => {
-        if (fresh) reloadData(fresh);
-        else reloadData();
-      }).catch(() => reloadData());
     };
-
-    const unsubscribe = subscribeSync((event, data) => {
-      if (event === 'snapshot') {
-        reloadData(data);
-      } else if (event === 'sessions_updated' || event === 'session_deleted') {
-        storageService.syncWithServer().then((fresh) => {
-          if (fresh) reloadData(fresh);
-          else reloadData();
-        }).catch(() => reloadData());
-      } else {
-        reloadData();
-      }
-    });
 
     window.addEventListener('examguard_storage_updated', handleStorageUpdate);
     window.addEventListener('storage', handleStorageUpdate);
     window.addEventListener('focus', handleWindowFocus);
 
     return () => {
-      clearInterval(timerInterval);
-      unsubscribe();
+      if (jitterTimer) clearTimeout(jitterTimer);
       window.removeEventListener('examguard_storage_updated', handleStorageUpdate);
       window.removeEventListener('storage', handleStorageUpdate);
       window.removeEventListener('focus', handleWindowFocus);
     };
-  }, []);
+  }, [currentUser?.id]);
 
   // 4. Pre-Flight Verification Runner (Pemeriksaan Akurat Berdasarkan Setelan Riil Peramban Peserta)
   // Berjalan di latar belakang untuk memastikan setiap izin yang diwajibkan admin benar-benar diizinkan oleh peramban
@@ -1730,12 +1884,21 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
         },
       }));
     } else {
-      setPreflightStatus((prev) => ({
-        ...prev,
-        gps: { ...prev.gps, checking: true, message: 'Memeriksa sinyal GPS riil...' },
-      }));
+      let gpsCancelled = false;
+      let gpsSettled = false;
+      let gpsSafetyTimer = null;
+
+      const clearGpsSafety = () => {
+        if (gpsSafetyTimer) {
+          clearTimeout(gpsSafetyTimer);
+          gpsSafetyTimer = null;
+        }
+      };
 
       const processGpsPos = (pos, isRetrySample = false) => {
+        if (gpsCancelled) return;
+        gpsSettled = true;
+        clearGpsSafety();
         const studentLat = pos.coords.latitude;
         const studentLng = pos.coords.longitude;
         const accuracy = Math.round(pos.coords.accuracy || 0);
@@ -1768,19 +1931,25 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
           },
         }));
 
-        // Jika hasil pertama masih inconclusive (butuh sampel konfirmasi ke-2), ambil 1 sampel otomatis setelah 1.5 detik
-        if (!isRetrySample && !nextGps.passed && nextGps.status === 'inconclusive' && navigator.geolocation) {
+        // Jika hasil pertama masih inconclusive karena butuh sampel konfirmasi ke-2 (bukan karena akurasi buruk IP/WiFi ±20000m),
+        // ambil 1 sampel konfirmasi otomatis setelah 1.5 detik
+        const accuracyAcceptable = accuracy <= (gpsStabilityRef.current?.maxAcceptableAccuracyMeters || 350);
+        if (!isRetrySample && !nextGps.passed && nextGps.status === 'inconclusive' && accuracyAcceptable && navigator.geolocation) {
           setTimeout(() => {
+            if (gpsCancelled) return;
             navigator.geolocation.getCurrentPosition(
               (pos2) => processGpsPos(pos2, true),
               () => { },
-              { enableHighAccuracy: false, timeout: 10000, maximumAge: 15000 }
+              { enableHighAccuracy: true, timeout: 7000, maximumAge: 15000 }
             );
           }, 1500);
         }
       };
 
       const processGpsErr = (err) => {
+        if (gpsCancelled) return;
+        gpsSettled = true;
+        clearGpsSafety();
         const nextGps = evaluateGpsError(gpsStabilityRef.current, err.code, err.message, Date.now());
         gpsStabilityRef.current = nextGps;
         let msg = nextGps.message;
@@ -1802,46 +1971,131 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
         }));
       };
 
-      navigator.geolocation.getCurrentPosition(
-        (pos) => processGpsPos(pos, false),
-        (err) => {
-          // Fallback otomatis ke lokasi jaringan/WiFi jika GPS satelit timeout/tidak tersedia di dalam ruangan
-          if (err.code === 3 || err.code === 2) {
-            navigator.geolocation.getCurrentPosition(
-              (pos) => processGpsPos(pos, false),
-              processGpsErr,
-              { enableHighAccuracy: false, timeout: 10000, maximumAge: 30000 }
-            );
-            return;
-          }
-          processGpsErr(err);
-        },
-        { enableHighAccuracy: true, timeout: 12000, maximumAge: 0 }
-      );
+      const runAutoGpsFetch = () => {
+        if (gpsCancelled) return;
+        setPreflightStatus((prev) => ({
+          ...prev,
+          gps: { ...prev.gps, checking: true, message: 'Memeriksa sinyal GPS riil...' },
+        }));
+
+        // Hard safety timeout 10 detik: mencegah status checking stuck jika OS/browser tidak merespons
+        clearGpsSafety();
+        gpsSafetyTimer = setTimeout(() => {
+          if (gpsCancelled || gpsSettled) return;
+          gpsSettled = true;
+          setPreflightStatus((prev) => ({
+            ...prev,
+            gps: {
+              checking: false,
+              passed: false,
+              status: 'unavailable',
+              distance: prev.gps?.distance ?? null,
+              accuracy: prev.gps?.accuracy ?? null,
+              message: isInsecureContext
+                ? 'GPS tidak merespons pada koneksi HTTP. Wajib akses melalui HTTPS lalu klik "Minta Izin GPS".'
+                : 'Sensor GPS belum merespons. Pastikan Layanan Lokasi (GPS) perangkat aktif, lalu klik tombol "Minta Izin GPS" di bawah.',
+            },
+          }));
+        }, 10000);
+
+        navigator.geolocation.getCurrentPosition(
+          (pos) => processGpsPos(pos, false),
+          (err) => {
+            if (gpsCancelled || gpsSettled) return;
+            // Fallback otomatis ke lokasi jaringan/WiFi jika GPS satelit timeout/tidak tersedia di dalam ruangan
+            if (err.code === 3 || err.code === 2) {
+              navigator.geolocation.getCurrentPosition(
+                (pos) => processGpsPos(pos, false),
+                processGpsErr,
+                { enableHighAccuracy: false, timeout: 6000, maximumAge: 60000 }
+              );
+              return;
+            }
+            processGpsErr(err);
+          },
+          { enableHighAccuracy: true, timeout: 6000, maximumAge: 10000 }
+        );
+      };
+
+      // Cek status izin Geolocation terlebih dahulu agar tidak hang menunggu prompt otomatis di Safari/Chrome/Windows
+      if (navigator.permissions && navigator.permissions.query) {
+        navigator.permissions
+          .query({ name: 'geolocation' })
+          .then((perm) => {
+            if (gpsCancelled) return;
+            if (perm.state === 'denied') {
+              processGpsErr({ code: 1, message: 'Permission denied' });
+            } else if (perm.state === 'prompt') {
+              setPreflightStatus((prev) => ({
+                ...prev,
+                gps: {
+                  checking: false,
+                  passed: false,
+                  status: 'prompt',
+                  distance: null,
+                  message: isInsecureContext
+                    ? 'Akses GPS memerlukan koneksi HTTPS. Buka via HTTPS lalu klik "Minta Izin GPS".'
+                    : 'Izin lokasi GPS belum diberikan. Klik tombol kuning "Minta Izin GPS" di bawah.',
+                },
+              }));
+            } else {
+              runAutoGpsFetch();
+            }
+          })
+          .catch(() => {
+            runAutoGpsFetch();
+          });
+      } else {
+        runAutoGpsFetch();
+      }
+
+      return () => {
+        gpsCancelled = true;
+        clearGpsSafety();
+      };
     }
-  }, [currentStage, institution, currentUser, recheckTrigger, audioTested]);
+  }, [
+    currentStage,
+    recheckTrigger,
+    audioTested,
+    gpsPinBypassed,
+    currentUser?.id,
+    currentUser?.google_linked,
+    currentUser?.google_email,
+    institution?.gps_enabled,
+    institution?.center_lat,
+    institution?.center_lng,
+    institution?.max_radius_meters,
+    institution?.google_oauth_verified,
+    institution?.google_oauth_enabled,
+    institution?.google_client_id,
+    JSON.stringify(institution?.browser_permissions || {}),
+    JSON.stringify(appModeConfig || {}),
+  ]);
 
   // Listener Real-time Perubahan Mode Fullscreen (Layar Penuh)
   useEffect(() => {
     const handleFullscreenChange = () => {
+      if (isIOS || (isSimMode && Boolean(appModeConfig?.bypass_fullscreen))) return;
+      const perms = typeof institution?.browser_permissions === 'string'
+        ? (() => { try { return JSON.parse(institution.browser_permissions); } catch { return {}; } })()
+        : (institution?.browser_permissions || {});
+      if (perms.fullscreen === false) return;
       const isFs = Boolean(
         document.fullscreenElement ||
         document.webkitFullscreenElement ||
         document.mozFullScreenElement
       );
-      const perms = institution?.browser_permissions || {};
-      if (perms.fullscreen !== false) {
-        setPreflightStatus((prev) => ({
-          ...prev,
-          fullscreen: {
-            checking: false,
-            passed: isFs,
-            message: isFs
-              ? 'Mode Layar Penuh (Fullscreen) telah aktif'
-              : 'Layar Penuh belum aktif. Klik tombol "Masuk Layar Penuh" di bawah.',
-          },
-        }));
-      }
+      setPreflightStatus((prev) => ({
+        ...prev,
+        fullscreen: {
+          checking: false,
+          passed: isFs,
+          message: isFs
+            ? 'Mode Layar Penuh (Fullscreen) telah aktif'
+            : 'Layar Penuh belum aktif. Klik tombol "Masuk Layar Penuh" di bawah.',
+        },
+      }));
     };
 
     document.addEventListener('fullscreenchange', handleFullscreenChange);
@@ -1996,7 +2250,7 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
     }
   };
 
-  // 1. Minta Izin & Periksa Lokasi GPS Riil (dengan fallback indoor WiFi/Seluler)
+  // 1. Minta Izin & Periksa Lokasi GPS Riil (dengan fallback indoor WiFi/Seluler + safety timeout anti-stuck)
   const handleRequestGps = () => {
     setPreflightStatus((prev) => ({
       ...prev,
@@ -2011,7 +2265,31 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
       return;
     }
 
+    let settled = false;
+    const safetyTimer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      const msg = isInsecureContext
+        ? 'Akses GPS diblokir karena halaman dibuka via HTTP. Wajib menggunakan alamat HTTPS.'
+        : 'Tidak ada respons dari sensor GPS. Pastikan Layanan Lokasi (GPS) aktif & klik "Izinkan" pada popup browser, lalu coba lagi.';
+      setPreflightStatus((prev) => ({
+        ...prev,
+        gps: {
+          checking: false,
+          passed: false,
+          status: 'unavailable',
+          distance: prev.gps?.distance ?? null,
+          accuracy: prev.gps?.accuracy ?? null,
+          message: msg,
+        },
+      }));
+      showNotification(msg, 'error');
+    }, 14000);
+
     const onGpsSuccess = (pos) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(safetyTimer);
       const studentLat = pos.coords.latitude;
       const studentLng = pos.coords.longitude;
       const accuracy = Math.round(pos.coords.accuracy || 0);
@@ -2054,6 +2332,9 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
     };
 
     const onGpsError = (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(safetyTimer);
       const nextGps = evaluateGpsError(gpsStabilityRef.current, err.code, err.message, Date.now());
       gpsStabilityRef.current = nextGps;
       let msg = nextGps.message;
@@ -2079,17 +2360,18 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
     navigator.geolocation.getCurrentPosition(
       onGpsSuccess,
       (err) => {
+        if (settled) return;
         if (err.code === 3 || err.code === 2) {
           navigator.geolocation.getCurrentPosition(
             onGpsSuccess,
             onGpsError,
-            { enableHighAccuracy: false, timeout: 10000, maximumAge: 30000 }
+            { enableHighAccuracy: false, timeout: 6000, maximumAge: 60000 }
           );
           return;
         }
         onGpsError(err);
       },
-      { enableHighAccuracy: true, timeout: 12000, maximumAge: 0 }
+      { enableHighAccuracy: true, timeout: 7000, maximumAge: 10000 }
     );
   };
 
@@ -2655,10 +2937,21 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
     }
   }, [allPreflightPassed, currentUser?.id, hasPassedOnce]);
 
-  // Sequencer Animasi Popup Pemeriksaan Izin Sistem (Popup Loading Berulang Berurutan)
-  useEffect(() => {
-    if (currentStage === 'exam' || !showVerificationPopup) return;
+  const verificationFinalizedRef = useRef(false);
+  const verificationCloseTimerRef = useRef(null);
 
+  // Sequencer Animasi Popup Pemeriksaan Izin Sistem (Popup Loading Berulang Berurutan — 1x per pembukaan)
+  useEffect(() => {
+    if (currentStage === 'exam' || !showVerificationPopup) {
+      verificationFinalizedRef.current = false;
+      if (verificationCloseTimerRef.current) {
+        clearTimeout(verificationCloseTimerRef.current);
+        verificationCloseTimerRef.current = null;
+      }
+      return;
+    }
+
+    verificationFinalizedRef.current = false;
     setVerificationCurrentStep(0);
     setVerificationOutcome(null);
 
@@ -2675,49 +2968,70 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
     return () => clearInterval(stepInterval);
   }, [showVerificationPopup, currentStage]);
 
-  // Evaluasi Hasil Kelayakan Setelah 8 Komponen Diperiksa (tunggu pemeriksaan asinkron GPS/Kamera selesai dulu)
+  // Evaluasi Hasil Kelayakan Setelah 8 Komponen Diperiksa:
+  // - Jika SUDAH ADA minimal 1 poin wajib yang gagal (!isChecking && !passed), LANGSUNG alihkan ke laman ceklis izin tanpa menunggu sensor lain
+  // - Timer penutupan disimpan di ref agar TIDAK PERNAH dibatalkan oleh update preflightStatus (anti-stuck)
   useEffect(() => {
     if (verificationCurrentStep < 8 || !showVerificationPopup || currentStage === 'exam') return;
+    if (verificationFinalizedRef.current) return;
+
+    const finalizeVerification = (itemsToCheck) => {
+      if (verificationFinalizedRef.current) return;
+      verificationFinalizedRef.current = true;
+      const failed = itemsToCheck.some((it) => it.isRequired && !it.passed);
+
+      if (failed) {
+        setVerificationOutcome('failed');
+        verificationCloseTimerRef.current = setTimeout(() => {
+          verificationCloseTimerRef.current = null;
+          setShowVerificationPopup(false);
+          if (currentStage !== 'preflight') {
+            setCurrentStage('preflight');
+            showNotification(
+              'Terdapat izin browser wajib yang belum terpenuhi. Anda dialihkan ke laman pemeriksaan kelayakan.',
+              'warning'
+            );
+          }
+          try {
+            sessionStorage.removeItem(`examguard_preflight_passed_${currentUser?.id}`);
+            localStorage.removeItem(`examguard_preflight_passed_${currentUser?.id}`);
+          } catch { }
+          setHasPassedOnce(false);
+        }, 650);
+      } else {
+        setVerificationOutcome('success');
+        verificationCloseTimerRef.current = setTimeout(() => {
+          verificationCloseTimerRef.current = null;
+          setShowVerificationPopup(false);
+          if (currentUser?.id) {
+            try {
+              sessionStorage.setItem(`examguard_preflight_passed_${currentUser.id}`, 'true');
+              localStorage.setItem(`examguard_preflight_passed_${currentUser.id}`, 'true');
+            } catch { }
+          }
+          setHasPassedOnce(true);
+          setCurrentStage('home');
+        }, 650);
+      }
+    };
 
     const items = getVerificationItems();
-    const stillChecking = items.some((it) => it.isRequired && it.isChecking);
-    if (stillChecking) return;
-
-    const failed = items.some((it) => it.isRequired && !it.passed);
-
-    if (failed) {
-      setVerificationOutcome('failed');
-      const endTimer = setTimeout(() => {
-        setShowVerificationPopup(false);
-        if (currentStage !== 'preflight') {
-          setCurrentStage('preflight');
-          showNotification(
-            'Terdapat izin browser wajib yang belum terpenuhi. Anda dialihkan ke laman pemeriksaan kelayakan.',
-            'warning'
-          );
-        }
-        try {
-          sessionStorage.removeItem(`examguard_preflight_passed_${currentUser?.id}`);
-          localStorage.removeItem(`examguard_preflight_passed_${currentUser?.id}`);
-        } catch { }
-        setHasPassedOnce(false);
-      }, 850);
-      return () => clearTimeout(endTimer);
-    } else {
-      setVerificationOutcome('success');
-      const endTimer = setTimeout(() => {
-        setShowVerificationPopup(false);
-        if (currentUser?.id) {
-          try {
-            sessionStorage.setItem(`examguard_preflight_passed_${currentUser.id}`, 'true');
-            localStorage.setItem(`examguard_preflight_passed_${currentUser.id}`, 'true');
-          } catch { }
-        }
-        setHasPassedOnce(true);
-        setCurrentStage('home');
-      }, 700);
-      return () => clearTimeout(endTimer);
+    const hasConfirmedFailure = items.some((it) => it.isRequired && !it.isChecking && !it.passed);
+    if (hasConfirmedFailure) {
+      finalizeVerification(items);
+      return;
     }
+
+    const stillChecking = items.some((it) => it.isRequired && it.isChecking);
+    if (stillChecking) {
+      // Batas tunggu maksimal 4 detik jika semua item lain lolos & tinggal menunggu 1 sensor asinkron (mis. GPS)
+      const maxWaitTimer = setTimeout(() => {
+        finalizeVerification(getVerificationItems());
+      }, 4000);
+      return () => clearTimeout(maxWaitTimer);
+    }
+
+    finalizeVerification(items);
   }, [verificationCurrentStep, showVerificationPopup, currentStage, currentUser?.id, preflightStatus]);
 
   // Helper: Format Jadwal Ujian (Tanggal & Waktu Mulai - Selesai)
@@ -2816,7 +3130,7 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
       };
     }
 
-    const isInProgress = attempt && attempt.status === 'IN_PROGRESS';
+    const isInProgress = attempt && (attempt.status === 'IN_PROGRESS' || attempt.status === 'UNLOCKED');
 
     return {
       code: 'ACTIVE',
@@ -2905,40 +3219,64 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
     setSelectedExam(exam);
     setShowWarningModal(true);
     setAgreedToRules(false);
-    // Pemicu awal Fullscreen pada user gesture pertama
-    try {
-      if (!document.fullscreenElement && hasNativeFullscreen && !isIOS) {
-        const el = document.documentElement;
-        if (el.requestFullscreen) el.requestFullscreen().catch(() => { });
-        else if (el.webkitRequestFullscreen) el.webkitRequestFullscreen().catch(() => { });
-      }
-    } catch { }
+    setConfirmedEmailMatch(false);
+    setStartTokenInput('');
+    setStartTokenError('');
+    // Pemicu awal Fullscreen hanya jika mode wajib fullscreen aktif
+    const requireFs = browserPerms.fullscreen !== false && !(isSimMode && Boolean(appModeConfig?.bypass_fullscreen));
+    if (requireFs) {
+      try {
+        if (!document.fullscreenElement && hasNativeFullscreen && !isIOS) {
+          const el = document.documentElement;
+          if (el.requestFullscreen) el.requestFullscreen().catch(() => { });
+          else if (el.webkitRequestFullscreen) el.webkitRequestFullscreen().catch(() => { });
+        }
+      } catch { }
+    }
   };
 
   const handleConfirmStartExam = async () => {
     if (!agreedToRules || !selectedExam || isStartingExam) return;
-
-    // 1. UTAMAKAN LANGSUNG MASUK FULLSCREEN SECARA SINKRON PADA USER GESTURE (PERTAMA KALI)
-    // Tidak boleh didahului await async lain agar token user activation peramban tidak kedaluwarsa
-    try {
-      const el = document.documentElement;
-      if (el.requestFullscreen) {
-        await el.requestFullscreen();
-      } else if (el.webkitRequestFullscreen) {
-        await el.webkitRequestFullscreen();
-      } else if (el.mozRequestFullScreen) {
-        await el.mozRequestFullScreen();
-      } else if (el.msRequestFullscreen) {
-        await el.msRequestFullscreen();
-      }
-    } catch (err) {
-      console.warn('Layar penuh tidak diizinkan atau diblokir:', err);
+    const regEmailCheck =
+      currentUser?.google_email ||
+      (currentUser?.email && currentUser.email !== '-' && currentUser.email !== 'student@gmail.com' ? currentUser.email : '');
+    if (regEmailCheck && !confirmedEmailMatch) {
+      showNotification('Centang konfirmasi kesesuaian email Google terlebih dahulu.', 'warning');
+      return;
     }
 
-    // Fallback perangkat iOS Safari
-    if (isIOS || !hasNativeFullscreen) {
-      document.body.classList.add('ios-viewport-fullscreen');
-      window.scrollTo(0, 1);
+    const requiresStartToken = Boolean(selectedExam.has_exam_token || selectedExam.exam_token);
+    const cleanedStartToken = String(startTokenInput || '').trim().toUpperCase();
+    if (requiresStartToken && !cleanedStartToken) {
+      setStartTokenError('Masukkan Token Mulai ujian terlebih dahulu.');
+      return;
+    }
+
+    setStartTokenError('');
+    setIsStartingExam(true);
+
+    const requireFs = browserPerms.fullscreen !== false && !(isSimMode && Boolean(appModeConfig?.bypass_fullscreen));
+    if (requireFs) {
+      // 1. Masuk fullscreen sinkron pada user gesture bila diwajibkan
+      try {
+        const el = document.documentElement;
+        if (el.requestFullscreen) {
+          await el.requestFullscreen();
+        } else if (el.webkitRequestFullscreen) {
+          await el.webkitRequestFullscreen();
+        } else if (el.mozRequestFullScreen) {
+          await el.mozRequestFullScreen();
+        } else if (el.msRequestFullscreen) {
+          await el.msRequestFullscreen();
+        }
+      } catch (err) {
+        console.warn('Layar penuh tidak diizinkan atau diblokir:', err);
+      }
+
+      if (isIOS || !hasNativeFullscreen) {
+        document.body.classList.add('ios-viewport-fullscreen');
+        window.scrollTo(0, 1);
+      }
     }
 
     // 2. Aktifkan audio context secara non-blocking (tanpa await agar tidak memblokir render ujian)
@@ -2965,19 +3303,9 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
     }
 
     // 3. Validasi & mulai ujian melalui aksi server khusus (Tahap 2 & 3: cek token mulai, jadwal, status, waktu mulai dari server)
-    const requiresStartToken = Boolean(selectedExam.has_exam_token || selectedExam.exam_token);
-    const cleanedStartToken = String(startTokenInput || '').trim().toUpperCase();
-    if (requiresStartToken && !cleanedStartToken) {
-      setStartTokenError('Masukkan Token Mulai ujian terlebih dahulu.');
-      return;
-    }
-
-    setStartTokenError('');
-    setIsStartingExam(true);
     try {
       const startRes = await storageService.startExamAttempt(currentUser.id, selectedExam.id, {
         examToken: cleanedStartToken,
-        bypassSchedule: appModeConfig?.app_mode === 'simulation',
       });
       if (!startRes || !startRes.success || !startRes.attempt) {
         reloadData();
@@ -2992,8 +3320,19 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
       }
 
       const updatedAttempt = startRes.attempt;
-      const initialTimeSpent = updatedAttempt.time_spent_seconds || 0;
-      const remaining = Math.max(0, (selectedExam.duration_minutes || 60) * 60 - initialTimeSpent);
+      const durationSec = (selectedExam.duration_minutes || 60) * 60;
+      const elapsedFromStart = updatedAttempt.started_at
+        ? Math.max(0, Math.floor((Date.now() - new Date(updatedAttempt.started_at).getTime()) / 1000))
+        : 0;
+      const effectiveElapsed = Math.max(updatedAttempt.time_spent_seconds || 0, elapsedFromStart);
+      let remaining = Math.max(0, durationSec - effectiveElapsed);
+      if (selectedExam.end_time && appModeConfig?.app_mode !== 'simulation') {
+        const endMs = new Date(selectedExam.end_time).getTime();
+        if (!Number.isNaN(endMs)) {
+          const untilEnd = Math.max(0, Math.floor((endMs - Date.now()) / 1000));
+          remaining = Math.min(remaining, untilEnd);
+        }
+      }
 
       setActiveExam({
         ...selectedExam,
@@ -3036,39 +3375,7 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
     }
   }, [isGformLoading, gformKey]);
 
-  // 5b. Sensor Koneksi Ping Google Real-Time (Latency ke Server Google dalam ms)
-  useEffect(() => {
-    if (currentStage !== 'exam' || !activeAttempt?.id) return;
-
-    const checkGooglePing = async () => {
-      try {
-        const tStart = performance.now();
-        // Endpoint Google generate_204 sangat ringan (0 byte) dan bebas CORS
-        await fetch(`https://www.gstatic.com/generate_204?_t=${Date.now()}`, {
-          mode: 'no-cors',
-          cache: 'no-store',
-        });
-        const latencyMs = Math.max(1, Math.round(performance.now() - tStart));
-        storageService.updateAttemptPing(activeAttempt.id, latencyMs);
-      } catch {
-        try {
-          const tStart = performance.now();
-          await fetch(`https://docs.google.com/forms/d/e/viewform?_t=${Date.now()}`, {
-            mode: 'no-cors',
-            cache: 'no-store',
-          });
-          const latencyMs = Math.max(1, Math.round(performance.now() - tStart));
-          storageService.updateAttemptPing(activeAttempt.id, latencyMs);
-        } catch {
-          // Gagal koneksi ke server google
-        }
-      }
-    };
-
-    checkGooglePing();
-    const pingTimer = setInterval(checkGooglePing, 45000);
-    return () => clearInterval(pingTimer);
-  }, [currentStage, activeAttempt?.id]);
+  // 5b. Sensor latensi sudah terukur otomatis oleh measureGooglePing (15s) dan dikirim bersama heartbeat ujian (Step 5: hapus duplikasi ping 45s & endpoint /ping)
 
   // Handler Buka Kunci Cepat untuk Mode Simulasi / Pengujian Lokal
   const handleSimulationQuickUnlock = () => {
@@ -3113,16 +3420,17 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
     }
   };
 
-  // Handler Periksa Status Buka Kunci pada Card Soal di Beranda
+  // Handler Periksa Status Buka Kunci pada Card Soal di Beranda (pakai endpoint ringan khusus peserta)
   const handleCheckCardUnlock = async (examId) => {
     if (checkingUnlockExamId) return;
     setCheckingUnlockExamId(examId);
     try {
-      await storageService.syncWithServer();
-      reloadData();
-      const att = storageService.getAttempt(currentUser.id, examId);
-      if (att && (att.status === 'IN_PROGRESS' || att.status === 'UNLOCKED')) {
-        showNotification('Status ujian telah dibuka oleh Proktor! Silakan klik Mulai Ujian.', 'success');
+      const merged = await syncStudentLightweight();
+      const att = (merged?.attempts || []).find((a) => String(a.exam_session_id) === String(examId)) || storageService.getAttempt(currentUser.id, examId);
+      if (!att || att.status === 'RESET_BY_PROCTOR') {
+        showNotification('Pekerjaan telah direset oleh Proktor! Anda dapat memulai ulang ujian.', 'success');
+      } else if (att.status === 'IN_PROGRESS' || att.status === 'UNLOCKED') {
+        showNotification('Status ujian telah dibuka oleh Proktor! Silakan klik Lanjutkan Ujian.', 'success');
       } else {
         showNotification('Status masih TERKUNCI. Mintalah Proktor untuk menekan Buka Kunci di dashboard.', 'warning');
       }
@@ -3141,8 +3449,8 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
     openConfirm({
       title: 'Kembali ke Beranda?',
       message: 'Anda akan keluar dari layar ujian ini ke beranda. Status ujian tetap tercatat terkunci sampai dibuka oleh pengawas.',
-      confirmLabel: 'Kembali ke Beranda',
-      cancelLabel: 'Batal',
+      confirmText: 'Kembali ke Beranda',
+      cancelText: 'Batal',
       onConfirm: () => {
         if (document.fullscreenElement && document.exitFullscreen) {
           document.exitFullscreen().catch(() => { });
@@ -3240,9 +3548,8 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
           } catch { }
         }
       } else {
-        // Mencapai batas maksimal toleransi: KUNCI TOTAL LAYAR UJIAN & BUNYIKAN ALARM KUNCI SELAMA 3 DETIK SAJA
+        // Mencapai batas maksimal toleransi: KUNCI TOTAL LAYAR UJIAN (alarm kunci 3 detik dipicu terpusat oleh useEffect isLocked)
         stopContinuousWarningAlarm();
-        playLockedAlarmFor3Seconds();
 
         const lockedAttempt = storageService.saveAttempt({
           id: currentAttempt?.id,
@@ -3304,6 +3611,10 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
     };
 
     const handleWindowFocus = () => {
+      // Jika fokus kembali dari dialog konfirmasi native Google Form, coba auto-fullscreen & cek ulang kelayakan
+      if (fsGraceTimerRef.current && !document.hidden && !isLocked) {
+        tryAutoRestoreFullscreenAndRecheck();
+      }
       // Peserta memfokuskan kembali jendela browser ujian:
       // Alarm HANYA boleh berhenti jika jendela sudah kembali dalam mode Layar Penuh (Fullscreen)
       const isFullscreen = Boolean(document.fullscreenElement || document.webkitFullscreenElement);
@@ -3355,8 +3666,33 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
       setIsDomFullscreen(isFullscreen);
 
       if (!isFullscreen) {
+        // Jika keluar fullscreen terjadi saat fokus berada di dalam iframe Google Form dan halaman tetap terlihat
+        // (contoh: dialog konfirmasi native Chrome "Halaman tersemat di docs.google.com menyatakan..." saat klik Kirim),
+        // beri toleransi 15 detik tanpa alarm/pelanggaran agar peserta bisa klik "Oke" dan mengirim jawaban dengan tenang.
+        const isInsideIframeDialog = !document.hidden && document.activeElement?.tagName === 'IFRAME';
+        if (isInsideIframeDialog) {
+          clearFsGraceTimers();
+          setFsGraceCountdown(15);
+          setShowFullscreenGraceBanner(true);
+          fsGraceIntervalRef.current = setInterval(() => {
+            setFsGraceCountdown((prev) => (prev > 1 ? prev - 1 : 0));
+          }, 1000);
+          fsGraceTimerRef.current = setTimeout(() => {
+            clearFsGraceTimers();
+            const stillNotFs = !Boolean(document.fullscreenElement || document.webkitFullscreenElement || document.mozFullScreenElement);
+            if (stillNotFs && currentStage === 'exam' && !isLocked) {
+              setShowFullscreenGraceBanner(false);
+              handleViolation('Keluar dari mode Layar Penuh (Fullscreen) melebihi batas toleransi.');
+            }
+          }, 15000);
+          return;
+        }
+        clearFsGraceTimers();
+        setShowFullscreenGraceBanner(false);
         handleViolation('Keluar dari mode Layar Penuh (Fullscreen).');
       } else {
+        clearFsGraceTimers();
+        setShowFullscreenGraceBanner(false);
         if (!isLocked) {
           stopContinuousWarningAlarm();
           setShowViolationWarningModal(false);
@@ -3477,7 +3813,8 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
           // Adaptive load control: perpanjang interval menjadi 5 menit jika server lambat (>1500ms)
           currentBackoffMs = latency > 1500 ? 300000 : 180000;
 
-          if (!serverAttempt || serverAttempt.status === 'RESET_BY_PROCTOR' || (activeAttempt?.attempt_revision && serverAttempt.attempt_revision > activeAttempt.attempt_revision)) {
+          const currentRev = activeAttemptRef.current?.attempt_revision;
+          if (!serverAttempt || serverAttempt.status === 'RESET_BY_PROCTOR' || (currentRev && serverAttempt.attempt_revision > currentRev)) {
             handleRemoteExamReset('Pekerjaan ujian Anda telah direset oleh Pengawas. Silakan mulai ulang dari beranda.');
             return;
           }
@@ -3489,7 +3826,6 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
           if (serverAttempt.status === 'LOCKED' && !isLocked) {
             setIsLocked(true);
             setLockReason(serverAttempt.last_violation_reason || 'Terkunci oleh server pengawas.');
-            playLockedAlarmFor3Seconds();
           } else if ((serverAttempt.status === 'IN_PROGRESS' || serverAttempt.status === 'UNLOCKED') && isLocked) {
             setIsLocked(false);
             setLockReason('');
@@ -3524,6 +3860,7 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
       if (Date.now() - examEnterTimestampRef.current < 5000) return;
 
       if (!isIOS && hasNativeFullscreen) {
+        if (fsGraceTimerRef.current) return;
         const isFs = Boolean(document.fullscreenElement || document.webkitFullscreenElement || document.mozFullScreenElement);
         if (!isFs) {
           handleViolation('Pemeriksaan berkala: Peramban tidak dalam mode Layar Penuh.');
@@ -3549,6 +3886,7 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
       if (lockAlarmTimerRef.current) {
         clearTimeout(lockAlarmTimerRef.current);
       }
+      clearFsGraceTimers();
       if (syncTimer) clearTimeout(syncTimer);
       clearInterval(fsCheckInterval);
       window.removeEventListener('visibilitychange', handleVisibilityChange);
@@ -3564,7 +3902,7 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
       window.removeEventListener('keyup', handleKeyUp);
       window.removeEventListener('contextmenu', handleContextMenu);
     };
-  }, [currentStage, activeExam, isLocked, currentUser, showViolationWarningModal]);
+  }, [currentStage, activeExam?.id, isLocked, currentUser?.id]);
 
   // Helper Tahap 2: Keluar aman ke beranda saat pengawas mereset/menyelesaikan sesi secara realtime
   const handleRemoteExamReset = (noticeMsg) => {
@@ -3657,7 +3995,11 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
       secondsPassed += 1;
       setRemainingSeconds((prev) => {
         if (prev <= 1) {
-          setIsTimeExpired(true);
+          if (prev === 1) {
+            setIsTimeExpired(true);
+            setShowFinishConfirmModal(true);
+            showNotification('Waktu pengerjaan ujian telah habis! Pastikan Anda sudah menekan KIRIM di Google Form lalu selesaikan ujian.', 'warning');
+          }
           return 0;
         }
         return prev - 1;
@@ -3687,26 +4029,37 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
     return () => clearInterval(timer);
   }, [currentStage, activeExam?.id, isLocked]);
 
-  // 8. Sinkronisasi Real-Time Buka Kunci dari Pengawas saat Layar Terkunci
+  // 8. Sinkronisasi Real-Time Buka Kunci dari Pengawas saat Layar Terkunci (wajib terverifikasi server, anti-bypass localStorage)
   useEffect(() => {
     if (currentStage !== 'exam' || !isLocked || !activeExam) return;
+    let isVerifyingUnlock = false;
 
-    const performUnlockIfPermitted = (incomingAttempt = null) => {
-      const att = incomingAttempt || storageService.getAttempt(currentUser.id, activeExam.id);
-      if (att && (att.status === 'IN_PROGRESS' || att.status === 'UNLOCKED')) {
+    const applyServerUnlock = (serverAtt) => {
+      if (serverAtt && (serverAtt.status === 'IN_PROGRESS' || serverAtt.status === 'UNLOCKED')) {
+        stopContinuousWarningAlarm();
         setIsLocked(false);
         setLockReason('');
-        setActiveAttempt(att);
+        setActiveAttempt(serverAtt);
         setShowViolationWarningModal(false);
-        // Masuk kembali ke fullscreen
-        if (document.documentElement.requestFullscreen) {
+        if (browserPerms.fullscreen !== false && !(isSimMode && Boolean(appModeConfig?.bypass_fullscreen)) && document.documentElement.requestFullscreen) {
           document.documentElement.requestFullscreen().catch(() => { });
         }
         showNotification('Layar ujian berhasil dibuka oleh Pengawas! Silakan lanjutkan pengerjaan.', 'success');
       }
     };
 
-    // 1. Terima sinyal instan via WebSocket via dbService
+    const verifyAndUnlockFromServer = async () => {
+      if (isVerifyingUnlock) return;
+      isVerifyingUnlock = true;
+      try {
+        const serverAtt = await dbService.getAttemptFresh(currentUser.id, activeExam.id);
+        applyServerUnlock(serverAtt);
+      } catch { } finally {
+        isVerifyingUnlock = false;
+      }
+    };
+
+    // 1. Terima sinyal instan via WebSocket lalu verifikasi langsung ke server
     const unsubscribe = subscribeSync((event, data) => {
       const evName = typeof event === 'string' ? event : data?.event || data?.action;
       if (
@@ -3722,20 +4075,18 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
           ((incomingAttempt.student_id === currentUser.id || incomingAttempt.student_nisn === currentUser.nisn) &&
             incomingAttempt.exam_session_id === activeExam.id)
         ) {
-          performUnlockIfPermitted(incomingAttempt);
+          verifyAndUnlockFromServer();
         }
       }
     });
 
-    // 2. Event storage browser native & custom event
-    const handleStorageChange = (e) => {
-      const incomingAttempt = e?.detail?.attempt;
-      performUnlockIfPermitted(incomingAttempt);
+    // 2. Event internal app (tidak lagi percaya langsung perubahan localStorage mentah tanpa cek server)
+    const handleStorageChange = () => {
+      verifyAndUnlockFromServer();
     };
-    window.addEventListener('storage', handleStorageChange);
     window.addEventListener('examguard_storage_updated', handleStorageChange);
 
-    // 3. Polling ringan khusus status peserta sendiri setiap 4 detik (+ jitter) — tanpa menarik snapshot penuh
+    // 3. Polling ringan khusus status peserta sendiri setiap 4 detik (+ jitter) — langsung dari server
     const pollDelayMs = 4000 + Math.floor(Math.random() * 1000);
     const checkLockStatus = setInterval(async () => {
       try {
@@ -3744,21 +4095,20 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
           ? state.attempts.find((a) => String(a.exam_session_id) === String(activeExam.id))
           : null;
         if (matched) {
-          performUnlockIfPermitted(matched);
+          applyServerUnlock(matched);
         }
       } catch { }
     }, pollDelayMs);
 
     return () => {
       unsubscribe();
-      window.removeEventListener('storage', handleStorageChange);
       window.removeEventListener('examguard_storage_updated', handleStorageChange);
       clearInterval(checkLockStatus);
     };
   }, [currentStage, isLocked, activeExam, currentUser]);
 
   // 9. Tombol Selesaikan Ujian (Transaksi Atomik COMPLETED + HADIR di Server, Idempotent, Tunggu Konfirmasi Sebelum Tutup)
-  const handleFinishExam = async (isAutoTimeOut = false) => {
+  const handleFinishExam = async (isAutoTimeOut = false, exitWithoutSubmit = false) => {
     if (!activeExam || isFinishingExam) return;
 
     setIsFinishingExam(true);
@@ -3766,6 +4116,7 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
       const res = await storageService.finishExamAttempt(currentUser.id, activeExam.id, {
         attemptRevision: activeAttempt?.attempt_revision || 1,
         timeSpentSeconds: activeAttempt?.time_spent_seconds || 0,
+        ...(exitWithoutSubmit ? { exitWithoutSubmit: true } : {}),
       });
 
       if (!res || !res.success) {
@@ -5342,8 +5693,20 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
 
         {/* Toast Notifikasi Peserta */}
         {toast.show && (
-          <div className="fixed bottom-5 right-5 z-[9999] flex items-center gap-2.5 px-4 py-3 bg-zinc-900 text-white rounded-xl shadow-2xl border border-zinc-700 text-xs animate-in fade-in slide-in-from-bottom-2">
-            <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+          <div className={`fixed bottom-5 right-5 z-[9999] flex items-center gap-2.5 px-4 py-3 text-white rounded-xl shadow-2xl border text-xs animate-in fade-in slide-in-from-bottom-2 ${
+            toast.type === 'error' ? 'bg-rose-950 border-rose-700'
+              : toast.type === 'warning' ? 'bg-amber-950 border-amber-700'
+                : 'bg-zinc-900 border-zinc-700'
+          }`}>
+            {toast.type === 'error' ? (
+              <XCircle className="w-4 h-4 text-rose-400 shrink-0" />
+            ) : toast.type === 'warning' ? (
+              <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
+            ) : toast.type === 'info' ? (
+              <AlertCircle className="w-4 h-4 text-blue-400 shrink-0" />
+            ) : (
+              <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+            )}
             <span>{toast.message}</span>
           </div>
         )}
@@ -5480,6 +5843,18 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
               </span>
             </div>
 
+            {/* Tombol Hard Refresh (Tanpa Logout) */}
+            <button
+              type="button"
+              onClick={handleHardRefreshHome}
+              disabled={isHardRefreshingHome}
+              title="Muat ulang penuh (Hard Refresh) tanpa keluar dari akun"
+              className="inline-flex items-center gap-1.5 p-1.5 sm:px-3 sm:py-1.5 rounded-lg border border-zinc-300 bg-white hover:bg-zinc-100 text-xs font-semibold text-zinc-700 shadow-2xs transition-all cursor-pointer shrink-0 disabled:opacity-60"
+            >
+              <RefreshCw className={`w-4 h-4 ${isHardRefreshingHome ? 'animate-spin text-blue-600' : 'text-zinc-600'}`} />
+              <span className="hidden sm:inline">{isHardRefreshingHome ? 'Memuat...' : 'Refresh'}</span>
+            </button>
+
             {/* Tombol Keluar (Merah) */}
             <button
               onClick={handleConfirmLogout}
@@ -5514,25 +5889,34 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
                 <button
                   type="button"
                   onClick={() => setShowPreflightModal(true)}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 text-xs font-semibold cursor-pointer transition-colors"
+                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border text-xs font-semibold cursor-pointer transition-colors ${
+                    allPreflightPassed
+                      ? 'bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border-emerald-200'
+                      : 'bg-amber-50 hover:bg-amber-100 text-amber-900 border-amber-300'
+                  }`}
                   title="Klik untuk melihat rincian pemeriksaan kelayakan"
                 >
-                  <ShieldCheck className="w-3.5 h-3.5 text-emerald-600" />
-                  <span>Kelayakan Sistem Lolos</span>
+                  <ShieldCheck className={`w-3.5 h-3.5 ${allPreflightPassed ? 'text-emerald-600' : 'text-amber-600'}`} />
+                  <span>{allPreflightPassed ? 'Kelayakan Sistem Lolos' : 'Periksa Kelayakan Sistem'}</span>
                 </button>
 
                 <button
                   type="button"
-                  onClick={() => {
-                    openAlert({
-                      title: 'Lihat Nilai — Coming Soon',
-                      message: 'Fitur Lihat Nilai peserta sedang dalam tahap pengembangan (Coming Soon) dan akan segera tersedia pada pembaruan berikutnya.',
-                      variant: 'info',
-                      icon: Award,
-                    });
+                  onClick={async () => {
+                    setShowScoresModal(true);
+                    setLoadingScores(true);
+                    try {
+                      const rows = await dbService.getStudentApprovedScores(currentUser.id);
+                      setStudentApprovedScores(Array.isArray(rows) ? rows : []);
+                    } catch {
+                      setStudentApprovedScores([]);
+                      showNotification('Gagal memuat data nilai dari server.', 'error');
+                    } finally {
+                      setLoadingScores(false);
+                    }
                   }}
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-blue-50 hover:bg-blue-100 text-blue-700 border border-blue-200 text-xs font-semibold cursor-pointer transition-colors shadow-2xs"
-                  title="Lihat Nilai (Coming Soon)"
+                  title="Lihat rekap nilai ujian yang telah diterbitkan"
                 >
                   <Award className="w-3.5 h-3.5 text-blue-600" />
                   <span>Lihat Nilai</span>
@@ -5542,7 +5926,10 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
 
             {/* List Format Rapi Identitas Peserta Ujian */}
             {(() => {
-              const detectedEmail = currentUser.google_email || currentUser.email || 'student@gmail.com';
+              const detectedEmail =
+                currentUser.google_email ||
+                (currentUser.email && currentUser.email !== 'student@gmail.com' ? currentUser.email : '') ||
+                '-';
               const isEmailSsoMatched = Boolean(
                 (currentUser.google_linked && (currentUser.google_email || currentUser.google_id)) ||
                 (institution?.google_oauth_account?.email && currentUser.email === institution?.google_oauth_account?.email)
@@ -5980,7 +6367,12 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
                 </div>
                 <button
                   type="button"
-                  onClick={() => setShowWarningModal(false)}
+                  onClick={() => {
+                    setShowWarningModal(false);
+                    setStartTokenInput('');
+                    setStartTokenError('');
+                    setConfirmedEmailMatch(false);
+                  }}
                   className="p-1.5 text-zinc-400 hover:text-zinc-700 hover:bg-zinc-100 rounded-lg transition-colors cursor-pointer"
                   title="Tutup"
                 >
@@ -6076,7 +6468,7 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
                       <strong>Identitas Peserta:</strong> Isi kolom identitas pada formulir (seperti <strong>Nama Lengkap, Nomor Ujian, Kelas / Rombel, NISN</strong>, atau identitas lain yang diminta oleh pihak sekolah) persis sesuai kartu / data peserta Anda.
                       <div className="mt-1 p-2 bg-white rounded-lg border border-zinc-200/80 text-[11px] text-zinc-700 flex flex-wrap gap-x-3 gap-y-1 font-normal">
                         <span>Nama: <strong className="text-zinc-900">{currentUser.nama}</strong></span>
-                        <span>No. Ujian: <strong className="text-zinc-900 font-mono">{currentUser.no_ujian || '-'}</strong></span>
+                        <span>No. Ujian: <strong className="text-zinc-900 font-mono">{currentUser.nomor_ujian || currentUser.nisn || '-'}</strong></span>
                         <span>Kelas: <strong className="text-zinc-900">{currentUser.kelas || '-'}</strong></span>
                         <span>NISN: <strong className="text-zinc-900 font-mono">{currentUser.nisn || '-'}</strong></span>
                       </div>
@@ -6646,8 +7038,20 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
 
         {/* Toast Notifikasi Peserta */}
         {toast.show && (
-          <div className="fixed bottom-5 right-5 z-[9999] flex items-center gap-2.5 px-4 py-3 bg-zinc-900 text-white rounded-xl shadow-2xl border border-zinc-700 text-xs animate-in fade-in slide-in-from-bottom-2">
-            <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+          <div className={`fixed bottom-5 right-5 z-[9999] flex items-center gap-2.5 px-4 py-3 text-white rounded-xl shadow-2xl border text-xs animate-in fade-in slide-in-from-bottom-2 ${
+            toast.type === 'error' ? 'bg-rose-950 border-rose-700'
+              : toast.type === 'warning' ? 'bg-amber-950 border-amber-700'
+                : 'bg-zinc-900 border-zinc-700'
+          }`}>
+            {toast.type === 'error' ? (
+              <XCircle className="w-4 h-4 text-rose-400 shrink-0" />
+            ) : toast.type === 'warning' ? (
+              <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
+            ) : toast.type === 'info' ? (
+              <AlertCircle className="w-4 h-4 text-blue-400 shrink-0" />
+            ) : (
+              <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+            )}
             <span>{toast.message}</span>
           </div>
         )}
@@ -6837,8 +7241,7 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
           {/* Tombol Ringkas TOKEN [icon mata] dengan Balon Panduan Mengarah ke Bawah dari tombol */}
           <div className="relative shrink-0">
             {(() => {
-              const leadMinutes = getEffectiveFinishLeadMinutes(activeExam, institution);
-              const isFinishTokenActive = Boolean(activeExam?.finish_token) && remainingSeconds <= leadMinutes * 60;
+              const isFinishTokenActive = Boolean(activeExam?.finish_token);
 
               return (
                 <>
@@ -6938,17 +7341,8 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
           </div>
         </div>
 
-        {/* Sisi Kanan: Email Terdaftar SSO + Badge Sesi Ujian Aktif */}
-        <div className="flex items-center gap-1.5 shrink-0 min-w-0">
-          {registeredStudentEmail && (
-            <span
-              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-mono font-semibold bg-blue-50 text-blue-800 border border-blue-200 max-w-[165px] sm:max-w-[260px] truncate"
-              title={`Email Terdaftar SSO Aplikasi: ${registeredStudentEmail} — Pastikan sama dengan akun Google di Google Form`}
-            >
-              <UserCheck className="w-3 h-3 text-blue-600 shrink-0" />
-              <span className="truncate">{registeredStudentEmail}</span>
-            </span>
-          )}
+        {/* Sisi Kanan: Badge Sesi Ujian Aktif (Email dihilangkan agar tidak memotong nama & kelas peserta) */}
+        <div className="flex items-center gap-1.5 shrink-0">
           <span className="hidden sm:inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-100 text-emerald-800 border border-emerald-200 shrink-0">
             Sesi Aktif
           </span>
@@ -6956,6 +7350,28 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
       </div>
 
 
+
+      {/* BANNER TOLERANSI FULLSCREEN (DIALOG KONFIRMASI GOOGLE FORM SAAT KLIK KIRIM) */}
+      {showFullscreenGraceBanner && !isDomFullscreen && !isLocked && (
+        <div className="bg-amber-500 text-amber-950 px-3 sm:px-4 py-2 flex items-center justify-between gap-3 shadow-md z-25 shrink-0">
+          <div className="flex items-center gap-2 min-w-0 text-xs font-bold">
+            <AlertTriangle className="w-4 h-4 text-amber-950 shrink-0" />
+            <span className="truncate">
+              Layar penuh terhenti sementara karena dialog konfirmasi Google Form. Setelah klik &quot;Oke&quot;, ketuk tombol kanan untuk kembali ke Layar Penuh.
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              tryAutoRestoreFullscreenAndRecheck();
+            }}
+            className="px-3 py-1 bg-zinc-900 text-white hover:bg-zinc-800 rounded-lg text-xs font-bold shrink-0 shadow-xs cursor-pointer active:scale-95 transition-all tabular-nums"
+          >
+            Kembali Layar Penuh ({fsGraceCountdown}s)
+          </button>
+        </div>
+      )}
 
       {/* BANNER MERAH MELEKAT JIKA WAKTU HABIS */}
       {(isTimeExpired || remainingSeconds <= 0) && (
@@ -6977,7 +7393,7 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
       )}
 
       {/* 2. IFRAME GOOGLE FORM */}
-      <div className="flex-1 bg-zinc-100 relative w-full h-full overflow-hidden">
+      <div className="flex-1 min-h-0 bg-zinc-100 relative w-full flex flex-col overflow-hidden">
         {/* ANIMASI LOADING SOAL MODERN */}
         {isGformLoading && (
           <div className="absolute inset-0 z-20 bg-white/95 backdrop-blur-md flex flex-col items-center justify-center p-6 text-center animate-in fade-in duration-300">
@@ -7024,45 +7440,67 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
             >
               {[...Array(4)].map((_, cIdx) => (
                 <span key={cIdx} className="px-6">
-                  {currentUser?.nama || 'PESERTA'} &bull; {currentUser?.no_ujian || currentUser?.nisn || 'EXAMGUARD'} &bull; {currentUser?.kelas || ''}
+                  {currentUser?.nama || 'PESERTA'} &bull; {currentUser?.nomor_ujian || currentUser?.nisn || 'EXAMGUARD'} &bull; {currentUser?.kelas || ''}
                 </span>
               ))}
             </div>
           ))}
         </div>
 
-        {/* Pengingat Akun Google Wajib pada Google Form (Tahap 5) */}
-        {(currentUser?.google_email || (currentUser?.email && currentUser.email !== '-' && currentUser.email !== 'student@gmail.com')) && (
-          <div className="relative z-20 bg-blue-50/95 border-b border-blue-200 px-3 py-1.5 flex flex-wrap items-center justify-between gap-2 text-[11px] text-blue-900 shrink-0">
-            <div className="flex items-center gap-1.5 min-w-0">
-              <ShieldCheck className="w-3.5 h-3.5 text-blue-600 shrink-0" />
-              <span className="truncate">
-                Akun Google wajib di Form:{' '}
-                <strong className="font-mono text-blue-950">{currentUser.google_email || currentUser.email}</strong>
+        {/* Pengingat Akun Google Wajib pada Google Form — Cukup 1x Tampil (Bisa di-X Close) */}
+        {!dismissedExamEmailBanner && (currentUser?.google_email || (currentUser?.email && currentUser.email !== '-' && currentUser.email !== 'student@gmail.com')) && (
+          <div className="relative z-20 bg-blue-50/95 border-b border-blue-200 px-3 py-1.5 flex items-center justify-between gap-2 text-[11px] text-blue-900 shrink-0">
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 min-w-0">
+              <div className="flex items-center gap-1.5 min-w-0">
+                <ShieldCheck className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+                <span className="truncate">
+                  Akun Google wajib di Form:{' '}
+                  <strong className="font-mono text-blue-950">{currentUser.google_email || currentUser.email}</strong>
+                </span>
+              </div>
+              <span className="text-[10px] text-blue-700">
+                Pastikan email yang tampil di bagian atas Google Form sesuai dengan akun ini.
               </span>
             </div>
-            <span className="text-[10px] text-blue-700">
-              Pastikan email yang tampil di bagian atas Google Form sesuai dengan akun ini.
-            </span>
+            <button
+              type="button"
+              onClick={handleDismissExamEmailBanner}
+              title="Tutup pengingat email ini"
+              aria-label="Tutup pengingat email"
+              className="p-1 rounded-lg text-blue-600 hover:text-blue-900 hover:bg-blue-100 transition-colors cursor-pointer shrink-0"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
           </div>
         )}
 
         {activeExam?.gform_base_url ? (
-          <iframe
-            key={gformKey}
-            src={convertGoogleFormUrl(activeExam.gform_base_url)}
-            title={activeExam.title}
-            className="w-full h-full border-none"
-            allow="geolocation 'none'; microphone 'none'; camera 'none'"
-            sandbox="allow-forms allow-scripts allow-same-origin allow-popups"
-            onLoad={() => {
-              setTimeout(() => {
-                setIsGformLoading(false);
-              }, 1000);
-            }}
-          />
+          <div
+            className="flex-1 min-h-0 w-full relative overflow-y-auto overscroll-contain"
+            style={{ WebkitOverflowScrolling: 'touch' }}
+          >
+            <iframe
+              key={gformKey}
+              src={convertGoogleFormUrl(activeExam.gform_base_url)}
+              title={activeExam.title}
+              scrolling="yes"
+              className="w-full h-full min-h-full border-none block"
+              style={{ touchAction: 'pan-y' }}
+              allow="geolocation 'none'; microphone 'none'; camera 'none'"
+              referrerPolicy="no-referrer-when-downgrade"
+              onLoad={() => {
+                setTimeout(() => {
+                  setIsGformLoading(false);
+                }, 1000);
+                // Setelah Google Form berpindah ke halaman konfirmasi/hasil submit, coba auto-fullscreen & cek ulang kelayakan
+                if (fsGraceTimerRef.current) {
+                  tryAutoRestoreFullscreenAndRecheck();
+                }
+              }}
+            />
+          </div>
         ) : (
-          <div className="flex items-center justify-center h-full text-zinc-400 text-sm">
+          <div className="flex-1 flex items-center justify-center text-zinc-400 text-sm">
             URL Google Form tidak tersedia.
           </div>
         )}
@@ -7329,7 +7767,7 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
               (() => {
                 const leadMinutes = getEffectiveFinishLeadMinutes(activeExam, institution);
                 const leadSeconds = leadMinutes * 60;
-                const isFinishReady = Boolean(activeExam?.finish_token) && remainingSeconds <= leadSeconds;
+                const isFinishReady = Boolean(activeExam?.finish_token);
                 const secondsUntilRelease = Math.max(0, remainingSeconds - leadSeconds);
 
                 return (
@@ -7452,7 +7890,7 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
               </div>
 
               {/* Informasi Aturan Waktu Token Selesai (Tanpa Menampilkan Kode Token) */}
-              {Boolean(activeExam?.finish_token) && (
+              {Boolean(activeExam?.has_finish_token || activeExam?.finish_token) && (
                 <div className="p-3 bg-zinc-50 border border-zinc-200 rounded-xl text-xs text-zinc-600 space-y-1">
                   <div className="font-semibold text-zinc-800 flex items-center gap-1.5">
                     <KeyRound className="w-4 h-4 text-zinc-500" />
@@ -7469,22 +7907,32 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
               </p>
             </div>
 
-            <div className="flex gap-2.5 pt-4 mt-4 border-t border-zinc-100">
-              <button
-                type="button"
-                onClick={() => setShowFinishConfirmModal(false)}
-                className="flex-1 py-2.5 rounded-xl border border-zinc-300 text-xs font-semibold text-zinc-700 hover:bg-zinc-50 cursor-pointer"
-              >
-                Kembali ke Soal
-              </button>
+            <div className="space-y-2.5 pt-4 mt-4 border-t border-zinc-100">
+              <div className="flex gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => setShowFinishConfirmModal(false)}
+                  className="flex-1 py-2.5 rounded-xl border border-zinc-300 text-xs font-semibold text-zinc-700 hover:bg-zinc-50 cursor-pointer"
+                >
+                  Kembali ke Soal
+                </button>
+                <button
+                  type="button"
+                  disabled={isFinishingExam}
+                  onClick={() => handleFinishExam(false)}
+                  className="flex-1 py-2.5 rounded-xl bg-rose-600 hover:bg-rose-700 disabled:bg-rose-400 text-white text-xs font-bold shadow-xs cursor-pointer disabled:cursor-not-allowed active:scale-[0.98] inline-flex items-center justify-center gap-1.5"
+                >
+                  <LogOut className="w-4 h-4" />
+                  <span>{isFinishingExam ? 'Menyimpan...' : 'Ya, Selesaikan'}</span>
+                </button>
+              </div>
               <button
                 type="button"
                 disabled={isFinishingExam}
-                onClick={() => handleFinishExam(false)}
-                className="flex-1 py-2.5 rounded-xl bg-rose-600 hover:bg-rose-700 disabled:bg-rose-400 text-white text-xs font-bold shadow-xs cursor-pointer disabled:cursor-not-allowed active:scale-[0.98] inline-flex items-center justify-center gap-1.5"
+                onClick={handleExitExamWithoutSubmitting}
+                className="w-full py-2.5 px-3 rounded-xl border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-900 text-xs font-semibold transition-colors cursor-pointer disabled:opacity-50"
               >
-                <LogOut className="w-4 h-4" />
-                <span>{isFinishingExam ? 'Menyimpan...' : 'Ya, Selesaikan'}</span>
+                Keluar Tanpa Mengirim Jawaban
               </button>
             </div>
           </div>

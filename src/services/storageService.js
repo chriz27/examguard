@@ -299,9 +299,8 @@ if (typeof window !== 'undefined') {
     } catch { }
   });
 
-  // Fetch snapshot mutakhir dari SQLite backend via REST API
-  fetch('/api/db/snapshot')
-    .then(r => r.ok ? r.json() : null)
+  // Fetch snapshot mutakhir dari SQLite backend via dbService (menyertakan X-User-Role & Authorization)
+  dbService.getSnapshot()
     .then(data => {
       if (data) {
         _applySnapshot(data);
@@ -363,16 +362,25 @@ if (typeof window !== 'undefined') {
           _cache.examSessions = _cache.examSessions.filter(e => e.id !== data.deletedId);
           _cache.attempts = _cache.attempts.filter(a => a.exam_session_id !== data.deletedId);
           _cache.attendance = _cache.attendance.filter(a => a.exam_session_id !== data.deletedId);
-        } else if (data.exam) {
-          const idx = _cache.examSessions.findIndex(e => e.id === data.exam.id);
-          if (idx >= 0) _cache.examSessions[idx] = data.exam;
-          else _cache.examSessions.unshift(data.exam);
+          try {
+            localStorage.setItem('examguard_exam_sessions', JSON.stringify(_cache.examSessions));
+            localStorage.setItem('examguard_attempts', JSON.stringify(_cache.attempts));
+            localStorage.setItem('examguard_attendance', JSON.stringify(_cache.attendance));
+          } catch { }
+        } else {
+          // Tarik ulang daftar soal sesuai peran (X-User-Role) agar admin tetap dapat finish_token utuh & peserta tetap aman
+          dbService.invalidateCache('examSessions');
+          dbService.getExamSessions()
+            .then(list => {
+              if (Array.isArray(list)) {
+                _cache.examSessions = list;
+                try { localStorage.setItem('examguard_exam_sessions', JSON.stringify(list)); } catch { }
+                window.dispatchEvent(new CustomEvent('examguard_storage_updated', { detail: { event: 'sessions_updated', examSessions: list } }));
+                window.dispatchEvent(new CustomEvent('examguard_db_updated', { detail: { event: 'sessions_updated', examSessions: list } }));
+              }
+            })
+            .catch(() => { });
         }
-        try {
-          localStorage.setItem('examguard_exam_sessions', JSON.stringify(_cache.examSessions));
-          localStorage.setItem('examguard_attempts', JSON.stringify(_cache.attempts));
-          localStorage.setItem('examguard_attendance', JSON.stringify(_cache.attendance));
-        } catch { }
         break;
       case 'users_imported':
         fetch('/api/db/users')
@@ -483,9 +491,8 @@ export const storageService = {
     if (typeof window === 'undefined') return null;
     if (this.isDraftEditing()) return null;
     try {
-      const res = await fetch('/api/db/snapshot');
-      if (res.ok) {
-        const data = await res.json();
+      const data = await dbService.getSnapshot();
+      if (data) {
         _applySnapshot(data);
         window.dispatchEvent(new CustomEvent('examguard_storage_updated', { detail: { event: 'snapshot', data } }));
         window.dispatchEvent(new CustomEvent('examguard_db_updated', { detail: { event: 'snapshot', data } }));
@@ -678,8 +685,9 @@ export const storageService = {
     _cache.examSessions = [];
     dbService.invalidateCache();
     if (typeof window !== 'undefined') {
-      ['examguard_users', 'examguard_attempts', 'examguard_attendance', 'examguard_exam_sessions']
+      ['examguard_users', 'examguard_attempts', 'examguard_attendance', 'examguard_exam_sessions', 'examguard_institution']
         .forEach((k) => { try { localStorage.removeItem(k); } catch { } });
+      try { sessionStorage.removeItem('examguard_student_session'); } catch { }
     }
   },
 
@@ -919,23 +927,21 @@ export const storageService = {
     }
   },
 
-  changeStudentPassword(studentId, oldPassword, newPassword) {
-    const idx = (_cache.users || []).findIndex(u => u.id === studentId);
-    if (idx < 0) return { success: false, message: 'Data peserta tidak ditemukan.' };
-    const user = _cache.users[idx];
-    const expected = user.password || user.nis || user.nisn;
-    if (oldPassword !== expected) {
-      return { success: false, message: 'Kata sandi saat ini tidak cocok. Silakan periksa kembali.' };
+  async changeStudentPassword(studentId, oldPassword, newPassword) {
+    try {
+      const result = await dbService.changeStudentPassword(studentId, oldPassword, newPassword);
+      if (!result || !result.success) {
+        return { success: false, message: result?.message || 'Gagal mengubah kata sandi.' };
+      }
+      if (result.user) {
+        const idx = (_cache.users || []).findIndex(u => u.id === studentId);
+        if (idx >= 0) _cache.users[idx] = result.user;
+        try { localStorage.setItem('examguard_users', JSON.stringify(_cache.users)); } catch { }
+      }
+      return { success: true, message: result.message || 'Kata sandi berhasil diperbarui.', user: result.user || null };
+    } catch (err) {
+      return { success: false, message: err?.message || 'Gagal mengubah kata sandi di server.' };
     }
-    const cleanNew = String(newPassword || '').trim();
-    if (cleanNew.length < 4) {
-      return { success: false, message: 'Kata sandi baru minimal 4 karakter.' };
-    }
-    _cache.users[idx].password = cleanNew;
-    _cache.users[idx].updated_at = new Date().toISOString();
-    try { localStorage.setItem('examguard_users', JSON.stringify(_cache.users)); } catch { }
-    dbService.updateStudent(studentId, { password: cleanNew }).catch(err => console.error('[ExamGuard Storage] Sync error changeStudentPassword:', err));
-    return { success: true, message: 'Kata sandi berhasil diperbarui.', user: _cache.users[idx] };
   },
 
   async resetStudentPassword(studentId) {
@@ -1134,14 +1140,18 @@ export const storageService = {
     return (_cache.examSessions || []).find(e => e.id === id) || null;
   },
 
-  saveExamSession(data) {
+  async saveExamSession(data, options = {}) {
     const id = data.id || generateUUID();
     const existingIdx = (_cache.examSessions || []).findIndex(e => e.id === id);
     const existing = existingIdx >= 0 ? _cache.examSessions[existingIdx] : null;
-    const rawExamToken = data.exam_token !== undefined ? String(data.exam_token || '').trim().toUpperCase() : (existing?.exam_token || '');
-    const rawFinishToken = data.finish_token !== undefined ? String(data.finish_token || '').trim().toUpperCase() : (existing?.finish_token || '');
-    const token = (existing && rawExamToken === existing.exam_token) ? rawExamToken : formatExamToken(rawExamToken, 10);
-    const finishToken = (existing && rawFinishToken === existing.finish_token) ? rawFinishToken : formatExamToken(rawFinishToken, 10);
+    const isNew = options?.isNew !== undefined ? Boolean(options.isNew) : !existing;
+
+    const existingExamTokenNorm = String(existing?.exam_token || '').trim().toUpperCase();
+    const existingFinishTokenNorm = String(existing?.finish_token || '').trim().toUpperCase();
+    const rawExamToken = data.exam_token !== undefined ? String(data.exam_token || '').trim().toUpperCase() : existingExamTokenNorm;
+    const rawFinishToken = data.finish_token !== undefined ? String(data.finish_token || '').trim().toUpperCase() : existingFinishTokenNorm;
+    const token = (existing && rawExamToken === existingExamTokenNorm) ? rawExamToken : formatExamToken(rawExamToken, 10);
+    const finishToken = (existing && rawFinishToken === existingFinishTokenNorm) ? rawFinishToken : formatExamToken(rawFinishToken, 10);
 
     let leadOverride = existing ? (existing.finish_token_lead_minutes ?? null) : null;
     if (data.finish_token_lead_minutes !== undefined) {
@@ -1153,19 +1163,29 @@ export const storageService = {
       }
     }
 
+    const parsedGrade = data.grade_level !== undefined && data.grade_level !== null && data.grade_level !== ''
+      ? parseInt(data.grade_level, 10)
+      : (existing ? Number(existing.grade_level) : 10);
+    const safeGradeLevel = Number.isNaN(parsedGrade) ? 10 : parsedGrade;
+
+    const gformApiId = data.gform_api_id !== undefined ? String(data.gform_api_id || '').trim() : (existing?.gform_api_id || '');
+    const requireSubmitVerify = gformApiId
+      ? (data.require_gform_submit_verify !== undefined ? Boolean(data.require_gform_submit_verify) : Boolean(existing?.require_gform_submit_verify || false))
+      : false;
+
     const examData = {
       id,
       title: data.title || '',
       subject: data.subject || 'Mata Pelajaran Umum',
       session_group: data.session_group || 'Asesmen Tengah Semester (ATS)',
       description: data.description || '',
-      grade_level: data.grade_level !== undefined ? parseInt(data.grade_level, 10) : 10,
+      grade_level: safeGradeLevel,
       is_active: data.is_active !== undefined ? Boolean(data.is_active) : true,
       is_archived: Boolean(data.is_archived || false),
       gform_base_url: convertGoogleFormUrl(data.gform_base_url || ''),
       respon_base_url: data.respon_base_url || '',
-      gform_api_id: data.gform_api_id !== undefined ? String(data.gform_api_id || '').trim() : (existing?.gform_api_id || ''),
-      require_gform_submit_verify: data.require_gform_submit_verify !== undefined ? Boolean(data.require_gform_submit_verify) : Boolean(existing?.require_gform_submit_verify || false),
+      gform_api_id: gformApiId,
+      require_gform_submit_verify: requireSubmitVerify,
       valid_question_count: data.valid_question_count !== undefined ? Math.max(0, parseInt(data.valid_question_count, 10) || 0) : Math.max(0, Number(existing?.valid_question_count) || 0),
       score_max: data.score_max !== undefined ? Math.max(1, Number(data.score_max) || 100) : Math.max(1, Number(existing?.score_max) || 100),
       score_weight: data.score_weight !== undefined ? Math.max(1, Math.min(100, Number(data.score_weight) || 100)) : Math.max(1, Math.min(100, Number(existing?.score_weight) || 100)),
@@ -1184,22 +1204,26 @@ export const storageService = {
       updated_at: new Date().toISOString(),
     };
 
-    if (existingIdx >= 0) {
-      _cache.examSessions[existingIdx] = examData;
+    const savedFromServer = await dbService.saveExamSession(examData, { isNew });
+    const serverExam = savedFromServer?.exam || savedFromServer;
+    const finalExam = serverExam && serverExam.id ? { ...examData, ...serverExam } : examData;
+
+    const nextIdx = (_cache.examSessions || []).findIndex(e => e.id === finalExam.id);
+    if (nextIdx >= 0) {
+      _cache.examSessions[nextIdx] = finalExam;
     } else {
-      _cache.examSessions.unshift(examData);
+      _cache.examSessions.unshift(finalExam);
     }
     try { localStorage.setItem('examguard_exam_sessions', JSON.stringify(_cache.examSessions)); } catch { }
 
     if (typeof window !== 'undefined') {
       try {
-        window.dispatchEvent(new CustomEvent('examguard_storage_updated', { detail: { event: 'sessions_updated', exam: examData } }));
-        window.dispatchEvent(new CustomEvent('examguard_db_updated', { detail: { event: 'sessions_updated', exam: examData } }));
+        window.dispatchEvent(new CustomEvent('examguard_storage_updated', { detail: { event: 'sessions_updated', exam: finalExam } }));
+        window.dispatchEvent(new CustomEvent('examguard_db_updated', { detail: { event: 'sessions_updated', exam: finalExam } }));
       } catch { }
     }
 
-    dbService.saveExamSession(examData).catch(err => console.error('[ExamGuard Storage] Sync error saveExamSession:', err));
-    return examData;
+    return finalExam;
   },
 
   async bulkExamSessionsAction(action, examIds) {
@@ -1249,9 +1273,19 @@ export const storageService = {
   },
 
   archiveExamSession(id) {
-    const exam = this.getExamSessionById(id);
-    if (!exam) return null;
-    return this.saveExamSession({ ...exam, is_archived: true, is_active: false });
+    const idx = (_cache.examSessions || []).findIndex(e => e.id === id);
+    if (idx < 0) return null;
+    const updated = { ..._cache.examSessions[idx], is_archived: true, is_active: false, updated_at: new Date().toISOString() };
+    _cache.examSessions[idx] = updated;
+    try { localStorage.setItem('examguard_exam_sessions', JSON.stringify(_cache.examSessions)); } catch { }
+    if (typeof window !== 'undefined') {
+      try {
+        window.dispatchEvent(new CustomEvent('examguard_storage_updated', { detail: { event: 'sessions_updated', exam: updated } }));
+        window.dispatchEvent(new CustomEvent('examguard_db_updated', { detail: { event: 'sessions_updated', exam: updated } }));
+      } catch { }
+    }
+    dbService.archiveExamSession(id).catch(err => console.error('[ExamGuard Storage] Sync error archiveExamSession:', err));
+    return updated;
   },
 
   archiveExam(id) {
@@ -1259,9 +1293,19 @@ export const storageService = {
   },
 
   restoreExamFromArchive(id) {
-    const exam = this.getExamSessionById(id);
-    if (!exam) return null;
-    return this.saveExamSession({ ...exam, is_archived: false, is_active: true });
+    const idx = (_cache.examSessions || []).findIndex(e => e.id === id);
+    if (idx < 0) return null;
+    const updated = { ..._cache.examSessions[idx], is_archived: false, is_active: true, updated_at: new Date().toISOString() };
+    _cache.examSessions[idx] = updated;
+    try { localStorage.setItem('examguard_exam_sessions', JSON.stringify(_cache.examSessions)); } catch { }
+    if (typeof window !== 'undefined') {
+      try {
+        window.dispatchEvent(new CustomEvent('examguard_storage_updated', { detail: { event: 'sessions_updated', exam: updated } }));
+        window.dispatchEvent(new CustomEvent('examguard_db_updated', { detail: { event: 'sessions_updated', exam: updated } }));
+      } catch { }
+    }
+    dbService.restoreExamFromArchive(id).catch(err => console.error('[ExamGuard Storage] Sync error restoreExamFromArchive:', err));
+    return updated;
   },
 
   restoreExam(id) {
@@ -1269,9 +1313,19 @@ export const storageService = {
   },
 
   toggleExamActive(id) {
-    const exam = this.getExamSessionById(id);
-    if (!exam) return null;
-    return this.saveExamSession({ ...exam, is_active: !exam.is_active });
+    const idx = (_cache.examSessions || []).findIndex(e => e.id === id);
+    if (idx < 0) return null;
+    const updated = { ..._cache.examSessions[idx], is_active: !_cache.examSessions[idx].is_active, updated_at: new Date().toISOString() };
+    _cache.examSessions[idx] = updated;
+    try { localStorage.setItem('examguard_exam_sessions', JSON.stringify(_cache.examSessions)); } catch { }
+    if (typeof window !== 'undefined') {
+      try {
+        window.dispatchEvent(new CustomEvent('examguard_storage_updated', { detail: { event: 'sessions_updated', exam: updated } }));
+        window.dispatchEvent(new CustomEvent('examguard_db_updated', { detail: { event: 'sessions_updated', exam: updated } }));
+      } catch { }
+    }
+    dbService.toggleExamActive(id).catch(err => console.error('[ExamGuard Storage] Sync error toggleExamActive:', err));
+    return updated;
   },
 
   // ── Student Attempts ──────────────────────────────────────────────────────

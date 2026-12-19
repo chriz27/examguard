@@ -59,22 +59,14 @@ function examGuardSQLitePlugin() {
       const clientIp = req.socket.remoteAddress;
       console.log(`[ExamGuard WS] Klien terhubung: ${clientIp} (total: ${wss.clients.size})`);
 
-      // Kirim snapshot data terbaru saat klien baru terhubung
+      // Koneksi WS ringan (anti bocor finish_token & secret instansi); klien mengambil data sesuai role via REST
       try {
-        const snapshot = {
-          institution:        dbApi.getInstitution(),
-          users:              dbApi.getUsers(),
-          examSessions:       dbApi.getExamSessions(),
-          attempts:           dbApi.getAttempts(),
-          attendance:         dbApi.getAttendance(),
-          appModeConfig:      dbApi.getAppModeConfig(),
-          beritaAcaraConfig:  dbApi.getBeritaAcaraConfig(),
-          systemErrorLogs:    dbApi.getSystemErrorLogs(),
-          activeBroadcast:    dbApi.getActiveBroadcast ? dbApi.getActiveBroadcast() : null,
-        };
-        ws.send(JSON.stringify({ event: 'snapshot', data: snapshot, timestamp: Date.now() }));
+        const activeBroadcast = dbApi.getActiveBroadcast ? dbApi.getActiveBroadcast() : null;
+        if (activeBroadcast) {
+          ws.send(JSON.stringify({ event: 'broadcast_updated', data: { broadcast: activeBroadcast }, timestamp: Date.now() }));
+        }
       } catch (e) {
-        console.error('[ExamGuard WS] Gagal mengirim snapshot:', e.message);
+        console.error('[ExamGuard WS] Gagal mengirim activeBroadcast:', e.message);
       }
 
       ws.on('message', (msg) => {
@@ -129,7 +121,7 @@ function examGuardSQLitePlugin() {
     res.setHeader('Content-Type', 'application/json');
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-User-Role');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-User-Role, X-Auth-Token, Authorization');
     res.end(JSON.stringify(data));
   }
 
@@ -142,7 +134,7 @@ function examGuardSQLitePlugin() {
     if (req.method === 'OPTIONS') {
       res.setHeader('Access-Control-Allow-Origin', '*');
       res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
-      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-User-Role');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-User-Role, X-Auth-Token, Authorization');
       res.statusCode = 204;
       res.end();
       return;
@@ -153,7 +145,11 @@ function examGuardSQLitePlugin() {
     const url = rawUrl.split('?')[0];
     const method = req.method || 'GET';
     const headers = req.headers || {};
-    const callerRole = (req.headers && req.headers['x-user-role']) || (headers && headers['x-user-role']) || null;
+    const authToken = String((req.headers && req.headers['x-auth-token']) || (headers && headers['x-auth-token']) || '').trim();
+    const authSession = dbApi.resolveAuthSession(authToken);
+    const callerRole = authSession ? authSession.role : null;
+    const callerId = authSession ? authSession.userId : null;
+    const isStaff = callerRole === 'admin' || callerRole === 'proctor';
 
     try {
       let body = {};
@@ -161,18 +157,117 @@ function examGuardSQLitePlugin() {
         body = await parseBody(req);
       }
 
-      // ── /api/db/snapshot ─ Full state snapshot ──────────────────────────
+      // ── /api/db/auth/login, qr-login, logout (Step 2) ───────────────────
+      if (url === '/api/db/auth/login' && method === 'POST') {
+        const result = dbApi.authenticateCredentials(body.username, body.password, body.deviceId || body.device_id || '');
+        return sendJson(res, result.statusCode || (result.ok ? 200 : 401), result);
+      }
+      if (url === '/api/db/auth/qr-login' && method === 'POST') {
+        const result = dbApi.authenticateQrToken(body.loginToken || body.token || '', body.deviceId || body.device_id || '');
+        return sendJson(res, result.statusCode || (result.ok ? 200 : 401), result);
+      }
+      if (url === '/api/db/auth/logout' && method === 'POST') {
+        dbApi.revokeAuthSession(authToken);
+        return sendJson(res, 200, { success: true });
+      }
+      if (url === '/api/db/auth/me' && method === 'GET') {
+        if (!authSession || !authSession.user) {
+          return sendJson(res, 401, { authenticated: false, message: 'Sesi tidak valid atau telah berakhir.' });
+        }
+        return sendJson(res, 200, {
+          authenticated: true,
+          role: callerRole,
+          userId: callerId,
+          user: dbApi.sanitizeUserForCaller(authSession.user, callerRole),
+        });
+      }
+
+      // ── RBAC Default-Deny Gate (Paritas penuh dengan api/index.php) ────────
+      const apiEndpoint = url.replace(/^\/api\/db\/?/, '').replace(/\/+$/, '');
+      const segs = apiEndpoint ? apiEndpoint.split('/').map((s) => decodeURIComponent(s)) : [];
+      const s0 = segs[0] || '';
+      const s1 = segs[1] || '';
+      const s2 = segs[2] || '';
+      const s3 = segs[3] || '';
+      const isGet = method === 'GET';
+      const isPublicAuth = apiEndpoint.startsWith('auth/') || apiEndpoint === 'presence/logout';
+      let allowed = isPublicAuth
+        || callerRole === 'admin'
+        || (isGet && ['snapshot', 'institution', 'app-mode', 'broadcast', 'tunnel/status', 'tunnel'].includes(apiEndpoint));
+
+      if (!allowed && callerRole === 'proctor') {
+        allowed = (isGet && apiEndpoint !== 'backup' && !apiEndpoint.startsWith('admin/db-browser'))
+          || ['attempts', 'attendance', 'berita-acara', 'broadcast', 'bypass-pin', 'presence'].includes(s0)
+          || (apiEndpoint === 'logs' && method === 'POST')
+          || (apiEndpoint === 'users/bulk' && method === 'POST' && String(body.action || '') !== 'delete')
+          || (s0 === 'users' && method === 'PUT' && ['toggle-active', 'toggle-verified', 'reset-device', 'reset-password', 'reset-sso', 'reset-token'].includes(s2));
+      }
+
+      if (!allowed && callerRole === 'student') {
+        const self = String(s1) === String(callerId);
+        if (isGet) {
+          allowed = ['attempts', 'attendance', 'exam-sessions'].includes(apiEndpoint)
+            || (['users', 'attempts', 'student-state'].includes(s0) && self)
+            || (s0 === 'scores' && s1 === 'student' && String(s2) === String(callerId))
+            || (s0 === 'exam-sessions' && s2 === 'finish-token');
+        } else if (method === 'POST' && apiEndpoint === 'presence/ping') {
+          allowed = true;
+          body.userId = callerId;
+          body.role = 'student';
+        } else if (method === 'POST' && s0 === 'attempts' && self && ['start', 'finish'].includes(s3)) {
+          allowed = true;
+        } else if (method === 'POST' && (apiEndpoint === 'attempts' || apiEndpoint === 'attendance')) {
+          allowed = String(body.student_id || '') === String(callerId);
+        } else if (method === 'PUT' && s0 === 'attempts' && self && ['heartbeat', 'update-time'].includes(s3)) {
+          allowed = true;
+        } else if (method === 'PUT' && s0 === 'users' && self) {
+          if (s2 === 'change-password') {
+            allowed = true;
+          } else if (!s2) {
+            allowed = true;
+            const filtered = {};
+            for (const k of ['active_device_id', 'google_email', 'google_name', 'google_picture']) {
+              if (k in body) filtered[k] = body[k];
+            }
+            body = filtered;
+          }
+        } else if (method === 'POST' && apiEndpoint === 'bypass-pin/validate') {
+          allowed = true;
+          body.studentId = callerId;
+        } else if (method === 'POST' && apiEndpoint === 'logs') {
+          allowed = true;
+        }
+      }
+
+      if (!allowed) {
+        return sendJson(res, callerRole ? 403 : 401, {
+          error: callerRole
+            ? 'Akses Ditolak: Peran Anda tidak memiliki izin untuk aksi ini.'
+            : 'Autentikasi diperlukan. Silakan login kembali.',
+        });
+      }
+
+      // ── /api/db/snapshot ─ Terisolasi per peran ─────────────────────────
       if (url === '/api/db/snapshot' && method === 'GET') {
         const inst = dbApi.getInstitution();
+        const safeInst = callerRole === 'admin'
+          ? inst
+          : (inst ? { ...inst, google_client_secret: '', recaptcha_secret_key: '', ngrok_authtoken: '', google_sa_private_key: '' } : null);
         return sendJson(res, 200, {
-          institution:       callerRole === 'admin' ? inst : (inst ? { ...inst, google_client_secret: '', recaptcha_secret_key: '', ngrok_authtoken: '' } : null),
-          users:             dbApi.getUsers(),
+          institution:       safeInst,
+          users:             isStaff
+            ? dbApi.getUsers()
+            : (callerRole === 'student' && authSession?.user ? [dbApi.sanitizeUserForCaller(authSession.user, 'student')] : []),
           examSessions:      dbApi.getExamSessions(callerRole),
-          attempts:          dbApi.getAttempts(),
-          attendance:        dbApi.getAttendance(),
+          attempts:          isStaff
+            ? dbApi.getAttempts()
+            : (callerRole === 'student' && callerId ? dbApi.getAttemptsByStudent(callerId) : []),
+          attendance:        isStaff
+            ? dbApi.getAttendance()
+            : (callerRole === 'student' && callerId ? dbApi.getAttendance().filter((a) => String(a.student_id) === String(callerId)) : []),
           appModeConfig:     dbApi.getAppModeConfig(),
           beritaAcaraConfig: dbApi.getBeritaAcaraConfig(),
-          systemErrorLogs:   dbApi.getSystemErrorLogs(),
+          systemErrorLogs:   isStaff ? dbApi.getSystemErrorLogs() : [],
           activeBroadcast:   dbApi.getActiveBroadcast ? dbApi.getActiveBroadcast() : null,
         });
       }
@@ -187,12 +282,13 @@ function examGuardSQLitePlugin() {
               google_client_secret: '',
               recaptcha_secret_key: '',
               ngrok_authtoken: '',
+              google_sa_private_key: '',
             });
           }
           return sendJson(res, 200, inst);
         }
         if (method === 'POST' || method === 'PUT') {
-          if (callerRole === 'proctor' || (callerRole !== null && callerRole !== 'admin')) {
+          if (callerRole !== 'admin') {
             return sendJson(res, 403, { error: 'Akses Ditolak: Hanya Super Admin yang diizinkan mengubah konfigurasi instansi.' });
           }
           const updated = dbApi.updateInstitution(body);
@@ -209,25 +305,33 @@ function examGuardSQLitePlugin() {
           mode: body.mode || 'student',
         });
         if (result.success && result.user) {
+          const token = dbApi.createAuthSession(result.user.id);
+          result.token = token;
+          result.user = dbApi.sanitizeUserForCaller(result.user, result.user.role);
           broadcast('user_saved', { user: result.user });
         }
         return sendJson(res, result.statusCode || (result.success ? 200 : 401), result);
       }
 
       if (url === '/api/db/auth/google-link' && method === 'POST') {
+        if (!callerRole) {
+          return sendJson(res, 401, { success: false, message: 'Autentikasi diperlukan untuk menautkan akun Google.' });
+        }
+        const targetUserId = callerRole === 'student' ? callerId : (body.userId || body.user_id || '');
         const result = await dbApi.verifyAndLinkStudentGoogle({
-          userId: body.userId || body.user_id || '',
+          userId: targetUserId,
           idToken: body.idToken || body.id_token || '',
           accessToken: body.accessToken || body.access_token || '',
         });
         if (result.success && result.user) {
+          result.user = dbApi.sanitizeUserForCaller(result.user, callerRole);
           broadcast('user_saved', { user: result.user });
         }
         return sendJson(res, result.statusCode || (result.success ? 200 : 400), result);
       }
 
       if (url === '/api/db/auth/google-admin-verify' && method === 'POST') {
-        if (callerRole === 'proctor' || (callerRole !== null && callerRole !== 'admin')) {
+        if (callerRole !== 'admin') {
           return sendJson(res, 403, { success: false, error: 'Akses Ditolak: Hanya Super Admin yang dapat memverifikasi Google OAuth.' });
         }
         const result = await dbApi.verifyAndSaveAdminGoogleOAuth({
@@ -260,7 +364,7 @@ function examGuardSQLitePlugin() {
 
       // /api/db/users/delete-all-students (HARUS sebelum /api/db/users/:id!)
       if (url === '/api/db/users/delete-all-students' && method === 'DELETE') {
-        if (callerRole === 'proctor' || (callerRole !== null && callerRole !== 'admin')) {
+        if (callerRole !== 'admin') {
           return sendJson(res, 403, { error: 'Akses Ditolak: Hanya Super Admin yang dapat menghapus seluruh data peserta.' });
         }
         dbApi.deleteAllStudents();
@@ -286,7 +390,7 @@ function examGuardSQLitePlugin() {
 
       // /api/db/users/bulk (Aksi massal peserta Tahap 1)
       if (url === '/api/db/users/bulk' && method === 'POST') {
-        if (body.action === 'delete' && (callerRole === 'proctor' || (callerRole !== null && callerRole !== 'admin'))) {
+        if (body.action === 'delete' && callerRole !== 'admin') {
           return sendJson(res, 403, { error: 'Akses Ditolak: Hanya Super Admin yang dapat menghapus peserta secara massal.' });
         }
         const r = dbApi.bulkUsersAction(body.action, body.userIds || body.studentIds || []);
@@ -333,6 +437,13 @@ function examGuardSQLitePlugin() {
             broadcast('user_updated', { user });
             return sendJson(res, 200, { success: true, user });
           }
+          if (sub === '/change-password') {
+            if (!callerRole || (callerRole === 'student' && String(callerId) !== String(userId))) {
+              return sendJson(res, 403, { success: false, message: 'Akses Ditolak.' });
+            }
+            const r = dbApi.changeStudentPasswordServer(userId, body.oldPassword ?? body.old_password ?? '', body.newPassword ?? body.new_password ?? '');
+            return sendJson(res, r.statusCode || (r.success ? 200 : 400), r);
+          }
           if (sub === '/reset-password') {
             const user = dbApi.resetStudentPassword(userId);
             broadcast('user_updated', { user });
@@ -373,7 +484,7 @@ function examGuardSQLitePlugin() {
       if (url === '/api/db/exam-sessions' && method === 'POST') {
         try {
           const exam = dbApi.saveExamSession(body);
-          broadcast('sessions_updated', { exam });
+          broadcast('sessions_updated', { examId: exam.id, updated: true });
           return sendJson(res, 200, { success: true, exam });
         } catch (err) {
           return sendJson(res, err.statusCode || 400, { success: false, error: err.message, message: err.message });
@@ -403,22 +514,22 @@ function examGuardSQLitePlugin() {
         if (method === 'PUT') {
           if (sub === '/archive') {
             const exam = dbApi.archiveExamSession(examId);
-            broadcast('sessions_updated', { exam });
+            broadcast('sessions_updated', { examId, updated: true });
             return sendJson(res, 200, { success: true, exam });
           }
           if (sub === '/restore') {
             const exam = dbApi.restoreExamFromArchive(examId);
-            broadcast('sessions_updated', { exam });
+            broadcast('sessions_updated', { examId, updated: true });
             return sendJson(res, 200, { success: true, exam });
           }
           if (sub === '/toggle-active') {
             const exam = dbApi.toggleExamActive(examId);
-            broadcast('sessions_updated', { exam });
+            broadcast('sessions_updated', { examId, updated: true });
             return sendJson(res, 200, { success: true, exam });
           }
           try {
             const exam = dbApi.saveExamSession({ id: examId, ...body });
-            broadcast('sessions_updated', { exam });
+            broadcast('sessions_updated', { examId, updated: true });
             return sendJson(res, 200, { success: true, exam });
           } catch (err) {
             return sendJson(res, err.statusCode || 400, { success: false, error: err.message, message: err.message });
@@ -434,10 +545,11 @@ function examGuardSQLitePlugin() {
 
       // ── /api/db/attempts ─────────────────────────────────────────────────
       if (url === '/api/db/attempts' && method === 'GET') {
-        return sendJson(res, 200, dbApi.getAttempts());
+        return sendJson(res, 200, isStaff ? dbApi.getAttempts() : dbApi.getAttemptsByStudent(callerId));
       }
       if (url === '/api/db/attempts' && method === 'POST') {
-        const attempt = dbApi.saveAttempt(body);
+        const safeBody = isStaff ? body : { ...body, is_proctor_action: false };
+        const attempt = dbApi.saveAttempt(safeBody);
         if (attempt && attempt.stale) {
           return sendJson(res, 409, { success: false, stale: true, attempt: attempt.attempt, error: attempt.message, message: attempt.message });
         }
@@ -469,9 +581,10 @@ function examGuardSQLitePlugin() {
         }
         if (method === 'POST') {
           if (sub === '/start') {
+            const isServerSimMode = dbApi.getAppModeConfig()?.app_mode === 'simulation';
             const r = dbApi.startExamAttempt(studentId, examId, {
               examToken: body.examToken ?? body.exam_token,
-              bypassSchedule: Boolean(body.bypassSchedule),
+              bypassSchedule: isServerSimMode,
             });
             if (r.success && r.attempt) {
               broadcast('attempt_updated', { attempt: r.attempt });
@@ -483,6 +596,7 @@ function examGuardSQLitePlugin() {
             const examCfg = dbApi.getExamSessionById(examId);
             const saSec = dbApi.getGoogleServiceAccountSecret();
             if (
+              !body.exitWithoutSubmit &&
               examCfg &&
               examCfg.require_gform_submit_verify &&
               examCfg.gform_api_id &&
@@ -517,22 +631,26 @@ function examGuardSQLitePlugin() {
         }
         if (method === 'PUT') {
           if (sub === '/unlock') {
+            if (!isStaff) return sendJson(res, 403, { error: 'Akses Ditolak: Hanya pengawas/admin yang dapat membuka kunci layar.' });
             const a = dbApi.proctorUnlockAttempt(studentId, examId);
             broadcast('attempt_unlocked', { attempt: a });
             return sendJson(res, 200, { success: true, attempt: a });
           }
           if (sub === '/reset-violations') {
+            if (!isStaff) return sendJson(res, 403, { error: 'Akses Ditolak.' });
             const a = dbApi.proctorResetViolations(studentId, examId);
             broadcast('violations_reset', { attempt: a });
             return sendJson(res, 200, { success: true, attempt: a });
           }
           if (sub === '/reset-work') {
+            if (!isStaff) return sendJson(res, 403, { error: 'Akses Ditolak.' });
             const a = dbApi.proctorResetStudentWork(studentId, examId, body.examTitle);
             broadcast('work_reset', { attempt: a });
             broadcast('attendance_removed', { examSessionId: examId, studentId });
             return sendJson(res, 200, { success: true, attempt: a });
           }
           if (sub === '/complete') {
+            if (!isStaff) return sendJson(res, 403, { error: 'Akses Ditolak.' });
             const a = dbApi.proctorSetAttemptCompleted(studentId, examId, body.examTitle);
             broadcast('attempt_completed', { attempt: a });
             return sendJson(res, 200, { success: true, attempt: a });
@@ -569,7 +687,8 @@ function examGuardSQLitePlugin() {
       if (url === '/api/db/attendance' && method === 'GET') {
         const params = new URL(req.url, 'http://localhost').searchParams;
         const sessionId = params.get('exam_session_id');
-        return sendJson(res, 200, dbApi.getAttendance(sessionId || null));
+        const rows = dbApi.getAttendance(sessionId || null);
+        return sendJson(res, 200, isStaff ? rows : rows.filter((r) => String(r.student_id) === String(callerId)));
       }
       if (url === '/api/db/attendance' && method === 'POST') {
         const rec = dbApi.updateAttendance(body.exam_session_id, body.student_id, body, body.updated_by);
@@ -622,22 +741,27 @@ function examGuardSQLitePlugin() {
         }
       }
 
-      // ── /api/db/presence (Tahap 4: Presence & Server Idle Expiry) ────────
+      // ── /api/db/presence (Tahap 4 + Step 5 Throttle Broadcast Anti O(N^2)) ─
       if (url === '/api/db/presence' && method === 'GET') {
         return sendJson(res, 200, dbApi.getPresenceSummary());
       }
       if (url === '/api/db/presence/ping' && method === 'POST') {
+        const reqRole = body.role || callerRole || 'student';
         const r = dbApi.pingPresence({
           userId: body.userId || body.user_id,
-          role: body.role || callerRole || 'student',
+          role: reqRole,
           sessionKey: body.sessionKey || body.session_key,
           currentView: body.currentView || body.current_view || 'portal',
           examSessionId: body.examSessionId || body.exam_session_id || null,
           lastActivityAt: body.lastActivityAt || body.last_activity_at || Date.now(),
+          idleElapsedMs: body.idleElapsedMs ?? body.idle_elapsed_ms ?? null,
         });
-        const summary = dbApi.getPresenceSummary();
-        broadcast('presence_updated', { presence: summary });
-        return sendJson(res, r.expired ? 401 : (r.success ? 200 : 400), { ...r, presence: summary });
+        const nowMs = Date.now();
+        if (!global.__egLastPresenceBroadcastAt || nowMs - global.__egLastPresenceBroadcastAt >= 4000) {
+          global.__egLastPresenceBroadcastAt = nowMs;
+          broadcast('presence_updated', { presence: dbApi.getPresenceSummary() });
+        }
+        return sendJson(res, r.expired ? 401 : (r.success ? 200 : 400), isStaff ? { ...r, presence: dbApi.getPresenceSummary() } : r);
       }
       if (url === '/api/db/presence/logout' && method === 'POST') {
         dbApi.removePresence({
@@ -645,8 +769,9 @@ function examGuardSQLitePlugin() {
           sessionKey: body.sessionKey || body.session_key || null,
         });
         const summary = dbApi.getPresenceSummary();
+        global.__egLastPresenceBroadcastAt = Date.now();
         broadcast('presence_updated', { presence: summary });
-        return sendJson(res, 200, { success: true, presence: summary });
+        return sendJson(res, 200, { success: true });
       }
 
       // ── /api/db/broadcast (Siaran Cepat Peserta & Pengawas) ──────────────
@@ -673,7 +798,7 @@ function examGuardSQLitePlugin() {
 
       // ── /api/db/admin/db-browser/* (Tahap 6: Penjelajah Database Baca-Saja Khusus Admin) ──
       if (url.startsWith('/api/db/admin/db-browser/') && method === 'GET') {
-        if (callerRole === 'proctor' || (callerRole !== null && callerRole !== 'admin')) {
+        if (callerRole !== 'admin') {
           return sendJson(res, 403, { error: 'Akses Ditolak: Penjelajah database baca-saja hanya untuk Super Admin.' });
         }
         const parsedUrl = new URL(url, 'http://localhost');
@@ -693,6 +818,9 @@ function examGuardSQLitePlugin() {
       // ── /api/db/bypass-pin (v1.4 PIN Akses Khusus Proktor) ────────────────
       if (url.startsWith('/api/db/bypass-pin') && !url.startsWith('/api/db/bypass-pin/validate')) {
         if (method === 'GET') {
+          if (!isStaff) {
+            return sendJson(res, 403, { error: 'Akses Ditolak: PIN pengawas hanya untuk Admin/Proktor.' });
+          }
           const parsedUrl = new URL(url, 'http://localhost');
           const regenerate = parsedUrl.searchParams.get('regenerate') === '1';
           return sendJson(res, 200, dbApi.getOrGenerateBypassPin(regenerate));
@@ -705,8 +833,13 @@ function examGuardSQLitePlugin() {
         return sendJson(res, validation.success ? 200 : 400, validation);
       }
 
-      // ── /api/db/scores (v1.4 Rekap Nilai Ujian Siswa) ─────────────────────
-      if (url.startsWith('/api/db/scores')) {
+      // ── /api/db/scores & Google API (Forms / Sheets / Service Account) ───
+      if (
+        url.startsWith('/api/db/scores') ||
+        url.startsWith('/api/db/google-sa/') ||
+        url.startsWith('/api/db/google-forms/') ||
+        url.startsWith('/api/db/google-sheets/')
+      ) {
         // GET /api/db/scores/student/:studentId (approved scores untuk peserta)
         if (url.startsWith('/api/db/scores/student/')) {
           const studentId = decodeURIComponent(url.replace('/api/db/scores/student/', '').split('?')[0]);
@@ -727,7 +860,7 @@ function examGuardSQLitePlugin() {
 
         // ── Google Service Account (Forms API v1 & Sheets API v4) ──────────
         if (url === '/api/db/google-sa/upload' && method === 'POST') {
-          if (callerRole === 'proctor' || (callerRole !== null && callerRole !== 'admin')) {
+          if (callerRole !== 'admin') {
             return sendJson(res, 403, { error: 'Akses Ditolak: Hanya Super Admin yang dapat mengunggah Google Service Account.' });
           }
           const rawJson = body?.serviceAccountJson ?? body?.json ?? body;
@@ -742,7 +875,7 @@ function examGuardSQLitePlugin() {
         }
 
         if (url === '/api/db/google-sa/test' && method === 'POST') {
-          if (callerRole === 'proctor' || (callerRole !== null && callerRole !== 'admin')) {
+          if (callerRole !== 'admin') {
             return sendJson(res, 403, { error: 'Akses Ditolak: Hanya Super Admin yang dapat menguji Google Service Account.' });
           }
           const secret = dbApi.getGoogleServiceAccountSecret();
@@ -757,8 +890,21 @@ function examGuardSQLitePlugin() {
           }
         }
 
+        if (url === '/api/db/google-sa/check-apis' && method === 'POST') {
+          if (callerRole !== 'admin') {
+            return sendJson(res, 403, { error: 'Akses Ditolak: Hanya Super Admin yang dapat mengecek status Google API.' });
+          }
+          const secret = dbApi.getGoogleServiceAccountSecret();
+          try {
+            const result = await googleSA.checkGoogleApisStatus(secret);
+            return sendJson(res, 200, { success: true, ...result });
+          } catch (err) {
+            return sendJson(res, 400, { success: false, error: err?.message || 'Gagal mengecek status Google Forms & Sheets API.' });
+          }
+        }
+
         if (url === '/api/db/google-sa' && method === 'DELETE') {
-          if (callerRole === 'proctor' || (callerRole !== null && callerRole !== 'admin')) {
+          if (callerRole !== 'admin') {
             return sendJson(res, 403, { error: 'Akses Ditolak: Hanya Super Admin yang dapat menghapus Google Service Account.' });
           }
           googleSA.clearServiceAccountTokenCache();
@@ -769,7 +915,7 @@ function examGuardSQLitePlugin() {
 
         // ── Google Forms API v1 (Fase 2) ─────────────────────────────────
         if (url === '/api/db/google-forms/validate' && method === 'POST') {
-          if (callerRole === 'proctor' || (callerRole !== null && callerRole !== 'admin')) {
+          if (callerRole !== 'admin') {
             return sendJson(res, 403, { error: 'Akses Ditolak: Hanya Super Admin yang dapat memvalidasi Google Form.' });
           }
           const formUrlOrId = body?.formUrl || body?.formId || body?.gform_api_id || '';
@@ -889,14 +1035,29 @@ function examGuardSQLitePlugin() {
 
           // Ekstrak spreadsheet ID dari URL atau ID mentah
           const targetUrl = (spreadsheetUrl || exam.respon_base_url || '').trim();
-          const match = targetUrl.match(/[-\w]{25,}/);
-          const spreadsheetId = match ? match[0] : targetUrl;
-          if (!spreadsheetId) {
-            return sendJson(res, 400, { error: 'ID Spreadsheet / URL Respon Google Sheet tidak valid.' });
+          const extractedSheet = googleSA.extractSpreadsheetId(targetUrl);
+          if (!extractedSheet.ok) {
+            return sendJson(res, 400, { error: extractedSheet.error || 'ID Spreadsheet / URL Respon Google Sheet tidak valid.' });
+          }
+          const spreadsheetId = extractedSheet.spreadsheetId;
+
+          let resolvedRange = String(range || '').trim();
+          if (!resolvedRange) {
+            try {
+              const meta = await googleSA.getSpreadsheetMetadata(saSecret, targetUrl);
+              const gidMatch = targetUrl.match(/[?&#]gid=(\d+)/i);
+              const targetGid = gidMatch ? Number(gidMatch[1]) : null;
+              const matchedTab = (targetGid !== null && meta.sheets.find((s) => Number(s.sheetId) === targetGid))
+                || meta.sheets[0];
+              const tabName = matchedTab?.title || 'Form Responses 1';
+              resolvedRange = `'${tabName.replace(/'/g, "''")}'!A1:Z2500`;
+            } catch (metaErr) {
+              return sendJson(res, 400, { error: metaErr?.message || 'Gagal membaca daftar tab Spreadsheet.' });
+            }
           }
 
-          const targetRange = encodeURIComponent(range || 'Form Responses 1!A1:Z500');
-          const sheetsApiUrl = `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${targetRange}`;
+          const targetRange = encodeURIComponent(resolvedRange);
+          const sheetsApiUrl = `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${targetRange}?valueRenderOption=FORMATTED_VALUE`;
 
           try {
             const gRes = await fetch(sheetsApiUrl, {
@@ -905,12 +1066,9 @@ function examGuardSQLitePlugin() {
             const gData = await gRes.json().catch(() => ({}));
             if (gData.error) {
               const code = Number(gData.error.code || gRes.status || 400);
-              if (code === 403 || code === 404) {
-                return sendJson(res, 403, {
-                  error: `Akses Spreadsheet ditolak. Pastikan file Spreadsheet sudah dibagikan (Share) ke email bot: ${saSecret.client_email}`,
-                });
-              }
-              return sendJson(res, 400, { error: `Google Sheets API: ${gData.error.message || 'Gagal menarik data'}` });
+              return sendJson(res, code === 403 || code === 404 ? code : 400, {
+                error: googleSA.formatSheetsApiError(code, gData.error.message, saSecret.client_email),
+              });
             }
             const rows = gData.values || [];
             if (rows.length < 2) {

@@ -160,6 +160,41 @@ try {
     assert.equal(dbApi.getExamSessionById('EX-A'), null);
   });
 
+  runTest('Persistensi finish_token, grade_level=0, & guard require_gform_submit_verify lintas aksi', () => {
+    const created = dbApi.saveExamSession({
+      id: 'EX-PERSIST',
+      subject: 'Bahasa Indonesia',
+      title: 'Uji Persistensi Token',
+      grade_level: 0,
+      gform_base_url: 'https://docs.google.com/forms/d/e/1FAIpQLScTest/viewform',
+      gform_api_id: '',
+      require_gform_submit_verify: true,
+      valid_question_count: 25,
+      exam_token: 'MULAIX',
+      finish_token: 'SELESA',
+      auto_show_start_token: false,
+      finish_token_lead_minutes: 5,
+      score_max: 25,
+      score_weight: 100,
+      score_formula: 'linear',
+    });
+    assert.equal(created.grade_level, 0, 'grade_level 0 tidak boleh berubah menjadi 12');
+    assert.equal(created.finish_token, 'SELESA', 'finish_token harus tersimpan');
+    assert.equal(created.require_gform_submit_verify, false, 'require_gform_submit_verify wajib false jika gform_api_id kosong');
+
+    // Toggle aktif, arsip, & pulihkan tidak boleh menghapus finish_token
+    dbApi.toggleExamActive('EX-PERSIST');
+    dbApi.archiveExamSession('EX-PERSIST');
+    dbApi.restoreExamFromArchive('EX-PERSIST');
+
+    const forAdmin = dbApi.getExamSessions('admin').find((e) => e.id === 'EX-PERSIST');
+    const forStudent = dbApi.getExamSessions('student').find((e) => e.id === 'EX-PERSIST');
+    assert.equal(forAdmin.finish_token, 'SELESA', 'Admin wajib tetap menerima finish_token utuh');
+    assert.equal(forAdmin.exam_token, 'MULAIX', 'Admin wajib tetap menerima exam_token utuh');
+    assert.equal(forStudent.finish_token, '', 'Peserta tidak boleh melihat finish_token mentah');
+    assert.equal(forStudent.exam_token, '', 'Peserta tidak boleh melihat exam_token tersembunyi');
+  });
+
   console.log(`\nRingkasan Tahap 3: ${passed} lulus, ${failed} gagal.\n`);
   process.exitCode = failed > 0 ? 1 : 0;
 } finally {

@@ -116,7 +116,7 @@ function sendJson(res, statusCode, data) {
     'Content-Length': Buffer.byteLength(jsonStr),
     'Access-Control-Allow-Origin': '*',
     'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
-    'Access-Control-Allow-Headers': 'Content-Type, X-User-Role, Authorization',
+    'Access-Control-Allow-Headers': 'Content-Type, X-User-Role, X-Auth-Token, Authorization',
     'X-Content-Type-Options': 'nosniff',
   });
   res.end(jsonStr);
@@ -133,32 +133,135 @@ const server = http.createServer(async (req, res) => {
     res.writeHead(204, {
       'Access-Control-Allow-Origin': '*',
       'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
-      'Access-Control-Allow-Headers': 'Content-Type, X-User-Role, Authorization',
+      'Access-Control-Allow-Headers': 'Content-Type, X-User-Role, X-Auth-Token, Authorization',
     });
     return res.end();
   }
 
   // ── REST API Handler (/api/db/*) ──────────────────────────────────────────
   if (pathname.startsWith('/api/db')) {
-    const callerRole = req.headers['x-user-role'] || null;
+    const authToken = String(req.headers['x-auth-token'] || '').trim();
+    const authSession = dbApi.resolveAuthSession(authToken);
+    const callerRole = authSession ? authSession.role : null;
+    const callerId = authSession ? authSession.userId : null;
+    const isStaff = callerRole === 'admin' || callerRole === 'proctor';
     let body = {};
     if (method === 'POST' || method === 'PUT') {
       body = await parseBody(req);
     }
 
     try {
-      // Snapshot
+      // Auth Login / QR Login / Logout (Step 2: Server-side session token)
+      if (pathname === '/api/db/auth/login' && method === 'POST') {
+        const result = dbApi.authenticateCredentials(body.username, body.password, body.deviceId || body.device_id || '');
+        return sendJson(res, result.statusCode || (result.ok ? 200 : 401), result);
+      }
+      if (pathname === '/api/db/auth/qr-login' && method === 'POST') {
+        const result = dbApi.authenticateQrToken(body.loginToken || body.token || '', body.deviceId || body.device_id || '');
+        return sendJson(res, result.statusCode || (result.ok ? 200 : 401), result);
+      }
+      if (pathname === '/api/db/auth/logout' && method === 'POST') {
+        dbApi.revokeAuthSession(authToken);
+        return sendJson(res, 200, { success: true });
+      }
+      if (pathname === '/api/db/auth/me' && method === 'GET') {
+        if (!authSession || !authSession.user) {
+          return sendJson(res, 401, { authenticated: false, message: 'Sesi tidak valid atau telah berakhir.' });
+        }
+        return sendJson(res, 200, {
+          authenticated: true,
+          role: callerRole,
+          userId: callerId,
+          user: dbApi.sanitizeUserForCaller(authSession.user, callerRole),
+        });
+      }
+
+      // ── RBAC Default-Deny Gate (Paritas penuh dengan api/index.php) ────────
+      const apiEndpoint = pathname.replace(/^\/api\/db\/?/, '').replace(/\/+$/, '');
+      const segs = apiEndpoint ? apiEndpoint.split('/').map((s) => decodeURIComponent(s)) : [];
+      const s0 = segs[0] || '';
+      const s1 = segs[1] || '';
+      const s2 = segs[2] || '';
+      const s3 = segs[3] || '';
+      const isGet = method === 'GET';
+      const isPublicAuth = apiEndpoint.startsWith('auth/') || apiEndpoint === 'presence/logout';
+      let allowed = isPublicAuth
+        || callerRole === 'admin'
+        || (isGet && ['snapshot', 'institution', 'app-mode', 'broadcast', 'tunnel/status', 'tunnel'].includes(apiEndpoint));
+
+      if (!allowed && callerRole === 'proctor') {
+        allowed = (isGet && apiEndpoint !== 'backup' && !apiEndpoint.startsWith('admin/db-browser'))
+          || ['attempts', 'attendance', 'berita-acara', 'broadcast', 'bypass-pin', 'presence'].includes(s0)
+          || (apiEndpoint === 'logs' && method === 'POST')
+          || (apiEndpoint === 'users/bulk' && method === 'POST' && String(body.action || '') !== 'delete')
+          || (s0 === 'users' && method === 'PUT' && ['toggle-active', 'toggle-verified', 'reset-device', 'reset-password', 'reset-sso', 'reset-token'].includes(s2));
+      }
+
+      if (!allowed && callerRole === 'student') {
+        const self = String(s1) === String(callerId);
+        if (isGet) {
+          allowed = ['attempts', 'attendance', 'exam-sessions'].includes(apiEndpoint)
+            || (['users', 'attempts', 'student-state'].includes(s0) && self)
+            || (s0 === 'scores' && s1 === 'student' && String(s2) === String(callerId))
+            || (s0 === 'exam-sessions' && s2 === 'finish-token');
+        } else if (method === 'POST' && apiEndpoint === 'presence/ping') {
+          allowed = true;
+          body.userId = callerId;
+          body.role = 'student';
+        } else if (method === 'POST' && s0 === 'attempts' && self && ['start', 'finish'].includes(s3)) {
+          allowed = true;
+        } else if (method === 'POST' && (apiEndpoint === 'attempts' || apiEndpoint === 'attendance')) {
+          allowed = String(body.student_id || '') === String(callerId);
+        } else if (method === 'PUT' && s0 === 'attempts' && self && ['heartbeat', 'update-time'].includes(s3)) {
+          allowed = true;
+        } else if (method === 'PUT' && s0 === 'users' && self) {
+          if (s2 === 'change-password') {
+            allowed = true;
+          } else if (!s2) {
+            allowed = true;
+            const filtered = {};
+            for (const k of ['active_device_id', 'google_email', 'google_name', 'google_picture']) {
+              if (k in body) filtered[k] = body[k];
+            }
+            body = filtered;
+          }
+        } else if (method === 'POST' && apiEndpoint === 'bypass-pin/validate') {
+          allowed = true;
+          body.studentId = callerId;
+        } else if (method === 'POST' && apiEndpoint === 'logs') {
+          allowed = true;
+        }
+      }
+
+      if (!allowed) {
+        return sendJson(res, callerRole ? 403 : 401, {
+          error: callerRole
+            ? 'Akses Ditolak: Peran Anda tidak memiliki izin untuk aksi ini.'
+            : 'Autentikasi diperlukan. Silakan login kembali.',
+        });
+      }
+
+      // Snapshot (terisolasi per peran — tidak pernah membocorkan password/users lain ke publik atau peserta)
       if (pathname === '/api/db/snapshot' && method === 'GET') {
         const inst = dbApi.getInstitution();
+        const safeInst = callerRole === 'admin'
+          ? inst
+          : (inst ? { ...inst, google_client_secret: '', recaptcha_secret_key: '', ngrok_authtoken: '', google_sa_private_key: '' } : null);
         return sendJson(res, 200, {
-          institution:       callerRole === 'admin' ? inst : (inst ? { ...inst, google_client_secret: '', recaptcha_secret_key: '', ngrok_authtoken: '' } : null),
-          users:             dbApi.getUsers(),
+          institution:       safeInst,
+          users:             isStaff
+            ? dbApi.getUsers()
+            : (callerRole === 'student' && authSession?.user ? [dbApi.sanitizeUserForCaller(authSession.user, 'student')] : []),
           examSessions:      dbApi.getExamSessions(callerRole),
-          attempts:          dbApi.getAttempts(),
-          attendance:        dbApi.getAttendance(),
+          attempts:          isStaff
+            ? dbApi.getAttempts()
+            : (callerRole === 'student' && callerId ? dbApi.getAttemptsByStudent(callerId) : []),
+          attendance:        isStaff
+            ? dbApi.getAttendance()
+            : (callerRole === 'student' && callerId ? dbApi.getAttendance().filter((a) => String(a.student_id) === String(callerId)) : []),
           appModeConfig:     dbApi.getAppModeConfig(),
           beritaAcaraConfig: dbApi.getBeritaAcaraConfig(),
-          systemErrorLogs:   dbApi.getSystemErrorLogs(),
+          systemErrorLogs:   isStaff ? dbApi.getSystemErrorLogs() : [],
           activeBroadcast:   dbApi.getActiveBroadcast ? dbApi.getActiveBroadcast() : null,
         });
       }
@@ -173,12 +276,13 @@ const server = http.createServer(async (req, res) => {
               google_client_secret: '',
               recaptcha_secret_key: '',
               ngrok_authtoken: '',
+              google_sa_private_key: '',
             });
           }
           return sendJson(res, 200, inst);
         }
         if (method === 'POST' || method === 'PUT') {
-          if (callerRole === 'proctor' || (callerRole !== null && callerRole !== 'admin')) {
+          if (callerRole !== 'admin') {
             return sendJson(res, 403, { error: 'Akses Ditolak: Hanya Super Admin yang diizinkan mengubah konfigurasi instansi.' });
           }
           const updated = dbApi.updateInstitution(body);
@@ -187,33 +291,41 @@ const server = http.createServer(async (req, res) => {
         }
       }
 
-      // Auth Google SSO (Tahap 5: Verifikasi di Server)
+      // Auth Google SSO (Tahap 5: Verifikasi di Server + Terbitkan Session Token)
       if (pathname === '/api/db/auth/google-login' && method === 'POST') {
         const result = await dbApi.verifyAndLoginGoogle({
           idToken: body.idToken || body.id_token || '',
           accessToken: body.accessToken || body.access_token || '',
           mode: body.mode || 'student',
         });
-        if (result.success && result.user && broadcast) {
-          broadcast('user_saved', { user: result.user });
+        if (result.success && result.user) {
+          const token = dbApi.createAuthSession(result.user.id);
+          result.token = token;
+          result.user = dbApi.sanitizeUserForCaller(result.user, result.user.role);
+          if (broadcast) broadcast('user_saved', { user: result.user });
         }
         return sendJson(res, result.statusCode || (result.success ? 200 : 401), result);
       }
 
       if (pathname === '/api/db/auth/google-link' && method === 'POST') {
+        if (!callerRole) {
+          return sendJson(res, 401, { success: false, message: 'Autentikasi diperlukan untuk menautkan akun Google.' });
+        }
+        const targetUserId = callerRole === 'student' ? callerId : (body.userId || body.user_id || '');
         const result = await dbApi.verifyAndLinkStudentGoogle({
-          userId: body.userId || body.user_id || '',
+          userId: targetUserId,
           idToken: body.idToken || body.id_token || '',
           accessToken: body.accessToken || body.access_token || '',
         });
-        if (result.success && result.user && broadcast) {
-          broadcast('user_saved', { user: result.user });
+        if (result.success && result.user) {
+          result.user = dbApi.sanitizeUserForCaller(result.user, callerRole);
+          if (broadcast) broadcast('user_saved', { user: result.user });
         }
         return sendJson(res, result.statusCode || (result.success ? 200 : 400), result);
       }
 
       if (pathname === '/api/db/auth/google-admin-verify' && method === 'POST') {
-        if (callerRole === 'proctor' || (callerRole !== null && callerRole !== 'admin')) {
+        if (callerRole !== 'admin') {
           return sendJson(res, 403, { success: false, error: 'Akses Ditolak: Hanya Super Admin yang dapat memverifikasi Google OAuth.' });
         }
         const result = await dbApi.verifyAndSaveAdminGoogleOAuth({
@@ -230,9 +342,15 @@ const server = http.createServer(async (req, res) => {
 
       // Users
       if (pathname === '/api/db/users' && method === 'GET') {
+        if (!isStaff) {
+          return sendJson(res, 200, callerRole === 'student' && authSession?.user ? [dbApi.sanitizeUserForCaller(authSession.user, 'student')] : []);
+        }
         return sendJson(res, 200, dbApi.getUsers());
       }
       if (pathname === '/api/db/users' && method === 'POST') {
+        if (!isStaff) {
+          return sendJson(res, 403, { error: 'Akses Ditolak.' });
+        }
         const result = body.role === 'student' ? dbApi.addStudent(body) : (() => {
           dbApi.saveUser(body);
           return { success: true, user: dbApi.getUserById(body.id) };
@@ -241,7 +359,7 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, result.success ? 200 : 422, result);
       }
       if (pathname === '/api/db/users/delete-all-students' && method === 'DELETE') {
-        if (callerRole === 'proctor' || (callerRole !== null && callerRole !== 'admin')) {
+        if (callerRole !== 'admin') {
           return sendJson(res, 403, { error: 'Akses Ditolak: Hanya Super Admin yang dapat menghapus seluruh data peserta.' });
         }
         dbApi.deleteAllStudents();
@@ -249,8 +367,11 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 200, { success: true });
       }
       if (pathname === '/api/db/users/bulk' && method === 'POST') {
-        if (body.action === 'delete' && (callerRole === 'proctor' || (callerRole !== null && callerRole !== 'admin'))) {
+        if (body.action === 'delete' && callerRole !== 'admin') {
           return sendJson(res, 403, { error: 'Akses Ditolak: Hanya Super Admin yang dapat menghapus peserta secara massal.' });
+        }
+        if (!isStaff) {
+          return sendJson(res, 403, { error: 'Akses Ditolak.' });
         }
         const r = dbApi.bulkUsersAction(body.action, body.userIds || body.studentIds || []);
         if (r.success && broadcast) broadcast('users_imported', { action: r.action, count: r.count });
@@ -304,6 +425,13 @@ const server = http.createServer(async (req, res) => {
             if (broadcast) broadcast('user_updated', { user });
             return sendJson(res, 200, { success: true, user });
           }
+          if (sub === '/change-password') {
+            if (!callerRole || (callerRole === 'student' && String(callerId) !== String(userId))) {
+              return sendJson(res, 403, { success: false, message: 'Akses Ditolak.' });
+            }
+            const r = dbApi.changeStudentPasswordServer(userId, body.oldPassword ?? body.old_password ?? '', body.newPassword ?? body.new_password ?? '');
+            return sendJson(res, r.statusCode || (r.success ? 200 : 400), r);
+          }
           if (sub === '/reset-password') {
             const user = dbApi.resetStudentPassword(userId);
             if (broadcast) broadcast('user_updated', { user });
@@ -342,7 +470,7 @@ const server = http.createServer(async (req, res) => {
       if (pathname === '/api/db/exam-sessions' && method === 'POST') {
         try {
           const exam = dbApi.saveExamSession(body);
-          if (broadcast) broadcast('sessions_updated', { exam });
+          if (broadcast) broadcast('sessions_updated', { examId: exam.id, updated: true });
           return sendJson(res, 200, { success: true, exam });
         } catch (err) {
           return sendJson(res, err.statusCode || 400, { success: false, error: err.message, message: err.message });
@@ -370,22 +498,22 @@ const server = http.createServer(async (req, res) => {
         if (method === 'PUT') {
           if (sub === '/archive') {
             const exam = dbApi.archiveExamSession(examId);
-            if (broadcast) broadcast('sessions_updated', { exam });
+            if (broadcast) broadcast('sessions_updated', { examId, updated: true });
             return sendJson(res, 200, { success: true, exam });
           }
           if (sub === '/restore') {
             const exam = dbApi.restoreExamFromArchive(examId);
-            if (broadcast) broadcast('sessions_updated', { exam });
+            if (broadcast) broadcast('sessions_updated', { examId, updated: true });
             return sendJson(res, 200, { success: true, exam });
           }
           if (sub === '/toggle-active') {
             const exam = dbApi.toggleExamActive(examId);
-            if (broadcast) broadcast('sessions_updated', { exam });
+            if (broadcast) broadcast('sessions_updated', { examId, updated: true });
             return sendJson(res, 200, { success: true, exam });
           }
           try {
             const exam = dbApi.saveExamSession({ id: examId, ...body });
-            if (broadcast) broadcast('sessions_updated', { exam });
+            if (broadcast) broadcast('sessions_updated', { examId, updated: true });
             return sendJson(res, 200, { success: true, exam });
           } catch (err) {
             return sendJson(res, err.statusCode || 400, { success: false, error: err.message, message: err.message });
@@ -400,10 +528,11 @@ const server = http.createServer(async (req, res) => {
 
       // Attempts
       if (pathname === '/api/db/attempts' && method === 'GET') {
-        return sendJson(res, 200, dbApi.getAttempts());
+        return sendJson(res, 200, isStaff ? dbApi.getAttempts() : dbApi.getAttemptsByStudent(callerId));
       }
       if (pathname === '/api/db/attempts' && method === 'POST') {
-        const attempt = dbApi.saveAttempt(body);
+        const safeBody = isStaff ? body : { ...body, is_proctor_action: false };
+        const attempt = dbApi.saveAttempt(safeBody);
         if (attempt && attempt.stale) {
           return sendJson(res, 409, { success: false, stale: true, attempt: attempt.attempt, error: attempt.message, message: attempt.message });
         }
@@ -430,9 +559,10 @@ const server = http.createServer(async (req, res) => {
         }
         if (method === 'POST') {
           if (sub === '/start') {
+            const isServerSimMode = dbApi.getAppModeConfig()?.app_mode === 'simulation';
             const r = dbApi.startExamAttempt(studentId, examId, {
               examToken: body.examToken ?? body.exam_token,
-              bypassSchedule: Boolean(body.bypassSchedule),
+              bypassSchedule: isServerSimMode,
             });
             if (r.success && r.attempt && broadcast) broadcast('attempt_updated', { attempt: r.attempt });
             return sendJson(res, r.statusCode || (r.success ? 200 : 400), r);
@@ -442,6 +572,7 @@ const server = http.createServer(async (req, res) => {
             const examCfg = dbApi.getExamSessionById(examId);
             const saSec = dbApi.getGoogleServiceAccountSecret();
             if (
+              !body.exitWithoutSubmit &&
               examCfg &&
               examCfg.require_gform_submit_verify &&
               examCfg.gform_api_id &&
@@ -476,16 +607,19 @@ const server = http.createServer(async (req, res) => {
         }
         if (method === 'PUT') {
           if (sub === '/unlock') {
+            if (!isStaff) return sendJson(res, 403, { error: 'Akses Ditolak: Hanya pengawas/admin yang dapat membuka kunci layar.' });
             const a = dbApi.proctorUnlockAttempt(studentId, examId);
             if (broadcast) broadcast('attempt_unlocked', { attempt: a });
             return sendJson(res, 200, { success: true, attempt: a });
           }
           if (sub === '/reset-violations') {
+            if (!isStaff) return sendJson(res, 403, { error: 'Akses Ditolak.' });
             const a = dbApi.proctorResetViolations(studentId, examId);
             if (broadcast) broadcast('violations_reset', { attempt: a });
             return sendJson(res, 200, { success: true, attempt: a });
           }
           if (sub === '/reset-work') {
+            if (!isStaff) return sendJson(res, 403, { error: 'Akses Ditolak.' });
             const a = dbApi.proctorResetStudentWork(studentId, examId, body.examTitle);
             if (broadcast) {
               broadcast('work_reset', { attempt: a });
@@ -494,6 +628,7 @@ const server = http.createServer(async (req, res) => {
             return sendJson(res, 200, { success: true, attempt: a });
           }
           if (sub === '/complete') {
+            if (!isStaff) return sendJson(res, 403, { error: 'Akses Ditolak.' });
             const a = dbApi.proctorSetAttemptCompleted(studentId, examId, body.examTitle);
             if (broadcast) broadcast('attempt_completed', { attempt: a });
             return sendJson(res, 200, { success: true, attempt: a });
@@ -527,7 +662,8 @@ const server = http.createServer(async (req, res) => {
       // Attendance
       if (pathname === '/api/db/attendance' && method === 'GET') {
         const sessionId = parsedUrl.query.exam_session_id;
-        return sendJson(res, 200, dbApi.getAttendance(sessionId || null));
+        const rows = dbApi.getAttendance(sessionId || null);
+        return sendJson(res, 200, isStaff ? rows : rows.filter((r) => String(r.student_id) === String(callerId)));
       }
       if (pathname === '/api/db/attendance' && method === 'POST') {
         const rec = dbApi.updateAttendance(body.exam_session_id, body.student_id, body, body.updated_by);
@@ -568,22 +704,27 @@ const server = http.createServer(async (req, res) => {
         }
       }
 
-      // Presence & Server Idle Expiry (Tahap 4)
+      // Presence & Server Idle Expiry (Tahap 4 + Step 5 Throttle Broadcast Anti O(N^2))
       if (pathname === '/api/db/presence' && method === 'GET') {
         return sendJson(res, 200, dbApi.getPresenceSummary());
       }
       if (pathname === '/api/db/presence/ping' && method === 'POST') {
+        const reqRole = body.role || callerRole || 'student';
         const r = dbApi.pingPresence({
           userId: body.userId || body.user_id,
-          role: body.role || callerRole || 'student',
+          role: reqRole,
           sessionKey: body.sessionKey || body.session_key,
           currentView: body.currentView || body.current_view || 'portal',
           examSessionId: body.examSessionId || body.exam_session_id || null,
           lastActivityAt: body.lastActivityAt || body.last_activity_at || Date.now(),
+          idleElapsedMs: body.idleElapsedMs ?? body.idle_elapsed_ms ?? null,
         });
-        const summary = dbApi.getPresenceSummary();
-        if (broadcast) broadcast('presence_updated', { presence: summary });
-        return sendJson(res, r.expired ? 401 : (r.success ? 200 : 400), { ...r, presence: summary });
+        const nowMs = Date.now();
+        if (broadcast && (!global.__egLastPresenceBroadcastAt || nowMs - global.__egLastPresenceBroadcastAt >= 4000)) {
+          global.__egLastPresenceBroadcastAt = nowMs;
+          broadcast('presence_updated', { presence: dbApi.getPresenceSummary() });
+        }
+        return sendJson(res, r.expired ? 401 : (r.success ? 200 : 400), isStaff ? { ...r, presence: dbApi.getPresenceSummary() } : r);
       }
       if (pathname === '/api/db/presence/logout' && method === 'POST') {
         dbApi.removePresence({
@@ -591,8 +732,9 @@ const server = http.createServer(async (req, res) => {
           sessionKey: body.sessionKey || body.session_key || null,
         });
         const summary = dbApi.getPresenceSummary();
+        global.__egLastPresenceBroadcastAt = Date.now();
         if (broadcast) broadcast('presence_updated', { presence: summary });
-        return sendJson(res, 200, { success: true, presence: summary });
+        return sendJson(res, 200, { success: true });
       }
 
       // Broadcast
@@ -611,8 +753,11 @@ const server = http.createServer(async (req, res) => {
         }
       }
 
-      // Bypass PIN (v1.4)
+      // Bypass PIN (v1.4 — Hanya Admin/Proktor)
       if (pathname === '/api/db/bypass-pin' && method === 'GET') {
+        if (!isStaff) {
+          return sendJson(res, 403, { error: 'Akses Ditolak: PIN pengawas hanya untuk Admin/Proktor.' });
+        }
         const parsedUrl = new URL(req.url, 'http://localhost');
         const regenerate = parsedUrl.searchParams.get('regenerate') === '1';
         return sendJson(res, 200, dbApi.getOrGenerateBypassPin(regenerate));
@@ -632,7 +777,7 @@ const server = http.createServer(async (req, res) => {
 
       // Admin Read-Only DB Browser (Tahap 6)
       if (pathname.startsWith('/api/db/admin/db-browser/') && method === 'GET') {
-        if (callerRole === 'proctor' || (callerRole !== null && callerRole !== 'admin')) {
+        if (callerRole !== 'admin') {
           return sendJson(res, 403, { error: 'Akses Ditolak: Penjelajah database baca-saja hanya untuk Super Admin.' });
         }
         const parsedUrl = new URL(req.url, 'http://localhost');
@@ -651,7 +796,7 @@ const server = http.createServer(async (req, res) => {
 
       // Google Service Account (Forms API v1 & Sheets API v4)
       if (pathname === '/api/db/google-sa/upload' && method === 'POST') {
-        if (callerRole === 'proctor' || (callerRole !== null && callerRole !== 'admin')) {
+        if (callerRole !== 'admin') {
           return sendJson(res, 403, { error: 'Akses Ditolak: Hanya Super Admin yang dapat mengunggah Google Service Account.' });
         }
         const rawJson = body?.serviceAccountJson ?? body?.json ?? body;
@@ -666,7 +811,7 @@ const server = http.createServer(async (req, res) => {
       }
 
       if (pathname === '/api/db/google-sa/test' && method === 'POST') {
-        if (callerRole === 'proctor' || (callerRole !== null && callerRole !== 'admin')) {
+        if (callerRole !== 'admin') {
           return sendJson(res, 403, { error: 'Akses Ditolak: Hanya Super Admin yang dapat menguji Google Service Account.' });
         }
         const secret = dbApi.getGoogleServiceAccountSecret();
@@ -681,8 +826,21 @@ const server = http.createServer(async (req, res) => {
         }
       }
 
+      if (pathname === '/api/db/google-sa/check-apis' && method === 'POST') {
+        if (callerRole !== 'admin') {
+          return sendJson(res, 403, { error: 'Akses Ditolak: Hanya Super Admin yang dapat mengecek status Google API.' });
+        }
+        const secret = dbApi.getGoogleServiceAccountSecret();
+        try {
+          const result = await googleSA.checkGoogleApisStatus(secret);
+          return sendJson(res, 200, { success: true, ...result });
+        } catch (err) {
+          return sendJson(res, 400, { success: false, error: err?.message || 'Gagal mengecek status Google Forms & Sheets API.' });
+        }
+      }
+
       if (pathname === '/api/db/google-sa' && method === 'DELETE') {
-        if (callerRole === 'proctor' || (callerRole !== null && callerRole !== 'admin')) {
+        if (callerRole !== 'admin') {
           return sendJson(res, 403, { error: 'Akses Ditolak: Hanya Super Admin yang dapat menghapus Google Service Account.' });
         }
         googleSA.clearServiceAccountTokenCache();
@@ -693,7 +851,7 @@ const server = http.createServer(async (req, res) => {
 
       // Google Forms API v1 (Fase 2)
       if (pathname === '/api/db/google-forms/validate' && method === 'POST') {
-        if (callerRole === 'proctor' || (callerRole !== null && callerRole !== 'admin')) {
+        if (callerRole !== 'admin') {
           return sendJson(res, 403, { error: 'Akses Ditolak: Hanya Super Admin yang dapat memvalidasi Google Form.' });
         }
         const formUrlOrId = body?.formUrl || body?.formId || body?.gform_api_id || '';
@@ -778,7 +936,7 @@ const server = http.createServer(async (req, res) => {
       }
 
       if (pathname === '/api/db/google-sheets/fetch-students' && method === 'POST') {
-        if (callerRole === 'proctor' || (callerRole !== null && callerRole !== 'admin')) {
+        if (callerRole !== 'admin') {
           return sendJson(res, 403, { error: 'Akses Ditolak: Hanya Super Admin yang dapat mengimpor peserta dari Google Sheet.' });
         }
         const saSecret = dbApi.getGoogleServiceAccountSecret();
@@ -827,14 +985,29 @@ const server = http.createServer(async (req, res) => {
           }
 
           const targetUrl = (spreadsheetUrl || exam.respon_base_url || '').trim();
-          const match = targetUrl.match(/[-\w]{25,}/);
-          const spreadsheetId = match ? match[0] : targetUrl;
-          if (!spreadsheetId) {
-            return sendJson(res, 400, { error: 'ID Spreadsheet / URL Respon Google Sheet tidak valid.' });
+          const extractedSheet = googleSA.extractSpreadsheetId(targetUrl);
+          if (!extractedSheet.ok) {
+            return sendJson(res, 400, { error: extractedSheet.error || 'ID Spreadsheet / URL Respon Google Sheet tidak valid.' });
+          }
+          const spreadsheetId = extractedSheet.spreadsheetId;
+
+          let resolvedRange = String(range || '').trim();
+          if (!resolvedRange) {
+            try {
+              const meta = await googleSA.getSpreadsheetMetadata(saSecret, targetUrl);
+              const gidMatch = targetUrl.match(/[?&#]gid=(\d+)/i);
+              const targetGid = gidMatch ? Number(gidMatch[1]) : null;
+              const matchedTab = (targetGid !== null && meta.sheets.find((s) => Number(s.sheetId) === targetGid))
+                || meta.sheets[0];
+              const tabName = matchedTab?.title || 'Form Responses 1';
+              resolvedRange = `'${tabName.replace(/'/g, "''")}'!A1:Z2500`;
+            } catch (metaErr) {
+              return sendJson(res, 400, { error: metaErr?.message || 'Gagal membaca daftar tab Spreadsheet.' });
+            }
           }
 
-          const targetRange = encodeURIComponent(range || 'Form Responses 1!A1:Z500');
-          const sheetsApiUrl = `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${targetRange}`;
+          const targetRange = encodeURIComponent(resolvedRange);
+          const sheetsApiUrl = `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${targetRange}?valueRenderOption=FORMATTED_VALUE`;
 
           try {
             const gRes = await fetch(sheetsApiUrl, {
@@ -843,12 +1016,9 @@ const server = http.createServer(async (req, res) => {
             const gData = await gRes.json().catch(() => ({}));
             if (gData.error) {
               const code = Number(gData.error.code || gRes.status || 400);
-              if (code === 403 || code === 404) {
-                return sendJson(res, 403, {
-                  error: `Akses Spreadsheet ditolak. Pastikan file Spreadsheet sudah dibagikan (Share) ke email bot: ${saSecret.client_email}`,
-                });
-              }
-              return sendJson(res, 400, { error: `Google Sheets API: ${gData.error.message || 'Gagal menarik data'}` });
+              return sendJson(res, code === 403 || code === 404 ? code : 400, {
+                error: googleSA.formatSheetsApiError(code, gData.error.message, saSecret.client_email),
+              });
             }
             const rows = gData.values || [];
             if (rows.length < 2) {
@@ -990,7 +1160,7 @@ const server = http.createServer(async (req, res) => {
       }
 
       if (pathname === '/api/db/backup' && method === 'GET') {
-        if (callerRole === 'proctor' || (callerRole !== null && callerRole !== 'admin')) {
+        if (callerRole !== 'admin') {
           return sendJson(res, 403, { error: 'Akses Ditolak: Fitur Backup hanya dapat diakses oleh Super Admin.' });
         }
         return sendJson(res, 200, dbApi.getFullSystemData());

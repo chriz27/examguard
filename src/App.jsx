@@ -1,5 +1,5 @@
 import React, { useState, useEffect, Suspense, lazy, Component } from 'react';
-import { serverLogout } from './utils/auth';
+import { serverLogout, getAuthToken, setAuthToken } from './utils/auth';
 import { sendPresenceLogout } from './utils/presenceClient';
 import { storageService, subscribeSync } from './services/storageService';
 import { APP_NAME, APP_VERSION } from './constants/appVersion';
@@ -93,6 +93,36 @@ export default function App() {
     setCurrentUser(user);
     setIsLoading(false);
 
+    // Validasi token sesi di server saat boot agar tab Admin/Peserta tidak masuk dalam kondisi sesi hantu (0 Peserta / Token: -)
+    if (user) {
+      const token = getAuthToken();
+      if (!token) {
+        storageService.clearCurrentUser();
+        setCurrentUser(null);
+      } else {
+        fetch('/api/db/auth/me', {
+          method: 'GET',
+          headers: { 'X-Auth-Token': token },
+        })
+          .then((res) => {
+            if (res.status === 401) {
+              setAuthToken('');
+              storageService.clearCurrentUser();
+              setCurrentUser(null);
+              return null;
+            }
+            return res.ok ? res.json() : null;
+          })
+          .then((data) => {
+            if (data?.authenticated && data.user) {
+              storageService.setCurrentUser(data.user);
+              setCurrentUser(data.user);
+            }
+          })
+          .catch(() => { /* jaringan terputus sementara, jangan paksa logout */ });
+      }
+    }
+
     // Jika peserta masuk, bersihkan hash sisa tab admin seperti #users
     if (user?.role === 'student' && window.location.hash) {
       try {
@@ -144,15 +174,15 @@ export default function App() {
         history.replaceState(null, '', window.location.pathname);
       } catch {}
     }
-    // Sinkronisasi data otoritatif terbaru untuk akun yang baru masuk
-    storageService.syncWithServer().then(() => {
-      setInstitution(storageService.getInstitution());
-    }).catch(() => {});
+    // Refresh institution dari cache (sync sudah dilakukan 1x saat login)
+    setInstitution(storageService.getInstitution());
   };
 
-  const handleLogout = () => {
-    sendPresenceLogout(currentUser?.id || null);
-    serverLogout();
+  const handleLogout = async () => {
+    try {
+      await sendPresenceLogout(currentUser?.id || null);
+    } catch { }
+    await serverLogout();
     storageService.clearCacheOnAuthChange();
     // Keluar dari mode Fullscreen peramban saat logout
     try {

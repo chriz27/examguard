@@ -159,7 +159,7 @@ export default function GeofenceMapPreview({
               transition: transform 0.2s cubic-bezier(0.34, 1.56, 0.64, 1);
             ">
               <img
-                src="${logo}"
+                src="${String(logo || '').replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;')}"
                 alt="Logo Sekolah"
                 style="width: 100%; height: 100%; object-fit: contain; border-radius: 50%; pointer-events: none;"
                 onerror="this.onerror=null; this.parentElement.innerHTML='<svg width=\\'22\\' height=\\'22\\' viewBox=\\'0 0 24 24\\' fill=\\'none\\' stroke=\\'#2563eb\\' stroke-width=\\'2.2\\' stroke-linecap=\\'round\\' stroke-linejoin=\\'round\\'><path d=\\'M6 22V4a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v18Z\\'/><path d=\\'M6 12H4a2 2 0 0 0-2 2v6a2 2 0 0 0 2 2h2\\'/><path d=\\'M18 9h2a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-2\\'/><path d=\\'M10 6h4\\'/><path d=\\'M10 10h4\\'/><path d=\\'M10 14h4\\'/><path d=\\'M10 18h4\\'/></svg>';"
@@ -556,7 +556,7 @@ export default function GeofenceMapPreview({
       marker.bindPopup(`
         <div style="font-family: inherit; font-size: 12px; line-height: 1.4; color: #18181b;">
           <div style="display: flex; align-items: center; gap: 6px; margin-bottom: 4px;">
-            <strong style="font-size: 13px; color: #1e3a8a;">${institutionName || 'Pusat Sekolah'}</strong>
+            <strong style="font-size: 13px; color: #1e3a8a;">${String(institutionName || 'Pusat Sekolah').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')}</strong>
           </div>
           <div style="color: #52525b; font-family: monospace; font-size: 11px;">Lat: ${validLat.toFixed(6)}</div>
           <div style="color: #52525b; font-family: monospace; font-size: 11px;">Lng: ${validLng.toFixed(6)}</div>

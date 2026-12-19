@@ -504,9 +504,9 @@ export default function AdminDashboard({ currentUser, onLogout }) {
     const handleHashChange = () => {
       try {
         const hash = window.location.hash.replace('#', '').trim();
-        const validTabs = ['overview', 'proctor', 'exams', 'users', 'institution', 'account', 'backup'];
+        const validTabs = ['overview', 'proctor', 'exams', 'users', 'grades', 'institution', 'settings', 'account', 'backup', 'about'];
         if (hash && validTabs.includes(hash)) {
-          if (!isSuperAdmin && ['account', 'institution', 'backup'].includes(hash)) {
+          if (!isSuperAdmin && ['account', 'institution', 'settings', 'backup'].includes(hash)) {
             setActiveTab('overview');
           } else {
             setActiveTab(hash);
@@ -537,12 +537,22 @@ export default function AdminDashboard({ currentUser, onLogout }) {
   const [isGoogleSACardOpen, setIsGoogleSACardOpen] = useState(false);
   const [uploadingGoogleSA, setUploadingGoogleSA] = useState(false);
   const [testingGoogleSA, setTestingGoogleSA] = useState(false);
+  const [checkingGoogleApis, setCheckingGoogleApis] = useState(false);
+  const [googleApiStatusResult, setGoogleApiStatusResult] = useState(null);
   const [showGoogleSAGuideModal, setShowGoogleSAGuideModal] = useState(false);
   // State Google Forms API v1 pada Modal Bank Soal (Fase 2)
   const [examGformApiId, setExamGformApiId] = useState('');
   const [examRequireGformSubmitVerify, setExamRequireGformSubmitVerify] = useState(false);
   const [examValidQuestionCount, setExamValidQuestionCount] = useState(0);
   const [validatingGformApi, setValidatingGformApi] = useState(false);
+  const [isSavingExam, setIsSavingExam] = useState(false);
+
+  // Pastikan flag draft-editing selalu bersih saat komponen unmount
+  useEffect(() => {
+    return () => {
+      if (typeof window !== 'undefined') window.__examguard_is_editing = false;
+    };
+  }, []);
   const [gformApiMeta, setGformApiMeta] = useState(null);
   const [gformApiError, setGformApiError] = useState('');
   const [gsheetApiMeta, setGsheetApiMeta] = useState(null);
@@ -565,9 +575,9 @@ export default function AdminDashboard({ currentUser, onLogout }) {
   );
   const [isDetectingLocation, setIsDetectingLocation] = useState(false);
 
-  // Proteksi Akses Peran: Jika login sebagai Proktor, larang akses tab 'account', 'institution', dan 'backup'
+  // Proteksi Akses Peran: Jika login sebagai Proktor, larang akses tab 'account', 'institution', 'settings', dan 'backup'
   useEffect(() => {
-    if (!isSuperAdmin && (activeTab === 'account' || activeTab === 'institution' || activeTab === 'backup')) {
+    if (!isSuperAdmin && (activeTab === 'account' || activeTab === 'institution' || activeTab === 'settings' || activeTab === 'backup')) {
       setActiveTab('overview');
       showNotification('Akses Dibatasi: Menu tersebut hanya dapat diakses dan dikelola oleh Super Admin.', 'error');
     }
@@ -744,6 +754,8 @@ export default function AdminDashboard({ currentUser, onLogout }) {
   const [showFraudDefenseGuideModal, setShowFraudDefenseGuideModal] = useState(false);
   const [isSessionIdleCardOpen, setIsSessionIdleCardOpen] = useState(false);
   const [isDeviceLockCardOpen, setIsDeviceLockCardOpen] = useState(false);
+  const [isLoginAnnouncementCardOpen, setIsLoginAnnouncementCardOpen] = useState(false);
+  const [copiedCloudflareAltCmd, setCopiedCloudflareAltCmd] = useState(false);
   const [testingFraudVerifyFile, setTestingFraudVerifyFile] = useState(false);
   const [editingExam, setEditingExam] = useState(null);
   const [examDuration, setExamDuration] = useState(90);
@@ -3525,13 +3537,14 @@ export default function AdminDashboard({ currentUser, onLogout }) {
     }
   };
 
-  // Handler Simpan / Edit Ujian (Token wajib huruf besar A-Z maks 10 karakter; kompatibel token lama bila tidak diubah)
-  const handleSaveExamSubmit = (e) => {
+  // Handler Simpan / Edit Ujian (Async dengan verifikasi server; token wajib huruf besar A-Z maks 10 karakter)
+  const handleSaveExamSubmit = async (e) => {
     e.preventDefault();
+    if (isSavingExam) return;
     const form = e.target;
     const isArchived = Boolean(form.is_archived?.checked);
-    const rawToken = (examTokenValue || form.exam_token?.value || '').trim().toUpperCase();
-    const rawFinish = (finishTokenValue || form.finish_token?.value || '').trim().toUpperCase();
+    const rawToken = String(examTokenValue || '').trim().toUpperCase();
+    const rawFinish = String(finishTokenValue || '').trim().toUpperCase();
     const unchangedLegacyExam = Boolean(editingExam && rawToken === String(editingExam.exam_token || '').trim().toUpperCase());
     const unchangedLegacyFinish = Boolean(editingExam && rawFinish === String(editingExam.finish_token || '').trim().toUpperCase());
 
@@ -3551,7 +3564,20 @@ export default function AdminDashboard({ currentUser, onLogout }) {
     const finalDuration = parseInt(examDuration || form.duration_minutes?.value, 10) || 90;
     const finalStartTime = examStartTime || form.start_time?.value || getDefaultExamTimes(finalDuration).startTime;
     const finalEndTime = examEndTime || form.end_time?.value || calculateEndTime(finalStartTime, finalDuration);
+    if (finalStartTime && finalEndTime) {
+      const startMs = new Date(finalStartTime).getTime();
+      const endMs = new Date(finalEndTime).getTime();
+      if (!Number.isNaN(startMs) && !Number.isNaN(endMs) && endMs <= startMs) {
+        showNotification('Waktu selesai sesi harus lebih lambat dari waktu mulai sesi.', 'error');
+        return;
+      }
+    }
+
     const finalTitle = form.title?.value?.trim() || form.subject?.value?.trim() || 'Sesi Ujian';
+    const parsedGrade = parseInt(form.grade_level?.value, 10);
+    const safeGrade = Number.isNaN(parsedGrade) ? 0 : parsedGrade;
+    const cleanGformApiId = (examGformApiId || '').trim();
+    const isNew = !editingExam;
 
     const examData = {
       id: editingExam?.id || generateUUID(),
@@ -3559,13 +3585,13 @@ export default function AdminDashboard({ currentUser, onLogout }) {
       subject: (form.subject?.value || '').trim() || 'Mata Pelajaran Umum',
       session_group: (form.session_group?.value || '').trim() || 'Asesmen Tengah Semester (ATS)',
       description: form.description?.value?.trim() || '',
-      grade_level: parseInt(form.grade_level.value, 10),
+      grade_level: safeGrade,
       is_active: isArchived ? false : (form.is_active ? form.is_active.checked : true),
       is_archived: isArchived,
       gform_base_url: convertGoogleFormUrl(form.gform_base_url.value.trim()),
       respon_base_url: form.respon_base_url?.value?.trim() || '',
-      gform_api_id: (examGformApiId || '').trim(),
-      require_gform_submit_verify: Boolean(examRequireGformSubmitVerify),
+      gform_api_id: cleanGformApiId,
+      require_gform_submit_verify: cleanGformApiId ? Boolean(examRequireGformSubmitVerify) : false,
       valid_question_count: Math.max(0, Number(examValidQuestionCount) || 0),
       exam_token: token,
       finish_token: finishToken,
@@ -3580,16 +3606,23 @@ export default function AdminDashboard({ currentUser, onLogout }) {
       score_status: editingExam?.score_status || 'draft',
     };
 
-    storageService.saveExamSession(examData);
-    setShowExamModal(false);
-    setEditingExam(null);
-    if (typeof window !== 'undefined') window.__examguard_is_editing = false;
-    refreshData();
-    showNotification(
-      isArchived
-        ? 'Soal berhasil disimpan ke Bank Soal (Arsip).'
-        : `Sesi ujian GForm berhasil disimpan${token ? ` (Token Mulai: ${token}` : ''}${finishToken ? `, Token Selesai: ${finishToken})` : token ? ')' : ''}`
-    );
+    setIsSavingExam(true);
+    try {
+      await storageService.saveExamSession(examData, { isNew });
+      setShowExamModal(false);
+      setEditingExam(null);
+      if (typeof window !== 'undefined') window.__examguard_is_editing = false;
+      refreshData();
+      showNotification(
+        isArchived
+          ? 'Soal berhasil disimpan ke Bank Soal (Arsip).'
+          : `Sesi ujian GForm berhasil disimpan${token ? ` (Token Mulai: ${token}` : ''}${finishToken ? `${token ? ', ' : ' ('}Token Selesai: ${finishToken})` : token ? ')' : ''}`
+      );
+    } catch (err) {
+      showNotification(err?.message || 'Gagal menyimpan sesi ujian ke server. Periksa input Anda.', 'error');
+    } finally {
+      setIsSavingExam(false);
+    }
   };
 
   // Handler Aksi Massal Bank Soal (Tahap 3: Arsip/Pulihkan/Hapus Massal)
@@ -7376,15 +7409,29 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                   const currentExam = currentProctorExam;
                   const targetGrade = Number(currentExam?.grade_level || 0);
 
-                  // 1. Peserta aktif yang satu tingkat dengan sesi ujian yang sedang dipantau (akun nonaktif disembunyikan)
+                  // Helper parsing timestamp SQLite UTC ('YYYY-MM-DD HH:MM:SS' tanpa 'Z') agar akurat di zona waktu WIB/WITA/WIT
+                  const parseServerUtcMs = (ts) => {
+                    if (!ts) return 0;
+                    if (typeof ts === 'number') return ts;
+                    const str = String(ts).trim();
+                    if (!str) return 0;
+                    const normalized = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}/.test(str) && !/[zZ]|[+-]\d{2}:?\d{2}$/.test(str)
+                      ? `${str.replace(' ', 'T')}Z`
+                      : str;
+                    const ms = new Date(normalized).getTime();
+                    return Number.isFinite(ms) ? ms : 0;
+                  };
+
+                  // 1. Hanya tampilkan peserta aktif di tingkatnya (atau seluruh peserta aktif jika soal bersifat Umum / grade_level === 0)
                   const sameGradeStudents = (users || [])
-                    .filter((u) => u.role === 'student' && u.is_active !== false && Number(u.tingkat) === targetGrade)
+                    .filter((u) => u.role === 'student' && u.is_active !== false && (targetGrade === 0 || Number(u.tingkat) === targetGrade))
                     .sort((a, b) => {
                       const rombelA = String(a.kelas || '').toLowerCase();
                       const rombelB = String(b.kelas || '').toLowerCase();
                       if (rombelA !== rombelB) return rombelA.localeCompare(rombelB);
                       return String(a.nama || '').localeCompare(String(b.nama || ''));
                     });
+                  const sameGradeStudentIdSet = new Set(sameGradeStudents.map((s) => String(s.id)));
 
                   // 2. Ruang unik pada tingkat ini
                   const distinctRooms = Array.from(
@@ -7417,11 +7464,9 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                         status = 'terkunci';
                       } else if (attempt.status === 'RESET_BY_PROCTOR') {
                         status = 'belum';
-                      } else if (attempt.status === 'IN_PROGRESS') {
+                      } else if (attempt.status === 'IN_PROGRESS' || attempt.status === 'UNLOCKED') {
                         // Periksa sinyal heartbeat peserta di laman ujian (ambang 50 detik sesuai heartbeat adaptif 18-22 detik Tahap 7)
-                        const lastSignalTime = attempt.last_ping_at
-                          ? new Date(attempt.last_ping_at).getTime()
-                          : (attempt.updated_at ? new Date(attempt.updated_at).getTime() : 0);
+                        const lastSignalTime = parseServerUtcMs(attempt.last_ping_at) || parseServerUtcMs(attempt.updated_at);
                         const nowMs = currentLiveTime.getTime();
                         const elapsedSec = (nowMs - lastSignalTime) / 1000;
                         if (lastSignalTime > 0 && elapsedSec <= 50) {
@@ -7532,15 +7577,20 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
 
                             {/* 3. Token Masuk & Selesai */}
                             {(() => {
-                              // Hitung mundur waktu token selesai muncul berbasis waktu pengerjaan peserta & pengaturan instansi
-                              const leadMinutes = Number(institution?.finish_token_lead_minutes ?? 10);
+                              // Hitung mundur waktu token selesai muncul berbasis waktu pengerjaan peserta & override per soal / pengaturan instansi
+                              const leadMinutes = (currentExam.finish_token_lead_minutes !== null && currentExam.finish_token_lead_minutes !== undefined && String(currentExam.finish_token_lead_minutes) !== '')
+                                ? Math.max(0, Number(currentExam.finish_token_lead_minutes))
+                                : Number(institution?.finish_token_lead_minutes ?? 10);
                               const durationSec = Number(currentExam.duration_minutes || 90) * 60;
                               const leadSeconds = leadMinutes * 60;
                               const nowMs = currentLiveTime.getTime();
 
-                              // Peserta yang sedang aktif mengerjakan sesi ujian ini
+                              // Hanya peserta aktif di tingkat ujian ini yang sedang mengerjakan
                               const activeWorkingAttempts = (attempts || []).filter(
-                                (a) => a.exam_session_id === currentExam.id && (a.status === 'IN_PROGRESS' || a.status === 'LOCKED')
+                                (a) =>
+                                  String(a.exam_session_id) === String(currentExam.id) &&
+                                  sameGradeStudentIdSet.has(String(a.student_id)) &&
+                                  (a.status === 'IN_PROGRESS' || a.status === 'UNLOCKED' || a.status === 'LOCKED')
                               );
 
                               let secToRelease = null;
@@ -7551,13 +7601,13 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                                 const releaseDiffs = activeWorkingAttempts.map((att) => {
                                   let timeSpent = 0;
                                   if (att.started_at) {
-                                    const sMs = new Date(att.started_at).getTime();
-                                    if (!isNaN(sMs)) {
+                                    const sMs = parseServerUtcMs(att.started_at);
+                                    if (sMs > 0) {
                                       timeSpent = Math.max(0, Math.floor((nowMs - sMs) / 1000));
                                     }
                                   }
-                                  if (!timeSpent && att.time_spent_seconds) {
-                                    timeSpent = Number(att.time_spent_seconds || 0);
+                                  if (att.time_spent_seconds) {
+                                    timeSpent = Math.max(timeSpent, Number(att.time_spent_seconds || 0));
                                   }
                                   const remainingSec = Math.max(0, durationSec - timeSpent);
                                   const diffToRelease = remainingSec - leadSeconds;
@@ -13012,31 +13062,58 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                                   )}
 
                                   {/* Perintah CLI Cloudflare */}
-                                  <div className="bg-zinc-900 text-zinc-100 p-3 rounded-xl font-mono text-[11px] space-y-1.5">
-                                    <div className="flex items-center justify-between text-zinc-400">
-                                      <span># Jalankan perintah ini di Command Prompt / PowerShell server:</span>
-                                      <button
-                                        type="button"
-                                        onClick={() => {
-                                          const cmd = institution.cloudflare_mode === 'token'
-                                            ? `cloudflared tunnel run --token ${(institution.cloudflare_token || '').trim() || '<TOKEN_CLOUDFLARE>'}`
-                                            : 'cloudflared tunnel --url http://localhost:5173';
-                                          navigator.clipboard.writeText(cmd);
-                                          setCopiedCloudflareCmd(true);
-                                          showNotification('Perintah cloudflared berhasil disalin!', 'success');
-                                          setTimeout(() => setCopiedCloudflareCmd(false), 2000);
-                                        }}
-                                        className="text-zinc-300 hover:text-white flex items-center gap-1 text-[10px] cursor-pointer"
-                                      >
-                                        {copiedCloudflareCmd ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
-                                        <span>{copiedCloudflareCmd ? 'Tersalin' : 'Salin Perintah'}</span>
-                                      </button>
+                                  <div className="bg-zinc-900 text-zinc-100 p-3 rounded-xl font-mono text-[11px] space-y-2.5">
+                                    <div className="space-y-1.5">
+                                      <div className="flex items-center justify-between text-zinc-400">
+                                        <span># Jalankan perintah ini di Command Prompt / PowerShell server:</span>
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            const cmd = institution.cloudflare_mode === 'token'
+                                              ? `cloudflared tunnel run --token ${(institution.cloudflare_token || '').trim() || '<TOKEN_CLOUDFLARE>'}`
+                                              : 'cloudflared tunnel --url http://localhost:5173';
+                                            navigator.clipboard.writeText(cmd);
+                                            setCopiedCloudflareCmd(true);
+                                            showNotification('Perintah cloudflared berhasil disalin!', 'success');
+                                            setTimeout(() => setCopiedCloudflareCmd(false), 2000);
+                                          }}
+                                          className="text-zinc-300 hover:text-white flex items-center gap-1 text-[10px] cursor-pointer"
+                                        >
+                                          {copiedCloudflareCmd ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
+                                          <span>{copiedCloudflareCmd ? 'Tersalin' : 'Salin Perintah'}</span>
+                                        </button>
+                                      </div>
+                                      <div className="text-orange-400 select-all overflow-x-auto">
+                                        {institution.cloudflare_mode === 'token'
+                                          ? `cloudflared tunnel run --token ${(institution.cloudflare_token || '').trim() || '<TOKEN_CLOUDFLARE>'}`
+                                          : 'cloudflared tunnel --url http://localhost:5173'}
+                                      </div>
                                     </div>
-                                    <div className="text-orange-400 select-all overflow-x-auto">
-                                      {institution.cloudflare_mode === 'token'
-                                        ? `cloudflared tunnel run --token ${(institution.cloudflare_token || '').trim() || '<TOKEN_CLOUDFLARE>'}`
-                                        : 'cloudflared tunnel --url http://localhost:5173'}
-                                    </div>
+
+                                    {institution.cloudflare_mode !== 'token' && (
+                                      <div className="pt-2 border-t border-zinc-800 space-y-1.5">
+                                        <div className="flex items-center justify-between text-zinc-400">
+                                          <span># Alternatif jika perintah di atas timeout / gagal (paksa HTTP/2 + IPv4):</span>
+                                          <button
+                                            type="button"
+                                            onClick={() => {
+                                              const altCmd = 'cloudflared tunnel --protocol http2 --edge-ip-version 4 --url http://localhost:5173';
+                                              navigator.clipboard.writeText(altCmd);
+                                              setCopiedCloudflareAltCmd(true);
+                                              showNotification('Perintah alternatif cloudflared berhasil disalin!', 'success');
+                                              setTimeout(() => setCopiedCloudflareAltCmd(false), 2000);
+                                            }}
+                                            className="text-zinc-300 hover:text-white flex items-center gap-1 text-[10px] cursor-pointer"
+                                          >
+                                            {copiedCloudflareAltCmd ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
+                                            <span>{copiedCloudflareAltCmd ? 'Tersalin' : 'Salin Alternatif'}</span>
+                                          </button>
+                                        </div>
+                                        <div className="text-amber-300 select-all overflow-x-auto">
+                                          cloudflared tunnel --protocol http2 --edge-ip-version 4 --url http://localhost:5173
+                                        </div>
+                                      </div>
+                                    )}
                                   </div>
 
                                   {/* Sinkronisasi URL Aktif Cloudflare */}
@@ -14043,8 +14120,88 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                               )}
                             </div>
 
-                            {/* Tombol Test Koneksi & Aktifkan */}
+                            {/* Hasil Cek Status Enable/Disable API Form & Spreadsheet */}
+                            {googleApiStatusResult && (
+                              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                                {[googleApiStatusResult.formsApi, googleApiStatusResult.sheetsApi].filter(Boolean).map((apiItem) => (
+                                  <div
+                                    key={apiItem.serviceId}
+                                    className={`p-3 rounded-xl border text-xs space-y-1.5 ${apiItem.enabled
+                                        ? 'bg-emerald-50/70 border-emerald-200 text-emerald-900'
+                                        : 'bg-rose-50/80 border-rose-200 text-rose-900'
+                                      }`}
+                                  >
+                                    <div className="flex items-center justify-between gap-2">
+                                      <span className="font-bold flex items-center gap-1.5">
+                                        {apiItem.enabled ? (
+                                          <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                                        ) : (
+                                          <XCircle className="w-4 h-4 text-rose-600 shrink-0" />
+                                        )}
+                                        <span>{apiItem.name}</span>
+                                      </span>
+                                      <span
+                                        className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${apiItem.enabled
+                                            ? 'bg-emerald-100 text-emerald-800 border-emerald-300'
+                                            : 'bg-rose-100 text-rose-800 border-rose-300'
+                                          }`}
+                                      >
+                                        {apiItem.enabled ? 'Aktif (Enabled)' : 'Belum Aktif'}
+                                      </span>
+                                    </div>
+                                    <p className="text-[11px] leading-relaxed opacity-90">{apiItem.message}</p>
+                                    {!apiItem.enabled && apiItem.enableUrl && (
+                                      <a
+                                        href={apiItem.enableUrl}
+                                        target="_blank"
+                                        rel="noopener noreferrer"
+                                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-semibold transition-colors"
+                                      >
+                                        <ExternalLink className="w-3 h-3" />
+                                        <span>Aktifkan {apiItem.name} di Google Cloud</span>
+                                      </a>
+                                    )}
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+
+                            {/* Tombol Cek Status API Form & Sheets + Test Koneksi & Aktifkan */}
                             <div className="pt-2 border-t border-zinc-100 flex flex-wrap items-center justify-end gap-2.5">
+                              <button
+                                type="button"
+                                onClick={async () => {
+                                  if (checkingGoogleApis) return;
+                                  setCheckingGoogleApis(true);
+                                  try {
+                                    const res = await dbService.checkGoogleServiceAccountApis();
+                                    if (res?.success) {
+                                      setGoogleApiStatusResult(res);
+                                      if (res.allEnabled) {
+                                        showNotification('Google Forms API & Google Sheets API keduanya sudah aktif (Enabled)!', 'success');
+                                      } else {
+                                        const missing = [
+                                          !res.formsApi?.enabled ? 'Google Forms API' : null,
+                                          !res.sheetsApi?.enabled ? 'Google Sheets API' : null,
+                                        ].filter(Boolean).join(' & ');
+                                        showNotification(`${missing} belum diaktifkan di Google Cloud Console.`, 'warning');
+                                      }
+                                    } else {
+                                      showNotification(res?.error || 'Gagal mengecek status API Google.', 'error');
+                                    }
+                                  } catch (err) {
+                                    showNotification(err?.message || 'Gagal mengecek status API Google.', 'error');
+                                  } finally {
+                                    setCheckingGoogleApis(false);
+                                  }
+                                }}
+                                disabled={checkingGoogleApis || !institution.google_sa_has_key}
+                                className="inline-flex items-center gap-2 px-4 py-2 bg-blue-600 hover:bg-blue-700 active:bg-blue-800 disabled:opacity-50 text-white rounded-xl text-xs font-semibold shadow-xs transition-all cursor-pointer"
+                              >
+                                <RefreshCw className={`w-3.5 h-3.5 ${checkingGoogleApis ? 'animate-spin' : ''}`} />
+                                <span>{checkingGoogleApis ? 'Mengecek API...' : 'Cek Koneksi API Form & Sheets'}</span>
+                              </button>
+
                               <button
                                 type="button"
                                 onClick={handleTestGoogleServiceAccount}
@@ -14599,6 +14756,166 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                     </div>
                   )}
                 </div>
+                  );
+                })()}
+
+                {/* FITUR 5B: PENGUMUMAN LOGIN PESERTA (POPUP AKSES PERTAMA) */}
+                {(() => {
+                  const defaultAnnText = 'Pastikan gunakan aplikasi browser resmi dari playstore atau app store dan jangan gunakan atau non-aktifkan VPN.';
+                  const annEnabled = Boolean(institution.login_announcement_enabled);
+                  const annText = institution.login_announcement_text !== undefined && institution.login_announcement_text !== null
+                    ? String(institution.login_announcement_text)
+                    : defaultAnnText;
+                  const charCount = Array.from(annText).length;
+                  const appendAnnSnippet = (snippet) => {
+                    isInstitutionDirtyRef.current = true;
+                    const next = Array.from(`${annText}${snippet}`).slice(0, 150).join('');
+                    setInstitution({ ...institution, login_announcement_text: next });
+                  };
+
+                  return (
+                    <div className="bg-white border border-zinc-200/80 rounded-2xl p-6 shadow-2xs space-y-5">
+                      <div className={`flex flex-col sm:flex-row sm:items-center justify-between gap-4 transition-all ${isLoginAnnouncementCardOpen ? 'pb-4 border-b border-zinc-100' : ''}`}>
+                        <div
+                          onClick={() => setIsLoginAnnouncementCardOpen((prev) => !prev)}
+                          className="flex items-center gap-3.5 cursor-pointer select-none group"
+                          title={isLoginAnnouncementCardOpen ? 'Klik untuk menciutkan pengaturan' : 'Klik untuk membuka pengaturan Pengumuman Login Peserta'}
+                        >
+                          <div className="p-2 rounded-xl bg-amber-50 text-amber-700">
+                            <Megaphone className="w-5 h-5" />
+                          </div>
+                          <div>
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <h3 className="text-sm font-semibold text-zinc-900 group-hover:text-amber-700 transition-colors">
+                                Pengumuman Login Peserta
+                              </h3>
+                              <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${annEnabled
+                                  ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                  : 'bg-zinc-100 text-zinc-500 border-zinc-200'
+                                }`}>
+                                {annEnabled ? 'Aktif' : 'Nonaktif'}
+                              </span>
+                            </div>
+                            <p className="text-xs text-zinc-500">
+                              Popup pengumuman kustom yang muncul 1x saat pertama kali membuka halaman login peserta (maks. 150 karakter)
+                            </p>
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-2.5 self-start sm:self-auto">
+                          <button
+                            type="button"
+                            role="switch"
+                            aria-checked={annEnabled}
+                            onClick={() => {
+                              isInstitutionDirtyRef.current = true;
+                              setInstitution({ ...institution, login_announcement_enabled: !annEnabled });
+                            }}
+                            className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none ${annEnabled ? 'bg-emerald-600' : 'bg-zinc-300'}`}
+                            title={annEnabled ? 'Nonaktifkan popup pengumuman login' : 'Aktifkan popup pengumuman login'}
+                          >
+                            <span
+                              className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow-xs transition duration-200 ease-in-out ${annEnabled ? 'translate-x-5' : 'translate-x-0'}`}
+                            />
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() => setIsLoginAnnouncementCardOpen((prev) => !prev)}
+                            className="p-2 rounded-xl border border-zinc-200 bg-white hover:bg-zinc-100 active:bg-zinc-200 text-zinc-600 hover:text-zinc-900 shadow-2xs transition-all cursor-pointer flex items-center justify-center"
+                            title={isLoginAnnouncementCardOpen ? 'Tutup Pengumuman Login' : 'Buka Pengumuman Login'}
+                            aria-label={isLoginAnnouncementCardOpen ? 'Tutup Pengumuman Login' : 'Buka Pengumuman Login'}
+                          >
+                            {isLoginAnnouncementCardOpen ? <ChevronUp className="w-4 h-4 text-zinc-600" /> : <ChevronDown className="w-4 h-4 text-zinc-600" />}
+                          </button>
+                        </div>
+                      </div>
+
+                      {isLoginAnnouncementCardOpen && (
+                        <div className="pt-2 space-y-4 animate-in fade-in slide-in-from-top-2 duration-200">
+                          <div className="space-y-2">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <label className="text-xs font-semibold text-zinc-800">
+                                Isi Pengumuman (mendukung paragraf, emoji &amp; daftar nomor)
+                              </label>
+                              <span className={`text-[11px] font-mono font-semibold px-2 py-0.5 rounded-md border ${charCount >= 150
+                                  ? 'bg-rose-50 text-rose-700 border-rose-200'
+                                  : 'bg-zinc-50 text-zinc-600 border-zinc-200'
+                                }`}>
+                                {charCount} / 150 karakter
+                              </span>
+                            </div>
+
+                            {/* Tombol Bantu Format Cepat & Emoji */}
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              {[
+                                { label: '1. Daftar', val: (annText && !annText.endsWith('\n') ? '\n' : '') + '1. ' },
+                                { label: '• Poin', val: (annText && !annText.endsWith('\n') ? '\n' : '') + '• ' },
+                                { label: '📢', val: '📢 ' },
+                                { label: '⚠️', val: '⚠️ ' },
+                                { label: '✅', val: '✅ ' },
+                                { label: '📱', val: '📱 ' },
+                                { label: '🔒', val: '🔒 ' },
+                              ].map((item) => (
+                                <button
+                                  key={item.label}
+                                  type="button"
+                                  disabled={charCount >= 150}
+                                  onClick={() => appendAnnSnippet(item.val)}
+                                  className="px-2 py-1 text-[11px] font-medium bg-zinc-50 hover:bg-zinc-100 border border-zinc-200 rounded-lg text-zinc-700 disabled:opacity-40 cursor-pointer transition-colors"
+                                >
+                                  {item.label}
+                                </button>
+                              ))}
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  isInstitutionDirtyRef.current = true;
+                                  setInstitution({ ...institution, login_announcement_text: defaultAnnText });
+                                }}
+                                className="ml-auto px-2.5 py-1 text-[11px] font-medium bg-amber-50 hover:bg-amber-100 border border-amber-200 rounded-lg text-amber-800 cursor-pointer transition-colors"
+                              >
+                                Kembalikan Teks Default
+                              </button>
+                            </div>
+
+                            <textarea
+                              rows={4}
+                              maxLength={150}
+                              value={annText}
+                              onChange={(e) => {
+                                isInstitutionDirtyRef.current = true;
+                                const clamped = Array.from(e.target.value).slice(0, 150).join('');
+                                setInstitution({ ...institution, login_announcement_text: clamped });
+                              }}
+                              placeholder={defaultAnnText}
+                              className="w-full px-3.5 py-2.5 rounded-xl border border-zinc-300 text-xs text-zinc-800 leading-relaxed focus:outline-none focus:ring-2 focus:ring-amber-500/20 focus:border-amber-500 bg-white resize-none"
+                            />
+                          </div>
+
+                          {/* Pratinjau Langsung Popup */}
+                          <div className="p-3.5 rounded-xl bg-amber-50/70 border border-amber-200/80 space-y-1.5">
+                            <div className="text-[11px] font-bold text-amber-900 flex items-center gap-1.5">
+                              <Megaphone className="w-3.5 h-3.5 text-amber-600" />
+                              <span>Pratinjau Tampilan Popup Login Peserta:</span>
+                            </div>
+                            <p className="text-xs text-amber-950 whitespace-pre-line leading-relaxed bg-white/90 p-3 rounded-lg border border-amber-200/60">
+                              {annText.trim() || '(Teks pengumuman masih kosong)'}
+                            </p>
+                          </div>
+
+                          <div className="flex justify-end pt-3 border-t border-zinc-100">
+                            <button
+                              type="submit"
+                              className="px-5 py-2.5 bg-zinc-900 hover:bg-zinc-800 text-white rounded-xl text-xs font-semibold shadow-2xs flex items-center gap-2 cursor-pointer transition-all active:scale-[0.98]"
+                            >
+                              <Save className="w-4 h-4 text-emerald-400" />
+                              <span>Simpan Pengumuman Login</span>
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                    </div>
                   );
                 })()}
 
@@ -16300,7 +16617,7 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                   <select
                     name="grade_level"
                     required
-                    defaultValue={editingExam?.grade_level || institution.allowed_grades?.[0] || 0}
+                    defaultValue={editingExam?.grade_level ?? institution.allowed_grades?.[0] ?? 0}
                     className="w-full px-3 py-2 border border-zinc-300 rounded-lg bg-white focus:ring-2 focus:ring-zinc-900 focus:outline-none"
                   >
                     {institution.allowed_grades && institution.allowed_grades.length > 0 ? (
@@ -16400,10 +16717,16 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                                 type="text"
                                 value={examGformApiId}
                                 onChange={(e) => {
-                                  setExamGformApiId(e.target.value);
+                                  const nextVal = e.target.value;
+                                  setExamGformApiId(nextVal);
+                                  if (!nextVal.trim()) {
+                                    setExamRequireGformSubmitVerify(false);
+                                    setExamValidQuestionCount(0);
+                                  }
                                   if (gformApiMeta || gformApiError) {
                                     setGformApiMeta(null);
                                     setGformApiError('');
+                                    setExamValidQuestionCount(0);
                                   }
                                 }}
                                 placeholder="https://docs.google.com/forms/d/<FORM_ID>/edit"
@@ -16939,9 +17262,10 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                 </button>
                 <button
                   type="submit"
-                  className="flex-1 py-2.5 rounded-xl bg-zinc-900 text-white text-xs font-medium hover:bg-zinc-800 shadow-xs"
+                  disabled={isSavingExam}
+                  className={`flex-1 py-2.5 rounded-xl text-white text-xs font-medium shadow-xs transition-colors ${isSavingExam ? 'bg-zinc-500 cursor-wait' : 'bg-zinc-900 hover:bg-zinc-800 cursor-pointer'}`}
                 >
-                  Simpan Sesi Ujian
+                  {isSavingExam ? 'Menyimpan ke Server...' : 'Simpan Sesi Ujian'}
                 </button>
               </div>
             </form>

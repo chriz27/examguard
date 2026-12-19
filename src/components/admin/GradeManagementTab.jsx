@@ -162,7 +162,7 @@ export default function GradeManagementTab({
       const res = await dbService.syncGoogleFormResponses(selectedExam.id, { forceRefresh: true, syncScores: true });
       if (res && res.success) {
         if (Array.isArray(res.scores)) setScores(res.scores);
-        else await loadScores();
+        else await loadScores(selectedExam.id);
         showNotification(
           `Berhasil tarik langsung dari Google Form! (${res.totalResponses || 0} respon, ${res.matchedStudents || 0} peserta cocok, ${res.updatedScores || 0} nilai diperbarui)`,
           'success'

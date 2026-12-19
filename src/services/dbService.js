@@ -13,6 +13,8 @@
  *  - Fallback ke localStorage HANYA untuk: session user & device ID
  */
 
+import { getAuthToken, setAuthToken } from '../utils/auth';
+
 // ─── API Base URL ─────────────────────────────────────────────────────────────
 const API_BASE = '/api/db';
 
@@ -69,7 +71,11 @@ function _startHttpPollingFallback() {
         }
         const headers = {};
         const token = getAuthToken();
-        if (token) headers['Authorization'] = `Bearer ${token}`;
+        if (token) {
+          headers['X-Auth-Token'] = token;
+          headers['Authorization'] = `Bearer ${token}`;
+        }
+        if (currentUser?.role) headers['X-User-Role'] = currentUser.role;
 
         if (isStudent) {
           // Peserta HANYA menarik status ringan miliknya sendiri (bukan seluruh attempt sekolah)
@@ -350,8 +356,10 @@ function _handleServerEvent(evName, data) {
 async function _fetch(endpoint, options = {}) {
   const url = `${API_BASE}${endpoint}`;
   const currentUser = dbService.getCurrentUser();
+  const authToken = getAuthToken();
   const headers = {
     'Content-Type': 'application/json',
+    ...(authToken ? { 'X-Auth-Token': authToken } : {}),
     ...(currentUser?.role ? { 'X-User-Role': currentUser.role } : {}),
     ...(options.headers || {}),
   };
@@ -554,6 +562,13 @@ export const dbService = {
     return result;
   },
 
+  async changeStudentPassword(userId, oldPassword, newPassword) {
+    return _fetch(`/users/${encodeURIComponent(userId)}/change-password`, {
+      method: 'PUT',
+      body: JSON.stringify({ oldPassword, newPassword }),
+    });
+  },
+
   async updateAdminProfile(userId, data) {
     return _fetch(`/users/${encodeURIComponent(userId)}/update-admin`, { method: 'PUT', body: JSON.stringify(data) });
   },
@@ -587,13 +602,18 @@ export const dbService = {
     return _fetch(`/exam-sessions/${encodeURIComponent(id)}`);
   },
 
-  async saveExamSession(data) {
+  async getFinishTokenForStudent(examId, studentId) {
+    return _fetch(`/exam-sessions/${encodeURIComponent(examId)}/finish-token?student_id=${encodeURIComponent(studentId)}`);
+  },
+
+  async saveExamSession(data, options = {}) {
     let result;
-    if (data.id) {
+    const isNew = Boolean(options?.isNew) || !data?.id;
+    if (!isNew && data.id) {
       try {
         result = await _fetch(`/exam-sessions/${encodeURIComponent(data.id)}`, { method: 'PUT', body: JSON.stringify(data) });
       } catch (err) {
-        if (err && (err.status === 422 || err.status === 400 || err.status === 403)) throw err;
+        if (err && err.status !== 404) throw err;
         result = await _fetch('/exam-sessions', { method: 'POST', body: JSON.stringify(data) });
       }
     } else {
@@ -1074,6 +1094,13 @@ export const dbService = {
     return _fetch('/auth/google-admin-verify', {
       method: 'POST',
       body: JSON.stringify({ idToken, accessToken, clientId, clientSecret }),
+    });
+  },
+
+  async checkGoogleServiceAccountApis() {
+    return _fetch('/google-sa/check-apis', {
+      method: 'POST',
+      body: JSON.stringify({}),
     });
   },
 

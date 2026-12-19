@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { serverLogin } from '../../utils/auth';
+import { serverLogin, serverQrLogin, serverLogout } from '../../utils/auth';
 import {
   Shield,
   User,
@@ -8,21 +8,16 @@ import {
   School,
   CheckCircle2,
   AlertCircle,
-  AlertTriangle,
   Smartphone,
   Eye,
   EyeOff,
   RefreshCw,
   ShieldCheck,
   UserCheck,
-  Check,
   QrCode,
-  Camera,
-  X,
-  ChevronRight,
 } from 'lucide-react';
 import QrScannerModal from '../../components/common/QrScannerModal';
-import { storageService, getOrCreateDeviceId, getDeviceClientInfo } from '../../services/storageService';
+import { storageService, getOrCreateDeviceId } from '../../services/storageService';
 import { dbService } from '../../services/dbService';
 import { APP_VERSION } from '../../constants/appVersion';
 import { runOnceOriginHealthCheck } from '../../utils/originFeatureGuard';
@@ -117,6 +112,33 @@ export default function LoginPortal({ institution: propInstitution, onLoginSucce
   const logoClickTimerRef = useRef(null);
 
   const [activeTab, setActiveTab] = useState('student'); // Default selalu Portal Peserta
+  const [showLoginAnnouncement, setShowLoginAnnouncement] = useState(false);
+
+  // Tampilkan popup pengumuman login 1x hanya pada halaman login peserta saat pertama kali diakses
+  useEffect(() => {
+    const enabled = Boolean(institution?.login_announcement_enabled);
+    const text = String(institution?.login_announcement_text || '').trim();
+    if (activeTab !== 'student' || !enabled || !text) {
+      setShowLoginAnnouncement(false);
+      return;
+    }
+    try {
+      const seenText = sessionStorage.getItem('examguard_login_ann_seen_v1');
+      if (seenText !== text) {
+        setShowLoginAnnouncement(true);
+      }
+    } catch {
+      setShowLoginAnnouncement(true);
+    }
+  }, [activeTab, institution?.login_announcement_enabled, institution?.login_announcement_text]);
+
+  const handleDismissLoginAnnouncement = () => {
+    const text = String(institution?.login_announcement_text || '').trim();
+    try {
+      sessionStorage.setItem('examguard_login_ann_seen_v1', text);
+    } catch { }
+    setShowLoginAnnouncement(false);
+  };
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
@@ -447,8 +469,8 @@ export default function LoginPortal({ institution: propInstitution, onLoginSucce
     }
   };
 
-  // Handler Login Otomatis via Scan QR Code Kartu Ujian
-  const handleQrScanSuccess = (decodedPayload) => {
+  // Handler Login Otomatis via Scan QR Code Kartu Ujian (Terverifikasi di Server via login_token rahasia)
+  const handleQrScanSuccess = async (decodedPayload) => {
     setIsQrScannerOpen(false);
     setErrorMsg('');
 
@@ -456,50 +478,31 @@ export default function LoginPortal({ institution: propInstitution, onLoginSucce
     if (token.startsWith('{') && token.endsWith('}')) {
       try {
         const parsed = JSON.parse(token);
-        token = parsed.login_token || parsed.token || parsed.nisn || parsed.nomor_ujian || parsed.username || token;
+        token = parsed.login_token || parsed.token || '';
       } catch {}
     }
 
-    const user = storageService.getUserByLoginToken(token) || storageService.getUserByUsername(token);
-
-    if (!user) {
-      setErrorMsg('Data peserta dari QR Code / Token tidak ditemukan di sistem sekolah. Pastikan kartu ujian benar atau hubungi pengawas.');
+    if (!token) {
+      setErrorMsg('Format QR Code tidak valid. Pastikan Anda memindai kartu ujian resmi ExamGuard.');
       return;
     }
 
+    const auth = await serverQrLogin(token, currentDeviceId);
+    if (!auth.ok || !auth.user) {
+      setErrorMsg(auth.message || 'QR Code / Token kartu ujian tidak dikenali di sistem sekolah.');
+      return;
+    }
+
+    await storageService.syncWithServer();
+    const user = auth.user;
+
     if (user.role !== 'student') {
+      await serverLogout();
       setErrorMsg('QR Code ini bukan akun peserta ujian.');
       return;
     }
 
-    const isActive = user.is_active === true || user.is_active === 'true' || user.is_active === 1 || user.is_active === undefined;
-    const isVerified = user.is_verified === true || user.is_verified === 'true' || user.is_verified === 1 || user.is_verified === undefined;
-
-    if (!isActive) {
-      setErrorMsg('Akun peserta Anda dinonaktifkan oleh pihak sekolah. Hubungi proctor/admin.');
-      return;
-    }
-
-    if (!isVerified) {
-      setErrorMsg('Akun peserta Anda belum diverifikasi oleh panitia ujian sekolah.');
-      return;
-    }
-
-    // Cek penguncian perangkat jika diaktifkan oleh kebijakan sekolah
-    const isDeviceLockEnabled = institution?.lock_device_enabled !== false;
-    if (isDeviceLockEnabled && user.active_device_id && user.active_device_id !== currentDeviceId) {
-      setErrorMsg(
-        `Akun terkunci di perangkat lain (${user.active_device_id}). Sesuai kebijakan sekolah, akun Anda terikat pada 1 perangkat. Silakan lapor pengawas ujian untuk "Reset Login Perangkat".`
-      );
-      return;
-    }
-
-    // ─────────────────────────────────────────────────────────────────
-    // ATURAN SSO UNTUK MODE 'BOTH' (Google SSO & No. Ujian / NISN):
-    // "metodelogin scan kartu ujian qr ini hanya menggantukan metode input manual
-    // dan tetap melakukan cek email seperti seharusnya."
-    // (Di-bypass otomatis jika Mode Simulasi / bypass_google_sso aktif)
-    // ─────────────────────────────────────────────────────────────────
+    // Cek aturan SSO untuk mode BOTH
     if (!isGoogleSsoBypassed && isGoogleOAuthActive && institution?.auth_method === 'BOTH') {
       const hasGoogleEmail = Boolean((user.google_email || user.email)?.trim());
       const isGoogleLinked = Boolean(user.google_linked && hasGoogleEmail && user.google_id);
@@ -519,7 +522,7 @@ export default function LoginPortal({ institution: propInstitution, onLoginSucce
       }
     }
 
-    // Jika bukan BOTH atau Google OAuth tidak aktif
+    // Ikat perangkat & masuk
     user.active_device_id = currentDeviceId;
     storageService.saveUser(user);
     storageService.setCurrentUser(user);
@@ -559,15 +562,16 @@ export default function LoginPortal({ institution: propInstitution, onLoginSucce
       return;
     }
 
-    const auth = await serverLogin(trimmedUser, password);
+    const auth = await serverLogin(trimmedUser, password, currentDeviceId);
     if (auth.ok === false) {
       setErrorMsg(auth.message);
       return;
     }
     if (auth.ok) await storageService.syncWithServer();
-    const user = storageService.getUserByUsername(trimmedUser);
+    const user = auth.user || storageService.getUserByUsername(trimmedUser);
 
     if (!user) {
+      if (auth.ok) await serverLogout();
       setErrorMsg(
         activeTab === 'student'
           ? 'Data Peserta (No. Ujian / NISN) tidak ditemukan di sistem sekolah. Pastikan nomor benar atau hubungi Admin/Pengawas.'
@@ -580,6 +584,7 @@ export default function LoginPortal({ institution: propInstitution, onLoginSucce
     // (Bebas login kredensial jika Mode Simulasi / bypass_google_sso aktif)
     const isAuthMethodSSOOnly = !isGoogleSsoBypassed && isGoogleOAuthActive && institution?.auth_method === 'SSO_ONLY';
     if (isAuthMethodSSOOnly && user.role === 'student') {
+      if (auth.ok) await serverLogout();
       setErrorMsg(
         'Instansi saat ini mengatur metode masuk "Hanya Google SSO". Seluruh peserta wajib masuk menggunakan tombol "Masuk dengan Akun Google Peserta" di bawah.'
       );
@@ -599,6 +604,7 @@ export default function LoginPortal({ institution: propInstitution, onLoginSucce
     }
 
     if (!isPwMatch) {
+      if (auth.ok) await serverLogout();
       setErrorMsg(
         activeTab === 'student'
           ? 'Password salah. Silakan periksa kembali atau hubungi proktor/pengawas ujian jika memerlukan bantuan reset kata sandi.'
@@ -612,11 +618,13 @@ export default function LoginPortal({ institution: propInstitution, onLoginSucce
     const isVerified = user.is_verified === true || user.is_verified === 'true' || user.is_verified === 1 || user.is_verified === undefined;
 
     if (!isActive) {
+      if (auth.ok) await serverLogout();
       setErrorMsg('Akun Anda dinonaktifkan oleh pihak sekolah. Hubungi proctor/admin.');
       return;
     }
 
     if (!isVerified) {
+      if (auth.ok) await serverLogout();
       setErrorMsg('Akun Anda belum diverifikasi oleh panitia ujian sekolah.');
       return;
     }
@@ -625,6 +633,7 @@ export default function LoginPortal({ institution: propInstitution, onLoginSucce
     if (user.role === 'student') {
       const isDeviceLockEnabled = institution?.lock_device_enabled !== false;
       if (isDeviceLockEnabled && user.active_device_id && user.active_device_id !== currentDeviceId) {
+        if (auth.ok) await serverLogout();
         setErrorMsg(
           `Akun terkunci di perangkat lain (${user.active_device_id}). Sesuai kebijakan sekolah, akun Anda terikat pada 1 perangkat. Silakan temui pengawas ujian untuk "Reset Login Perangkat".`
         );
@@ -1488,7 +1497,8 @@ export default function LoginPortal({ institution: propInstitution, onLoginSucce
 
               <button
                 type="button"
-                onClick={() => {
+                onClick={async () => {
+                  await serverLogout();
                   setAuthStep('idle');
                   setPendingStudent(null);
                   setGoogleMismatchError('');
@@ -1574,6 +1584,41 @@ export default function LoginPortal({ institution: propInstitution, onLoginSucce
         onClose={() => setIsQrScannerOpen(false)}
         onScanSuccess={handleQrScanSuccess}
       />
+
+      {/* Popup Pengumuman Login Peserta (Hanya 1x di halaman login peserta) */}
+      {showLoginAnnouncement && activeTab === 'student' && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-zinc-950/60 backdrop-blur-xs p-4 animate-in fade-in duration-200">
+          <div className="w-full max-w-md bg-white rounded-2xl shadow-2xl border border-zinc-200 overflow-hidden animate-in zoom-in-95 duration-200">
+            <div className="px-5 py-4 bg-amber-50 border-b border-amber-200/80 flex items-center gap-3">
+              <div className="w-10 h-10 rounded-xl bg-amber-100 border border-amber-300/80 flex items-center justify-center text-amber-700 shrink-0">
+                <AlertCircle className="w-5 h-5" />
+              </div>
+              <div className="min-w-0">
+                <h3 className="text-sm font-bold text-amber-950">Pengumuman Penting</h3>
+                <p className="text-[11px] text-amber-800 truncate">
+                  {institution?.name || 'ExamGuard Proctoring System'}
+                </p>
+              </div>
+            </div>
+
+            <div className="p-5">
+              <p className="text-sm text-zinc-800 whitespace-pre-line leading-relaxed break-words">
+                {String(institution?.login_announcement_text || '').trim()}
+              </p>
+            </div>
+
+            <div className="px-5 pb-5">
+              <button
+                type="button"
+                onClick={handleDismissLoginAnnouncement}
+                className="w-full py-2.5 px-4 bg-zinc-900 hover:bg-zinc-800 active:scale-[0.99] text-white rounded-xl text-xs font-semibold shadow-xs transition-all cursor-pointer"
+              >
+                Saya Mengerti
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
