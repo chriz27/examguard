@@ -12149,7 +12149,7 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                   const charCount = Array.from(annText).length;
                   const appendAnnSnippet = (snippet) => {
                     isInstitutionDirtyRef.current = true;
-                    const next = Array.from(`${annText}${snippet}`).slice(0, 150).join('');
+                    const next = Array.from(`${annText}${snippet}`).slice(0, 250).join('');
                     setInstitution({ ...institution, login_announcement_text: next });
                   };
 
@@ -12177,7 +12177,7 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                               </span>
                             </div>
                             <p className="text-xs text-zinc-500">
-                              Popup pengumuman kustom yang muncul 1x saat pertama kali membuka halaman login peserta (maks. 150 karakter)
+                              Popup pengumuman kustom yang muncul 1x saat pertama kali membuka halaman login peserta (maks. 250 karakter)
                             </p>
                           </div>
                         </div>
@@ -12218,11 +12218,11 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                               <label className="text-xs font-semibold text-zinc-800">
                                 Isi Pengumuman (mendukung paragraf, emoji &amp; daftar nomor)
                               </label>
-                              <span className={`text-[11px] font-mono font-semibold px-2 py-0.5 rounded-md border ${charCount >= 150
+                              <span className={`text-[11px] font-mono font-semibold px-2 py-0.5 rounded-md border ${charCount >= 250
                                   ? 'bg-rose-50 text-rose-700 border-rose-200'
                                   : 'bg-zinc-50 text-zinc-600 border-zinc-200'
                                 }`}>
-                                {charCount} / 150 karakter
+                                {charCount} / 250 karakter
                               </span>
                             </div>
 
@@ -12240,7 +12240,7 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                                 <button
                                   key={item.label}
                                   type="button"
-                                  disabled={charCount >= 150}
+                                  disabled={charCount >= 250}
                                   onClick={() => appendAnnSnippet(item.val)}
                                   className="px-2 py-1 text-[11px] font-medium bg-zinc-50 hover:bg-zinc-100 border border-zinc-200 rounded-lg text-zinc-700 disabled:opacity-40 cursor-pointer transition-colors"
                                 >
@@ -12261,11 +12261,11 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
 
                             <textarea
                               rows={4}
-                              maxLength={150}
+                              maxLength={250}
                               value={annText}
                               onChange={(e) => {
                                 isInstitutionDirtyRef.current = true;
-                                const clamped = Array.from(e.target.value).slice(0, 150).join('');
+                                const clamped = Array.from(e.target.value).slice(0, 250).join('');
                                 setInstitution({ ...institution, login_announcement_text: clamped });
                               }}
                               placeholder={defaultAnnText}
@@ -15731,7 +15731,7 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                     </span>
                   </div>
                   <p className="text-xs sm:text-sm text-zinc-600 max-w-xl mx-auto leading-relaxed">
-                    Sistem Pengawasan Ujian Berbasis Web Mandiri untuk Google Form dengan Proteksi Anti-Curang, GPS Geofencing Terkunci, Multi-Device Lock, dan Dua Mode Deployment cPanel.
+                    Sistem Pengawasan Ujian Berbasis Web Mandiri untuk Google Form dengan Sinkronisasi Google Forms &amp; Sheets API, Rekap Nilai Otomatis, Proteksi Anti-Curang, GPS Geofencing Terkunci, dan Multi-Device Lock.
                   </p>
                 </div>
 
@@ -16182,18 +16182,17 @@ Dewi Lestari,UJN-10-001,0078291044,24101,P,Katolik,X-1,10,Ruang 02,dewi.lestari@
                     <strong className="text-zinc-900 font-semibold">ExamGuard for Google Forms</strong> adalah platform <em>Exam Browser</em> berbasis web modern yang dirancang untuk mengamankan jalannya asesmen atau ujian daring dengan Google Formulir. Siswa mengerjakan soal di dalam lingkungan peramban terkunci (<em>Kiosk Mode</em>) yang steril dari berbagai potensi kecurangan.
                   </p>
                   <div className="space-y-1.5 pt-1">
-                    <span className="text-xs font-semibold text-zinc-900 block">Fitur Unggulan Utama:</span>
+                    <span className="text-xs font-semibold text-zinc-900 block">Fitur Unggulan Utama ({APP_VERSION}):</span>
                     <ol className="text-xs text-zinc-600 space-y-1.5 list-decimal list-inside pl-0.5 leading-relaxed">
-                      <li><strong>Fullscreen Lock:</strong> Penguncian layar penuh seketika saat ujian dimulai; mendeteksi pergantian tab, split screen, dan shortcut terlarang.</li>
-                      <li><strong>GPS Geofencing Presisi Tinggi:</strong> Validasi radius koordinat berbasis sensor perangkat (hanya bisa login &amp; mengerjakan di area tertentu).</li>
+                      <li><strong>Sinkronisasi Google Form &amp; Spreadsheet API:</strong> Integrasi privat menggunakan 1 file Service Account JSON untuk validasi soal valid, skor maksimal, tautan formulir, dan cek status submit nyata.</li>
+                      <li><strong>Tarik Nilai Otomatis dari Form &amp; Sheet Respon:</strong> Rekapitulasi nilai otomatis dari Google Form maupun Google Spreadsheet jawaban, lengkap dengan konversi bobot dan kirim rekap kembali ke Sheets.</li>
+                      <li><strong>Tampilkan Nilai ke Portal Peserta:</strong> Kontrol penerbitan nilai bertingkat (<em>Draf</em>, <em>Kunci Hide</em>, hingga <em>Nilai Ditampilkan</em>) agar peserta dapat langsung melihat hasil ujian resmi di portalnya.</li>
+                      <li><strong>Fullscreen Lock &amp; PIN Pengawas (10 Menit):</strong> Penguncian layar penuh dengan deteksi pindah tab/split screen, alarm pelanggaran, dan PIN Pengawas khusus buka gembok &amp; reset pelanggaran yang berlaku lintas mapel.</li>
+                      <li><strong>GPS Geofencing Presisi Tinggi:</strong> Validasi radius koordinat berbasis sensor perangkat dengan stabilisasi multi-sampel &amp; hysteresis.</li>
                       <li><strong>One-Device Lock:</strong> Kunci satu akun hanya untuk satu perangkat fisik untuk mencegah perjokian atau login ganda.</li>
-                      <li><strong>Penjadwalan Soal:</strong> Buka dan tutup akses ujian secara otomatis sesuai jadwal waktu mulai dan selesai yang telah ditentukan proktor.</li>
-                      <li><strong>Alarm Peringatan Pelanggaran:</strong> Sirine otomatis berbunyi saat terjadi kecurangan ringan, serta layar merah penuh (<em>Red Screen</em>) saat akun dikunci.</li>
-                      <li><strong>Token Auto-Rilis:</strong> Rilis token soal dinamis dengan sistem hitung mundur (countdown) agar ujian dapat dimulai serentak.</li>
-                      <li><strong>Google SSO &amp; One Tap:</strong> Otentikasi praktis akun Google Workspace sekolah yang aktif sejak halaman login hingga verifikasi kelayakan sistem.</li>
-                      <li><strong>Google reCAPTCHA:</strong> Perlindungan gerbang login dari serangan bot otomatis dan percobaan tebak password (brute force).</li>
-                      <li><strong>Login Scan Kartu:</strong> Kemudahan login peserta dengan memindai kode QR pada kartu ujian cetak mandiri atau massal.</li>
-                      <li><strong>Multi-Device:</strong> Berjalan mulus di berbagai perangkat siswa (Android, Laptop/PC Desktop, dan iOS Safari) tanpa perlu instal aplikasi tambahan.</li>
+                      <li><strong>Penjadwalan Soal &amp; Token Auto-Rilis:</strong> Buka/tutup akses ujian sesuai jadwal serta rilis token mulai dan token selesai otomatis dari server.</li>
+                      <li><strong>Google SSO &amp; Fraud Defense:</strong> Otentikasi akun Google Workspace terverifikasi server dan perlindungan login Google Cloud Fraud Defense / Captcha Mandiri.</li>
+                      <li><strong>Login Scan Kartu &amp; Multi-Device:</strong> Login praktis via QR Code kartu ujian dan berjalan mulus di Android, iPhone Safari, maupun Laptop/PC tanpa instal aplikasi.</li>
                     </ol>
                   </div>
                   <div className="p-3 bg-emerald-50 border border-emerald-200/80 rounded-xl text-[11px] text-emerald-900 leading-relaxed flex items-start gap-2">

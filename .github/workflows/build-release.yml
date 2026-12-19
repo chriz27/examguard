@@ -22,47 +22,59 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Setup Node.js 20
+      - name: Setup Node.js 22
         uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
           cache: 'npm'
+
+      - name: Read Version from package.json
+        id: pkg
+        run: |
+          VERSION=$(node -p "require('./package.json').version")
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=v${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "Detected ExamGuard version: v${VERSION}"
 
       - name: Install Dependencies
         run: npm ci || npm install
 
-      - name: Run Database Tests
-        run: npm run test:db
+      - name: Run Isolated Security & Regression Tests
+        run: node --experimental-sqlite server/test-student-portal-security.cjs
 
       - name: Build Vite Application
         run: npm run build
 
-      - name: Package Release ZIP for cPanel & Local Deployment
+      - name: Package Release ZIP for cPanel & 1-Click Update
         run: |
+          rm -rf release-pkg
           mkdir -p release-pkg
-          # Salin berkas rilis siap pakai ke folder release-pkg
+          # Salin hasil kompilasi frontend (termasuk public/api/index.php, manifest.json, .htaccess)
           cp -r dist/* release-pkg/
-          cp -r api release-pkg/
-          cp -r server release-pkg/
+          [ -f dist/.htaccess ] && cp dist/.htaccess release-pkg/
           [ -f .htaccess ] && cp .htaccess release-pkg/
+          # Pastikan api/ & server/ ikut tersalin untuk kompatibilitas cPanel & Node.js
+          mkdir -p release-pkg/api release-pkg/server
+          cp -r api/* release-pkg/api/
+          cp -r server/* release-pkg/server/
           [ -f package.json ] && cp package.json release-pkg/
-          
-          # Hapus file database SQLite riil lokal jika terbawa agar database sekolah bersih
-          rm -f release-pkg/api/examguard.db* release-pkg/examguard.db*
 
-          # Buat arsip ZIP rilis
+          # Bersihkan file database lokal & skrip uji agar 100% aman untuk 1-Klik Update & cPanel
+          find release-pkg -type f \( -name '*.db' -o -name '*.db-wal' -o -name '*.db-shm' -o -name '*.sqlite' -o -name '*.sqlite3' \) -delete
+          rm -f release-pkg/server/test-*.cjs
+
+          ZIP_NAME="examguard-v${{ steps.pkg.outputs.version }}-cpanel.zip"
           cd release-pkg
-          zip -r ../ExamGuard-v1.4.zip .
+          zip -r "../${ZIP_NAME}" .
           cd ..
-          cp ExamGuard-v1.4.zip examguard-v1.4.0-cpanel.zip
+          ls -lh "${ZIP_NAME}"
 
       - name: Upload Build Artifacts (Actions Tab)
         uses: actions/upload-artifact@v4
         with:
-          name: ExamGuard-v1.4-Release
+          name: ExamGuard-v${{ steps.pkg.outputs.version }}-Release
           path: |
-            ExamGuard-v1.4.zip
-            examguard-v1.4.0-cpanel.zip
+            examguard-v${{ steps.pkg.outputs.version }}-cpanel.zip
             dist/
 
       - name: Deploy Compiled dist/ to release branch
@@ -73,15 +85,14 @@ jobs:
           publish_branch: release
           publish_dir: ./dist
           keep_files: false
-          commit_message: "Automated Build Release v1.4.0 [skip ci]"
+          commit_message: "Automated Build Release v${{ steps.pkg.outputs.version }} [skip ci]"
 
       - name: Create or Update GitHub Release (When Tagged)
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            ExamGuard-v1.4.zip
-            examguard-v1.4.0-cpanel.zip
+            examguard-v${{ steps.pkg.outputs.version }}-cpanel.zip
           draft: false
           prerelease: false
           generate_release_notes: true

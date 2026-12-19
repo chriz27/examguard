@@ -1,8 +1,8 @@
 {
   "name": "ExamGuard",
-  "version": "1.4.0",
-  "release_name": "ExamGuard v1.4.0 Production Release",
-  "build_timestamp": "2026-12-01T00:00:00.000000",
+  "version": "2.0.0",
+  "release_name": "ExamGuard v2.0.0 Production Release",
+  "build_timestamp": "2026-12-20T00:00:00.000Z",
   "min_php_version": "8.0",
   "author": "Fandi dari Jawa tech",
   "required_files": [
@@ -13,22 +13,22 @@
   "protected_files": [
     "api/examguard.db",
     "api/examguard.db-wal",
-    "api/examguard.db-shm"
+    "api/examguard.db-shm",
+    "examguard.db",
+    "examguard.db-wal",
+    "examguard.db-shm"
   ],
   "changelog": [
-    "Fitur PIN Bypass Admin (6 Digit, 10 Menit Refresh) untuk Izin GPS (ketuk 3x Posisi Saya) dan Buka Kunci Red Screen (ketuk 3x icon gembok). PIN otomatis hangus saat peserta logout.",
-    "Integrasi Google Sheets API v4 untuk menarik respon Google Form (Timestamp, Email, Skor) secara otomatis dan aman.",
-    "Menu Rekap Nilai 2-Tier: Tingkat 1 Daftar Ujian -> Tingkat 2 Daftar Peserta & Nilai dengan filter Rombel/Ruang, Input Manual, dan Export Excel CSV.",
-    "Pengaturan Formula Bobot Penilaian ((Skor/Max) x Bobot) dengan format baku 00.00 dan batas maksimal 100.",
-    "Sistem Lifecycle Nilai 3 Status: Draf (bisa tarik ulang), Kunci & Sembunyi (tidak dikirim ke peserta), Kunci & Terbitkan (peserta dapat melihat nilai).",
-    "Login SuperAdmin SSO Opsional menggunakan Akun Google resmi yang terdaftar di pengaturan OAuth.",
-    "Badge Jumlah Pelanggaran Dinamis (2/3) pada bilah navigasi atas lembar soal dengan popup balon keterangan.",
-    "Pemeriksaan Pelanggaran Berkala Tiap 3 Menit Adaptif dengan Jitter ±20s tanpa membebani server dan 100% aman tanpa reload iframe Google Form.",
-    "Pemeriksaan Mode Layar Penuh (Fullscreen) di background frontend tiap 60 detik khusus di laman soal.",
-    "Tombol Lihat Nilai Resmi di Card Identitas Beranda Siswa berdampingan rapi dengan tombol Ubah Password.",
-    "Reset SSO Siswa Otomatis Mengosongkan Email Tersimpan.",
-    "Perbaikan Komprehensif iOS Safari: Deteksi perpindahan tab via pagehide/pageshow, deteksi fullscreen via rasio viewport tinggi, dan audio alarm darurat persisten.",
-    "CI/CD GitHub Actions: Otomatisasi kompilasi Vite dan pembuatan paket rilis ZIP serta release branch untuk pembaruan online 1-klik."
+    "Integrasi Privat Google Forms API v1 & Google Sheets API v4 menggunakan 1 file Service Account JSON (dengan tombol Cek Koneksi API Form & Sheets).",
+    "Validasi otomatis Google Form (jumlah soal valid, skor maksimal, mode Quiz, responderUri) serta verifikasi status submit nyata sebelum selesai ujian.",
+    "Tarik nilai otomatis langsung dari Google Form maupun Sheet Respon/Jawaban, konversi skor otomatis ke skala 100, kirim rekap lengkap ke Google Sheets, dan tampilkan nilai resmi ke Portal Peserta.",
+    "Rekap Nilai dengan kolom Jumlah (Nilai masuk / Total peserta) berkode warna merah/hijau dan menu Rekap Nilai otomatis aktif saat API Form & Sheets diaktifkan.",
+    "Hardening keamanan server-side RBAC default-deny (Node.js & PHP), sesi token server-side, validasi sesi saat boot, dan proteksi anti-tamper timer ujian.",
+    "Fitur Pengumuman Login Peserta (popup akses pertama, default OFF, maksimal 250 karakter mendukung paragraf, emoji & daftar nomor).",
+    "PIN Pengawas 10 menit berlaku lintas mapel khusus untuk buka gembok & reset pelanggaran ujian (bypass GPS via PIN dinonaktifkan).",
+    "Perbaikan kompatibilitas Google Form iframe (scroll mulus, toleransi 15 detik dialog konfirmasi Chrome Android, auto-fullscreen & cek ulang kelayakan).",
+    "Fitur Download Log Audit Error JSON pada Penjelajah Database (system_error_logs) dan Akun Administrator -> Histori Error.",
+    "Dukungan 1-Klik Pembaruan dari GitHub Releases & Upload ZIP Manual yang terlindungi autentikasi Super Admin, whitelist host GitHub, dan anti-timpa SQLite."
   ],
-  "cpanel_update_note": "Khusus pembaruan di server cPanel, wajib mengunggah berkas rilis kompilasi examguard-v1.4.0-cpanel.zip atau menggunakan 1-Klik Otomatis jika paket rilis terhubung di GitHub Releases."
+  "cpanel_update_note": "Khusus pembaruan di server cPanel, gunakan tombol 1-Klik Pembaruan dari GitHub Releases atau unggah berkas rilis kompilasi examguard-v2.0.0-cpanel.zip."
 }

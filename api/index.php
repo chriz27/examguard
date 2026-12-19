@@ -1464,7 +1464,7 @@ try {
             }
             if (array_key_exists('login_announcement_text', $body)) {
                 $rawAnn = (string)($body['login_announcement_text'] ?? '');
-                $clampedAnn = function_exists('mb_substr') ? mb_substr($rawAnn, 0, 150, 'UTF-8') : substr($rawAnn, 0, 150);
+                $clampedAnn = function_exists('mb_substr') ? mb_substr($rawAnn, 0, 250, 'UTF-8') : substr($rawAnn, 0, 250);
                 $pdo->prepare("UPDATE institution SET login_announcement_text = ? WHERE id = 'singleton'")
                     ->execute([$clampedAnn]);
             }
@@ -3094,10 +3094,13 @@ try {
 
     if ($endpoint === 'bypass-pin/validate' && $method === 'POST') {
         $pin = trim($body['pin'] ?? '');
-        $purpose = $body['purpose'] ?? 'gps';
+        $purpose = $body['purpose'] ?? 'unlock';
         $studentId = $body['studentId'] ?? null;
         $examSessionId = $body['examSessionId'] ?? null;
 
+        if ($purpose !== 'unlock') {
+            sendJson(['success' => false, 'message' => 'PIN Pengawas hanya berlaku untuk membuka kunci layar & reset pelanggaran ujian (bypass GPS dinonaktifkan).'], 400);
+        }
         if (empty($pin) || strlen($pin) !== 6) {
             sendJson(['success' => false, 'message' => 'PIN harus terdiri dari 6 digit angka.'], 400);
         }
@@ -4275,17 +4278,14 @@ try {
             'beritaAcaraConfig' => $baRow,
             'systemErrorLogs' => $logs,
             'backup_timestamp' => date('c'),
-            'generator' => 'ExamGuard Enterprise v1.0'
+            'generator' => 'ExamGuard Enterprise v2.0.0'
         ]);
     }
 
-    // ── /system/auto-update (1-Klik GitHub & Upload ZIP Verifikasi Meta) ──────
+    // ── /system/auto-update (1-Klik GitHub & Upload ZIP Verifikasi Meta — Khusus Super Admin Terautentikasi) ──
     if ($endpoint === 'system/auto-update' && $method === 'POST') {
-        // DINONAKTIFKAN: belum ada autentikasi server; ZIP dari luar bisa menimpa file PHP.
-        sendJson(['error' => 'Fitur auto-update dinonaktifkan demi keamanan. Perbarui lewat File Manager cPanel.'], 403);
-
         if ($callerRole !== 'admin') {
-            sendJson(['error' => 'Akses Ditolak: Hanya Super Admin yang berwenang memperbarui sistem.'], 403);
+            sendJson(['error' => 'Akses Ditolak: Hanya Super Admin terautentikasi yang berwenang memperbarui sistem.'], 403);
         }
 
         if (!class_exists('ZipArchive')) {
@@ -4311,7 +4311,16 @@ try {
             }
             file_put_contents($zipFilePath, $bin);
         } elseif (!empty($body['download_url'])) {
-            $downloadUrl = $body['download_url'];
+            $downloadUrl = trim((string)$body['download_url']);
+            // Whitelist domain GitHub resmi (anti-SSRF)
+            $parsedDl = parse_url($downloadUrl);
+            $dlScheme = strtolower((string)($parsedDl['scheme'] ?? ''));
+            $dlHost = strtolower((string)($parsedDl['host'] ?? ''));
+            $allowedHosts = ['github.com', 'api.github.com', 'objects.githubusercontent.com', 'release-assets.githubusercontent.com'];
+            if ($dlScheme !== 'https' || !in_array($dlHost, $allowedHosts, true)) {
+                @rmdir($tmpDir);
+                sendJson(['error' => 'URL unduhan ditolak demi keamanan. Hanya URL HTTPS resmi GitHub Releases yang diizinkan.'], 400);
+            }
             
             // Download via cURL dengan dukungan follow-location yang aman untuk server cPanel (open_basedir & SSL)
             if (function_exists('curl_init')) {
@@ -4405,15 +4414,21 @@ try {
             sendJson(['error' => "Berkas paket ZIP tidak dapat dibuka atau korup (Kode error: $openRes)."], 400);
         }
 
-        // 3. KEAMANAN MUTLAK: Pastikan TIDAK ADA file database SQLite (.db) dalam ZIP
+        // 3. KEAMANAN MUTLAK: Pastikan TIDAK ADA file database SQLite (.db/.sqlite) maupun path traversal (../) dalam ZIP
         for ($i = 0; $i < $zip->numFiles; $i++) {
             $entryName = $zip->getNameIndex($i);
             $lower = strtolower($entryName);
-            if (str_ends_with($lower, '.db') || str_ends_with($lower, '.db-wal') || str_ends_with($lower, '.db-shm') || str_contains($lower, 'examguard.db')) {
+            if (strpos($entryName, '..') !== false || str_starts_with($entryName, '/') || str_starts_with($entryName, '\\')) {
                 $zip->close();
                 @unlink($zipFilePath);
                 @rmdir($tmpDir);
-                sendJson(['error' => 'BATAL DEMI KEAMANAN: Paket pembaruan memuat berkas database (.db) yang berpotensi menimpa data siswa dan nilai ujian yang sedang berjalan!'], 400);
+                sendJson(['error' => 'BATAL DEMI KEAMANAN: Paket pembaruan mengandung path tidak valid (traversal).'], 400);
+            }
+            if (str_ends_with($lower, '.db') || str_ends_with($lower, '.db-wal') || str_ends_with($lower, '.db-shm') || str_ends_with($lower, '.sqlite') || str_ends_with($lower, '.sqlite3') || str_contains($lower, 'examguard.db')) {
+                $zip->close();
+                @unlink($zipFilePath);
+                @rmdir($tmpDir);
+                sendJson(['error' => 'BATAL DEMI KEAMANAN: Paket pembaruan memuat berkas database (.db/.sqlite) yang berpotensi menimpa data siswa dan nilai ujian!'], 400);
             }
         }
 
@@ -4449,7 +4464,7 @@ try {
             @unlink($zipFilePath);
             @rmdir($tmpDir);
             sendJson([
-                'error' => 'Verifikasi Gagal: Paket ZIP ini tidak memuat kompilasi frontend (index.html dan folder assets tidak ditemukan). Berkas yang diunggah tampaknya adalah source code mentah GitHub, bukan berkas rilis kompilasi cPanel. Harap gunakan paket rilis ZIP kompilasi (examguard-v1.3.0-cpanel.zip) yang memuat berkas dist/.'
+                'error' => 'Verifikasi Gagal: Paket ZIP ini tidak memuat kompilasi frontend (index.html dan folder assets tidak ditemukan). Harap gunakan paket rilis ZIP kompilasi (examguard-v2.0.0-cpanel.zip) dari GitHub Releases.'
             ], 400);
         }
 
@@ -4461,7 +4476,7 @@ try {
             sendJson(['error' => 'Verifikasi Gagal: Meta file menunjukkan paket ini bukan rilis resmi ExamGuard.'], 400);
         }
 
-        $newVersion = $manifest['version'] ?? '1.3.0';
+        $newVersion = $manifest['version'] ?? '2.0.0';
 
         // 5. Ekstraksi Berkas ke Root Aplikasi (Tangani flat zip maupun folder wrapper seperti dist/ atau ExamGuard/)
         $prefix = '';

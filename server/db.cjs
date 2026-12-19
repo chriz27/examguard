@@ -1162,7 +1162,7 @@ const dbApi = {
       db.prepare("UPDATE institution SET login_announcement_enabled = ? WHERE id = 'singleton'").run(boolToInt(data.login_announcement_enabled));
     }
     if (data.login_announcement_text !== undefined) {
-      const clampedText = Array.from(String(data.login_announcement_text ?? '')).slice(0, 150).join('');
+      const clampedText = Array.from(String(data.login_announcement_text ?? '')).slice(0, 250).join('');
       db.prepare("UPDATE institution SET login_announcement_text = ? WHERE id = 'singleton'").run(clampedText);
     }
     return this.getInstitution();
@@ -2703,7 +2703,10 @@ const dbApi = {
     };
   },
 
-  validateBypassPin(pin, purpose = 'gps', studentId = null, examSessionId = null) {
+  validateBypassPin(pin, purpose = 'unlock', studentId = null, examSessionId = null) {
+    if (purpose !== 'unlock') {
+      return { success: false, message: 'PIN Pengawas hanya berlaku untuk membuka kunci layar & reset pelanggaran ujian (bypass GPS dinonaktifkan).' };
+    }
     const inputPin = String(pin || '').trim();
     if (!inputPin || inputPin.length !== 6) {
       return { success: false, message: 'PIN harus terdiri dari 6 digit angka.' };
@@ -2717,8 +2720,8 @@ const dbApi = {
     // PIN Valid! Increment usage count
     stmts.incrementBypassPinUsage.run();
 
-    // Jika purpose unlock ujian, lakukan unlock otomatis di database
-    if (purpose === 'unlock' && studentId && examSessionId) {
+    // Buka kunci ujian & reset pelanggaran otomatis di database (berlaku untuk semua mapel/soal selama 10 menit)
+    if (studentId && examSessionId) {
       try {
         this.proctorUnlockAttempt(studentId, examSessionId);
       } catch (_) {}
@@ -2726,8 +2729,8 @@ const dbApi = {
 
     return {
       success: true,
-      message: 'PIN berhasil diverifikasi!',
-      purpose,
+      message: 'PIN berhasil diverifikasi! Layar dibuka dan pelanggaran direset.',
+      purpose: 'unlock',
       verified_at: new Date().toISOString(),
     };
   },

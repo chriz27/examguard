@@ -52,5 +52,9 @@ powershell.bat
 *.db
 *.db-wal
 *.db-shm
+*.sqlite
+*.sqlite3
+.examguard-db.json
+.examguard-migrated
 
 

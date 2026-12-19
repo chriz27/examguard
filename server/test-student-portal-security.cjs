@@ -209,7 +209,7 @@ try {
     assert.equal(resExam.expired, false);
   });
 
-  runTest('Pengumuman Login Peserta default OFF, teks standar sesuai, & pemotongan maks 150 karakter Unicode', () => {
+  runTest('Pengumuman Login Peserta default OFF, teks standar sesuai, & pemotongan maks 250 karakter Unicode', () => {
     const inst = dbApi.getInstitution();
     assert.equal(inst.login_announcement_enabled, false, 'Default pengumuman login harus OFF');
     assert.equal(
@@ -217,14 +217,14 @@ try {
       'Pastikan gunakan aplikasi browser resmi dari playstore atau app store dan jangan gunakan atau non-aktifkan VPN.'
     );
 
-    const longWithEmoji = '📢 ' + 'A'.repeat(170);
+    const longWithEmoji = '📢 ' + 'A'.repeat(270);
     const updated = dbApi.updateInstitution({
       ...inst,
       login_announcement_enabled: true,
       login_announcement_text: longWithEmoji,
     });
     assert.equal(updated.login_announcement_enabled, true);
-    assert.equal(Array.from(updated.login_announcement_text).length, 150, 'Teks pengumuman harus terpotong tepat 150 karakter Unicode');
+    assert.equal(Array.from(updated.login_announcement_text).length, 250, 'Teks pengumuman harus terpotong tepat 250 karakter Unicode');
     assert.ok(updated.login_announcement_text.startsWith('📢 '), 'Emoji di awal harus tetap utuh');
   });
 

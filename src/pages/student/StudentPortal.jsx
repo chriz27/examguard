@@ -4454,9 +4454,9 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
                 <KeyRound className="w-5 h-5" />
               </div>
               <div>
-                <h3 className="font-bold text-base text-zinc-900">PIN Bypass Pengawas</h3>
+                <h3 className="font-bold text-base text-zinc-900">PIN Pengawas (Buka Kunci)</h3>
                 <p className="text-[11px] text-zinc-500">
-                  {pinPurpose === 'gps' ? 'Izin Radius & Lokasi GPS' : 'Buka Kunci Layar Merah'}
+                  Khusus Buka Gembok &amp; Reset Pelanggaran Ujian
                 </p>
               </div>
             </div>
@@ -5098,13 +5098,6 @@ export default function StudentPortal({ currentUser: propCurrentUser, onLogout }
                     </span>
                     <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-white text-zinc-600 text-[9px] font-medium border border-zinc-200" title="Didukung di Laptop / PC">
                       <Laptop className="w-2.5 h-2.5" /> Laptop
-                    </span>
-                    <span
-                      onClick={handleGpsTripleTap}
-                      className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-amber-50 hover:bg-amber-100 text-amber-700 text-[9px] font-semibold border border-amber-200 cursor-pointer select-none active:scale-95 transition-all"
-                      title="Ketuk 3x untuk memasukkan PIN Pengawas jika di luar radius"
-                    >
-                      <MapPin className="w-2.5 h-2.5" /> Posisi Saya
                     </span>
                     {isGpsDisabled ? (
                       <span className="text-[9px] px-1.5 py-0.5 rounded bg-zinc-200 text-zinc-600 font-medium">
