@@ -1,6 +1,6 @@
 # 🛡️ ExamGuard v2.0.0
 
-**Sistem Pengawas Ujian Google Forms Berbasis Web untuk Sekolah — dari Pengaturan Sesi, Pemantauan Live, hingga Rekap & Penerbitan Nilai Otomatis.**
+**Sistem Pengawas Ujian Google Forms Berbasis Web untuk Sekolah — Google Forms yang di lindungi oleh sistem keamanan anti-curang dan menjamin nilai tersimpan dan terekap otomatis.**
 
 ![Version](https://img.shields.io/badge/Version-v2.0.0-10b981?style=flat-square)
 ![Frontend](https://img.shields.io/badge/React_19_+_Vite_6-2563eb?style=flat-square)
